@@ -31,6 +31,9 @@ if __name__=="__main__" and _jarvis_raise_signal(True):
 
 if __name__=="__main__":  # первый запуск: знакомство с новым владельцем (jarvis_profile.py)
     import jarvis_profile as _first
+    _first.adopt_voice_key()      # ключ голоса из файла рядом с установщиком — в хранилище Windows
+    if not _first.exists():
+        _first.ensure_core({})    # ядро-голограмма на рабочем столе — с первой минуты
     if not _first.exists() and not _first.wizard():
         raise SystemExit(0)
 

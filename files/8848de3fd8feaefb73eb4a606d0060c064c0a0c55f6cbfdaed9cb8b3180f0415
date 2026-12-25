@@ -1,0 +1,422 @@
+"""Animated desktop-only JARVIS launcher. No microphone or network use."""
+import ctypes as C
+from ctypes import wintypes as W
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import tempfile
+
+BASE = Path(__file__).resolve().parent
+PACKAGES = Path(__file__).resolve().parent / "packages"
+sys.path.insert(0, str(PACKAGES))
+from PIL import Image, ImageDraw, ImageFilter
+
+DATA = Path.home() / 'Documents' / 'JARVIS' / 'Ядро'   # положение, состояние и журнал — в данных владельца, не в папке программы
+DATA.mkdir(parents=True, exist_ok=True)
+CONFIG = DATA / 'position.json'
+TITLE = 'JARVIS Desktop Core'
+logging.basicConfig(filename=DATA/'widget.log', level=logging.INFO,
+                    format='%(asctime)s %(levelname)s %(message)s')
+U = C.WinDLL('user32', use_last_error=True)
+G = C.WinDLL('gdi32', use_last_error=True)
+K = C.WinDLL('kernel32', use_last_error=True)
+LRESULT = C.c_ssize_t
+WNDPROC = C.WINFUNCTYPE(LRESULT, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+ENUMPROC = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+
+class WC(C.Structure):
+    _fields_ = [('style',W.UINT),('proc',WNDPROC),('cbClsExtra',C.c_int),
+                ('cbWndExtra',C.c_int),('hInstance',W.HINSTANCE),('hIcon',W.HICON),
+                ('hCursor',W.HANDLE),('hbrBackground',W.HBRUSH),
+                ('lpszMenuName',W.LPCWSTR),('lpszClassName',W.LPCWSTR)]
+
+class BMIHEADER(C.Structure):
+    _fields_ = [('size',W.DWORD),('width',W.LONG),('height',W.LONG),
+                ('planes',W.WORD),('bits',W.WORD),('compression',W.DWORD),
+                ('sizeImage',W.DWORD),('xppm',W.LONG),('yppm',W.LONG),
+                ('colors',W.DWORD),('important',W.DWORD)]
+
+class BLEND(C.Structure):
+    _fields_ = [('op',W.BYTE),('flags',W.BYTE),('alpha',W.BYTE),('format',W.BYTE)]
+
+def bind(dll, name, restype, *args):
+    f = getattr(dll,name); f.restype=restype; f.argtypes=list(args); return f
+
+bind(U,'DefWindowProcW',LRESULT,W.HWND,W.UINT,W.WPARAM,W.LPARAM)
+bind(U,'FindWindowW',W.HWND,W.LPCWSTR,W.LPCWSTR)
+bind(U,'FindWindowExW',W.HWND,W.HWND,W.HWND,W.LPCWSTR,W.LPCWSTR)
+bind(U,'EnumWindows',W.BOOL,ENUMPROC,W.LPARAM)
+bind(U,'GetWindowTextW',C.c_int,W.HWND,W.LPWSTR,C.c_int)
+bind(U,'GetClassNameW',C.c_int,W.HWND,W.LPWSTR,C.c_int)
+bind(U,'CreateWindowExW',W.HWND,W.DWORD,W.LPCWSTR,W.LPCWSTR,W.DWORD,
+     C.c_int,C.c_int,C.c_int,C.c_int,W.HWND,W.HMENU,W.HINSTANCE,C.c_void_p)
+bind(U,'RegisterClassW',W.ATOM,C.POINTER(WC))
+bind(U,'LoadCursorW',W.HANDLE,W.HINSTANCE,C.c_void_p)
+bind(U,'SetWindowPos',W.BOOL,W.HWND,W.HWND,C.c_int,C.c_int,C.c_int,C.c_int,W.UINT)
+bind(U,'GetWindowRect',W.BOOL,W.HWND,C.POINTER(W.RECT))
+bind(U,'ScreenToClient',W.BOOL,W.HWND,C.POINTER(W.POINT))
+bind(U,'GetCursorPos',W.BOOL,C.POINTER(W.POINT))
+bind(U,'SetCapture',W.HWND,W.HWND)
+bind(U,'ReleaseCapture',W.BOOL)
+bind(U,'SetTimer',C.c_size_t,W.HWND,C.c_size_t,W.UINT,C.c_void_p)
+bind(U,'KillTimer',W.BOOL,W.HWND,C.c_size_t)
+bind(U,'DestroyWindow',W.BOOL,W.HWND)
+bind(U,'IsWindow',W.BOOL,W.HWND)
+bind(U,'ShowWindow',W.BOOL,W.HWND,C.c_int)
+bind(U,'SetForegroundWindow',W.BOOL,W.HWND)
+bind(U,'GetForegroundWindow',W.HWND)
+bind(U,'IsWindowVisible',W.BOOL,W.HWND)
+bind(U,'SetParent',W.HWND,W.HWND,W.HWND)
+bind(U,'GetMessageW',W.BOOL,C.POINTER(W.MSG),W.HWND,W.UINT,W.UINT)
+bind(U,'TranslateMessage',W.BOOL,C.POINTER(W.MSG))
+bind(U,'DispatchMessageW',LRESULT,C.POINTER(W.MSG))
+bind(U,'PostQuitMessage',None,C.c_int)
+bind(U,'PostMessageW',W.BOOL,W.HWND,W.UINT,W.WPARAM,W.LPARAM)
+bind(U,'GetDC',W.HDC,W.HWND)
+bind(U,'ReleaseDC',C.c_int,W.HWND,W.HDC)
+bind(U,'UpdateLayeredWindow',W.BOOL,W.HWND,W.HDC,C.POINTER(W.POINT),
+     C.POINTER(W.SIZE),W.HDC,C.POINTER(W.POINT),W.DWORD,C.POINTER(BLEND),W.DWORD)
+bind(U,'CreatePopupMenu',W.HMENU)
+bind(U,'AppendMenuW',W.BOOL,W.HMENU,W.UINT,C.c_size_t,W.LPCWSTR)
+bind(U,'TrackPopupMenu',W.UINT,W.HMENU,W.UINT,C.c_int,C.c_int,C.c_int,W.HWND,C.c_void_p)
+bind(U,'DestroyMenu',W.BOOL,W.HMENU)
+bind(U,'SystemParametersInfoW',W.BOOL,W.UINT,W.UINT,C.c_void_p,W.UINT)
+bind(K,'GetModuleHandleW',W.HMODULE,W.LPCWSTR)
+bind(K,'CreateMutexW',W.HANDLE,C.c_void_p,W.BOOL,W.LPCWSTR)
+bind(K,'CloseHandle',W.BOOL,W.HANDLE)
+bind(G,'CreateCompatibleDC',W.HDC,W.HDC)
+bind(G,'CreateDIBSection',W.HBITMAP,W.HDC,C.POINTER(BMIHEADER),W.UINT,
+     C.POINTER(C.c_void_p),W.HANDLE,W.DWORD)
+bind(G,'SelectObject',W.HANDLE,W.HDC,W.HANDLE)
+bind(G,'DeleteObject',W.BOOL,W.HANDLE)
+bind(G,'DeleteDC',W.BOOL,W.HDC)
+
+def desktop_host():
+    found=[]
+    @ENUMPROC
+    def visit(hwnd, _):
+        if U.FindWindowExW(hwnd,0,'SHELLDLL_DefView',None): found.append(hwnd)
+        return True
+    U.EnumWindows(visit,0)
+    return found[0] if found else U.FindWindowW('Progman',None)
+
+def work_area():
+    rect=W.RECT()
+    U.SystemParametersInfoW(0x30,0,C.byref(rect),0)
+    return rect
+
+def bounded(x,y,size):
+    r=work_area()
+    return max(r.left,min(int(x),r.right-size)),max(r.top,min(int(y),r.bottom-size-24))
+
+def read_config():
+    try:
+        config=json.loads(CONFIG.read_text('utf-8'))
+        size=int(config.get('size',160))
+        if size not in (120,160,200): size=160
+        x,y=bounded(config.get('x',850),config.get('y',100),size)
+        return dict(x=x,y=y,size=size,locked=bool(config.get('locked',False)))
+    except (OSError,ValueError,TypeError):
+        r=work_area(); x,y=bounded(r.right-210,r.top+100,160)
+        return dict(x=x,y=y,size=160,locked=False)
+
+def render(size,t):
+    """The same amber globe, orbital bands and concentric core as the main UI."""
+    ss=2; n=size*ss; im=Image.new('RGBA',(n,n+24*ss))
+    d=ImageDraw.Draw(im); cx=cy=n/2; r=n*.425
+    # Barely tinted circular glass keeps the design legible over any wallpaper.
+    d.ellipse((cx-r*1.13,cy-r*1.13,cx+r*1.13,cy+r*1.13),fill=(12,8,3,130))
+    for scale,col in [(1.13,(125,73,19,190)),(1.08,(241,158,43,245)),(1.035,(118,67,18,220))]:
+        rr=r*scale; d.ellipse((cx-rr,cy-rr,cx+rr,cy+rr),outline=col,width=ss)
+    for i in range(80):
+        a=i*math.tau/80+t*.025; inner=r*(1.06 if i%5 else 1.025); outer=r*1.11
+        d.line((cx+math.cos(a)*inner,cy+math.sin(a)*inner,cx+math.cos(a)*outer,cy+math.sin(a)*outer),
+               fill=(245,165,61,240) if i%5==0 else (150,91,25,180),width=1)
+    for i in range(3):
+        rr=r*(1.04+i*.032); a=(t*8*(1 if i%2 else -1)+i*120)%360
+        d.arc((cx-rr,cy-rr,cx+rr,cy+rr),a,a+42+i*10,fill=(255,191,81,250),width=ss)
+    yaw=t*.16; tilt=.29+math.sin(t*.12)*.09
+    def project(x,y,z):
+        xx=x*math.cos(yaw)+z*math.sin(yaw); zz=-x*math.sin(yaw)+z*math.cos(yaw)
+        yy=y*math.cos(tilt)-zz*math.sin(tilt); zz=y*math.sin(tilt)+zz*math.cos(tilt)
+        p=3.7/(3.7-zz)
+        return cx+xx*r*.76*p,cy+yy*r*.76*p,zz
+    segments=[]
+    for lat in range(-60,90,30):
+        b=math.radians(lat)
+        pts=[project(math.cos(b)*math.cos(a),math.sin(b),math.cos(b)*math.sin(a)) for a in [i*math.tau/48 for i in range(49)]]
+        segments.extend(zip(pts,pts[1:]))
+    for lon in range(0,360,30):
+        a=math.radians(lon)
+        pts=[project(math.cos(b)*math.cos(a),math.sin(b),math.cos(b)*math.sin(a)) for b in [-math.pi/2+i*math.pi/32 for i in range(33)]]
+        segments.extend(zip(pts,pts[1:]))
+    for p,q in sorted(segments,key=lambda pq:pq[0][2]+pq[1][2]):
+        depth=(p[2]+q[2])/2
+        col=(132,74,18,160) if depth<-.2 else (225,141,35,230) if depth<.4 else (255,182,65,255)
+        d.line((*p[:2],*q[:2]),fill=col,width=1)
+    for k in range(3):
+        angle=.45+k*1.05+math.sin(t*.12+k)*.14
+        def orbit(a):
+            x=math.cos(a)*r*(.96+k*.02); y=math.sin(a)*r*.27
+            return cx+x*math.cos(angle)-y*math.sin(angle),cy+x*math.sin(angle)+y*math.cos(angle)
+        d.line([orbit(i*math.tau/80) for i in range(81)],fill=(234,155,46,235),width=1)
+        x,y=orbit(t*(.7+k*.13)+k*2)
+        d.ellipse((x-2*ss,y-2*ss,x+2*ss,y+2*ss),fill=(255,217,136,255))
+    # A soft emissive core, with proper alpha instead of a rectangular background.
+    glow=Image.new('RGBA',im.size); gd=ImageDraw.Draw(glow)
+    rr=r*.13*(1+.09*math.sin(t*2))
+    gd.ellipse((cx-rr,cy-rr,cx+rr,cy+rr),fill=(255,123,17,230))
+    glow=glow.filter(ImageFilter.GaussianBlur(r*.065)); im=Image.alpha_composite(im,glow)
+    d=ImageDraw.Draw(im)
+    for scale,col in [(.105,(249,147,39,95)),(.071,(255,176,71,200)),(.039,(255,224,163,255)),(.02,(255,247,219,255))]:
+        rr=r*scale; d.ellipse((cx-rr,cy-rr,cx+rr,cy+rr),fill=col)
+    rr=r*.16; d.ellipse((cx-rr,cy-rr,cx+rr,cy+rr),outline=(243,153,49,170),width=1)
+    try:
+        from PIL import ImageFont
+        font=ImageFont.truetype(str(Path(os.environ['WINDIR'])/'Fonts/segoeuib.ttf'),11*ss)
+        d.text((cx,n+8*ss),'J A R V I S',anchor='mm',font=font,fill=(255,205,127,255),stroke_width=ss,stroke_fill=(12,8,3,200))
+    except OSError: pass
+    return im.resize((size,size+24),Image.Resampling.LANCZOS)
+
+# 3D look "Maximum" (2026-12-23): ready pictures from core_look3d.py + core-look3d.webp next to this file.
+# Delete these five lines, or either of those two files, and the core draws the flat look above again.
+try:
+    import core_look3d; render=core_look3d.install(render)
+except Exception: logging.exception('3D look is not available, the flat look is used')
+
+
+def _jarvis_raise_signal(owner=False):
+    import ctypes as ct
+    k=ct.WinDLL("kernel32",use_last_error=True)
+    ptr=ct.c_void_p
+    k.CreateEventW.argtypes=[ptr,ct.c_int,ct.c_int,ct.c_wchar_p]
+    k.CreateEventW.restype=ptr
+    k.OpenEventW.argtypes=[ct.c_ulong,ct.c_int,ct.c_wchar_p]
+    k.OpenEventW.restype=ptr
+    k.SetEvent.argtypes=[ptr]
+    k.CloseHandle.argtypes=[ptr]
+    k.WaitForSingleObject.argtypes=[ptr,ct.c_ulong]
+    name=r"Local\RoqMaxJarvisShowWindow_v2"
+    ct.set_last_error(0)
+    h=k.CreateEventW(None,False,False,name) if owner else k.OpenEventW(2,False,name)
+    exists=ct.get_last_error()==183
+    if not h:return False
+    if owner and not exists:
+        import sys
+        sys._jarvis_reopen=lambda:k.WaitForSingleObject(h,0)==0
+        return False
+    try:
+        if owner:
+            import sys
+            if "--background" in sys.argv:return True
+        return bool(k.SetEvent(h))
+    finally:k.CloseHandle(h)
+
+class Widget:
+    def __init__(self,preview=False):
+        self.config=read_config(); self.preview=preview; self.host=None
+        self.drag=None; self.moved=False; self.started=0; self.t0=time.monotonic()
+        self.dc=None; self.bitmap=None; self.old_bitmap=None; self.bits=C.c_void_p()
+        self.callback=WNDPROC(self.proc)
+        self.instance=K.GetModuleHandleW(None)
+        wc=WC(8,self.callback,0,0,self.instance,0,U.LoadCursorW(None,C.c_void_p(32649)),0,None,TITLE)
+        if not U.RegisterClassW(C.byref(wc)): raise C.WinError(C.get_last_error())
+        for _ in range(30):
+            self.host=desktop_host()
+            if self.host: break
+            time.sleep(1)
+        if not self.host: raise RuntimeError('Windows desktop is not available')
+        x,y=self.config['x'],self.config['y']; size=self.config['size']
+        # Explorer can accept a child window yet bury it below its icon surface.
+        # An independent desktop-only window also survives Explorer restarts.
+        self.desktop_fallback=not preview
+        self.hwnd=U.CreateWindowExW(0x80080,TITLE,TITLE,0x90000000,x,y,size,size+24,
+                                  None,None,self.instance,None)
+        if not self.hwnd: raise C.WinError(C.get_last_error())
+        self.create_surface(); self.draw()
+        U.SetTimer(self.hwnd,1,50,None)
+        U.SetTimer(self.hwnd,2,200,None)
+        U.SetWindowPos(self.hwnd,0,0,0,0,0,0x13)
+        self.save()
+        logging.info('READY hwnd=%s parent=%s size=%s position=%s,%s fallback=%s',self.hwnd,self.host,size,x,y,self.desktop_fallback)
+        (DATA/'status.json').write_text(json.dumps(dict(pid=os.getpid(),hwnd=self.hwnd,parent=self.host,ready=True)),encoding='utf-8')
+
+    def create_surface(self):
+        if self.dc:
+            G.SelectObject(self.dc,self.old_bitmap); G.DeleteObject(self.bitmap); G.DeleteDC(self.dc)
+        size=self.config['size']; self.dc=G.CreateCompatibleDC(None)
+        header=BMIHEADER(C.sizeof(BMIHEADER),size,-(size+24),1,32,0,0,0,0,0,0)
+        self.bitmap=G.CreateDIBSection(self.dc,C.byref(header),0,C.byref(self.bits),None,0)
+        if not self.bitmap: raise C.WinError(C.get_last_error())
+        self.old_bitmap=G.SelectObject(self.dc,self.bitmap)
+
+    def draw(self):
+        size=self.config['size']; frame=render(size,time.monotonic()-self.t0)
+        # UpdateLayeredWindow expects premultiplied BGRA.
+        data=frame.convert('RGBa').tobytes('raw','BGRa')
+        C.memmove(self.bits,data,len(data))
+        screen=U.GetDC(None); src=W.POINT(0,0); dims=W.SIZE(size,size+24); blend=BLEND(0,0,255,1)
+        ok=U.UpdateLayeredWindow(self.hwnd,screen,None,C.byref(dims),self.dc,C.byref(src),0,C.byref(blend),2)
+        U.ReleaseDC(None,screen)
+        if not ok: raise C.WinError(C.get_last_error())
+
+    def save(self):
+        # Unique staging file prevents collisions during close/drag callbacks.
+        with tempfile.NamedTemporaryFile(mode='w',suffix='.tmp',prefix='position-',
+                                         dir=DATA,encoding='utf-8',delete=False) as stream:
+            temporary=Path(stream.name)
+            json.dump(self.config,stream,indent=2)
+        try:
+            temporary.replace(CONFIG)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+    def launch(self):
+        now=time.monotonic()
+        if now-self.started < .45:return
+        self.started=now
+        if _jarvis_raise_signal():return
+        import threading
+        if getattr(self,"_spawning",False):return
+        self._spawning=True
+        def start():
+            try:
+                if not _jarvis_raise_signal():
+                    subprocess.Popen([str(Path(sys.executable).with_name("pythonw.exe")),str(BASE/"jarvis.py")],cwd=str(BASE))
+            except OSError:
+                logging.exception("JARVIS launcher failed")
+            finally:self._spawning=False
+        threading.Thread(target=start,daemon=True).start()
+
+    def place(self,x,y):
+        x,y=bounded(x,y,self.config['size']); self.config.update(x=x,y=y)
+        p=W.POINT(x,y)
+        if not self.preview and not self.desktop_fallback: U.ScreenToClient(self.host,C.byref(p))
+        U.SetWindowPos(self.hwnd,0,p.x,p.y,0,0,0x15)
+
+    def menu(self):
+        m=U.CreatePopupMenu()
+        U.AppendMenuW(m,0,1,'Открыть JARVIS')
+        U.AppendMenuW(m,0x800,0,None)
+        for size in (120,160,200):
+            U.AppendMenuW(m,8 if self.config['size']==size else 0,size,f'Размер: {size}')
+        U.AppendMenuW(m,8 if self.config['locked'] else 0,2,'Закрепить положение')
+        U.AppendMenuW(m,0x800,0,None)
+        U.AppendMenuW(m,0,3,'Закрыть ядро до следующего запуска')
+        p=W.POINT(); U.GetCursorPos(C.byref(p))
+        U.SetForegroundWindow(self.hwnd)
+        command=U.TrackPopupMenu(m,0x100|0x2,p.x,p.y,0,self.hwnd,None)
+        U.DestroyMenu(m)
+        if command==1: self.launch()
+        elif command==2: self.config['locked']=not self.config['locked']; self.save()
+        elif command in (120,160,200):
+            self.config['size']=command; self.create_surface(); self.place(self.config['x'],self.config['y']); self.draw(); self.save()
+        elif command==3: U.DestroyWindow(self.hwnd)
+
+    def proc(self,hwnd,msg,wp,lp):
+        try:
+            if msg==0x201: # mouse down
+                p=W.POINT(); U.GetCursorPos(C.byref(p))
+                self.drag=(p.x,p.y,self.config['x'],self.config['y']); self.moved=False
+                U.SetCapture(hwnd); return 0
+            if msg==0x200 and self.drag and not self.config['locked']:
+                p=W.POINT(); U.GetCursorPos(C.byref(p)); sx,sy,x,y=self.drag
+                if self.moved or abs(p.x-sx)+abs(p.y-sy)>6:
+                    self.moved=True; self.place(x+p.x-sx,y+p.y-sy)
+                return 0
+            if msg==0x202:
+                pressed=self.drag is not None
+                U.ReleaseCapture(); self.drag=None
+                if pressed and not self.moved:self.launch()
+                if self.moved: self.save(); logging.info('Position saved: %s,%s',self.config['x'],self.config['y'])
+                return 0
+            if msg==0x203: return 0  # first release already launched
+            if msg==0x205: self.menu(); return 0
+            if msg==0x21 and not self.preview: return 3
+            if msg==0x113:
+                if wp==1 and U.IsWindowVisible(self.hwnd): self.draw()
+                elif wp==2:
+                    if self.desktop_fallback:
+                        foreground=U.GetForegroundWindow()
+                        name=C.create_unicode_buffer(100); U.GetClassNameW(foreground,name,100)
+                        desktop=name.value in ('Progman','WorkerW','Shell_TrayWnd','Shell_SecondaryTrayWnd') or foreground==self.hwnd
+                        if desktop:
+                            U.ShowWindow(self.hwnd,4)
+                            U.SetWindowPos(self.hwnd,W.HWND(-1),0,0,0,0,0x13)
+                        elif not desktop and U.IsWindowVisible(self.hwnd) and not self.drag:
+                            U.ShowWindow(self.hwnd,0)
+                    else:
+                        host=desktop_host()
+                        if not self.preview and host and host!=self.host:
+                            self.host=host; U.SetParent(self.hwnd,host); self.place(self.config['x'],self.config['y'])
+                return 0
+            if msg==0x7E: self.place(self.config['x'],self.config['y']); self.save(); return 0
+            if msg==0x10: U.DestroyWindow(hwnd); return 0
+            if msg==2:
+                U.KillTimer(hwnd,1); U.KillTimer(hwnd,2)
+                self.save(); U.PostQuitMessage(0); return 0
+        except Exception: logging.exception('Window event %s failed',msg)
+        return U.DefWindowProcW(hwnd,msg,wp,lp)
+
+    def run(self):
+        msg=W.MSG()
+        while U.GetMessageW(C.byref(msg),None,0,0)>0:
+            U.TranslateMessage(C.byref(msg)); U.DispatchMessageW(C.byref(msg))
+        if self.dc:
+            G.SelectObject(self.dc,self.old_bitmap); G.DeleteObject(self.bitmap); G.DeleteDC(self.dc)
+
+def main():
+    try: U.SetProcessDPIAware()
+    except AttributeError: pass
+    if '--render' in sys.argv:
+        render(320,0).save(DATA/'core-preview.png')
+        a=render(160,0); b=render(160,1)
+        assert a.tobytes()!=b.tobytes(), 'Animation must change'
+        assert a.getpixel((0,0))[3]==0, 'Corners must be transparent'
+        print('Render, transparency and animation verified'); return
+    if '--stop' in sys.argv:
+        try:
+            status=json.loads((DATA/'status.json').read_text())
+            handle=status['hwnd']; title=C.create_unicode_buffer(100); U.GetWindowTextW(handle,title,100)
+            if title.value==TITLE: U.PostMessageW(handle,0x10,0,0)
+        except (OSError,ValueError,KeyError): pass
+        return
+    try:   # the owner switched the desktop core off in the settings: do not show it at sign-in either
+        if json.loads((DATA.parent/'профиль.json').read_text('utf-8')).get('core') is False and '--preview' not in sys.argv: return
+    except (OSError,ValueError,AttributeError): pass
+    mutex=K.CreateMutexW(None,False,'Local\\RoqMaxJarvisDesktopCore')
+    if not mutex: raise C.WinError(C.get_last_error())
+    if C.get_last_error()==183:
+        # Reopening the launcher repairs/reloads a hidden old instance.
+        K.CloseHandle(mutex)
+        try:
+            status=json.loads((DATA/'status.json').read_text())
+            handle=status['hwnd']; title=C.create_unicode_buffer(100)
+            U.GetWindowTextW(handle,title,100)
+            if title.value!=TITLE or not U.PostMessageW(handle,0x10,0,0):
+                logging.error('Cannot restart existing core: %s',C.get_last_error()); return
+        except (OSError,ValueError,KeyError): return
+        for _ in range(30):
+            time.sleep(.1)
+            mutex=K.CreateMutexW(None,False,'Local\\RoqMaxJarvisDesktopCore')
+            if not mutex: raise C.WinError(C.get_last_error())
+            if C.get_last_error()!=183: break
+            K.CloseHandle(mutex)
+        else:
+            logging.error('Existing core did not exit'); return
+    try:
+        widget=Widget('--preview' in sys.argv)
+        widget.run()
+    finally: K.CloseHandle(mutex)
+
+if __name__=='__main__':
+    try: main()
+    except Exception:
+        logging.exception('Widget startup failed')
+        raise

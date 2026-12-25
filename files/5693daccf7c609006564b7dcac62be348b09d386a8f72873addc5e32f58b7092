@@ -427,12 +427,12 @@ _JARVIS_RELEASES = (
     "6 — анализ рынков по источникам, финансовая библиотека, расчёт капитала и риска.",
     "5 — самопроверка компонентов, история версий и журнал замеченных изменений.",
 )
-_SELF_DIGEST = "a7baaf47f3fce762b936c2b355386d268dc9732b0118248543aac54cab0a418f"
+_SELF_DIGEST = "dc5e9dea25c7e060dd274bcf785e391c189c7533799c6aae6f93c6e11ee67dfc"
 _COMPONENTS = (
     ("Голограмма","jarvis_hologram.py","df7dba20e1533466ee9a96d55a14aeb2383fd30342afb1fc71a5740a35dcd83e"),
-    ("Точка запуска","jarvis.py","44916d3047486b6f71e20a757add6a0a8451bec4880da5dc70596cbbd1faa98d"),
+    ("Точка запуска","jarvis.py","056172b0bf5c3c9c7136e8a605a5968c2456c0e3c7e45abf2601b1242892d19f"),
     ("Видео","jarvis_video.py","b957bb48a11edf9b505acbd52e49804b5294fbc43a257f39f65929b5478ff89d"),
-    ("Виджет","core_widget.py","135d234104c849296015ee02f90e6a12a0254c177749bac2aaeca5ac04c24b4a"),
+    ("Виджет","core_widget.py","8848de3fd8feaefb73eb4a606d0060c064c0a0c55f6cbfdaed9cb8b3180f0415"),
     ("Диагностика","jarvis_diagnostics.py","fbe6e69f78eb3abb35d40114fa6845e626fd8fe3db675ba77a43f448747d3a05"),
     ("Операции с файлами","jarvis_extended.py","706cb185fe14f62debb207b1595d833765ff77f8f49d6e53cedfd41f1b02ff12"),
     ("Окна Windows","jarvis_desktop.py","3ddf5228cf2649fc5f97c7e5181b3e716793c11f1067c3f7ea60fb6d80813ef9"),

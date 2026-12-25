@@ -35,19 +35,19 @@
    "size": 3211
   },
   "app/core_widget.py": {
-   "sha256": "135d234104c849296015ee02f90e6a12a0254c177749bac2aaeca5ac04c24b4a",
-   "size": 20735
+   "sha256": "8848de3fd8feaefb73eb4a606d0060c064c0a0c55f6cbfdaed9cb8b3180f0415",
+   "size": 20611
   },
   "app/jarvis.py": {
-   "sha256": "44916d3047486b6f71e20a757add6a0a8451bec4880da5dc70596cbbd1faa98d",
-   "size": 20144
+   "sha256": "056172b0bf5c3c9c7136e8a605a5968c2456c0e3c7e45abf2601b1242892d19f",
+   "size": 20449
   },
   "app/jarvis_access.py": {
    "sha256": "61121609c8fcd4f31a1082f49e087a9ef69b76a3545b08ede68c627b94776738",
    "size": 9154
   },
   "app/jarvis_agent.py": {
-   "sha256": "ca9dfaa4591f2479f4bf5c99bfe1ea09f6d7c0c828e2e3bec668059648a7a38c",
+   "sha256": "5693daccf7c609006564b7dcac62be348b09d386a8f72873addc5e32f58b7092",
    "size": 80369
   },
   "app/jarvis_arrive.py": {
@@ -223,8 +223,8 @@
    "size": 31778
   },
   "app/jarvis_profile.py": {
-   "sha256": "61be9268d38a8bb774dee0390ae21499ae99d31e3e40870f34cf1c13e3b6dd21",
-   "size": 62986
+   "sha256": "06ac06662b66becec99d7da7cad53f02a6066419d9e8550161ab24cb6189d0cd",
+   "size": 69195
   },
   "app/jarvis_projects.py": {
    "sha256": "02e93545893410a3444cba542f38c4084c5c7329b607f0bc8d7babcdd893eb96",

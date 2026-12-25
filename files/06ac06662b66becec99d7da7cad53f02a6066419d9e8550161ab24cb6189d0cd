@@ -22,6 +22,7 @@
 после явного подтверждения; ничего не отправляется разработчику или кому-либо ещё.
 Подключается из jarvis_attach.install() перед охраной. Окно настроек без JARVIS:  python jarvis_profile.py --settings
 """
+import ctypes
 import datetime
 import json
 import os
@@ -308,6 +309,96 @@ def apply_consents(profile):
         jarvis_update.remember(auto=bool(profile.get("updates", True)))
     except Exception as error:
         print("Profile: обновления —", type(error).__name__)
+    ensure_core(profile)
+
+
+KEY_FILE = "JARVIS-voice-key.txt"
+
+
+def adopt_voice_key():
+    """Файл с ключом голоса, который пришёл вместе с установщиком: ключ уходит в хранилище Windows, файл стирается.
+
+    Установщик кладёт такой файл в папку программы, если он лежал рядом с ним. Так новый владелец получает фирменный
+    голос сразу, не заводя свой ключ. В самой сборке ключа нет."""
+    import jarvis_secrets
+    done = False
+    for place in (APP.parent / KEY_FILE, APP / KEY_FILE):
+        try:
+            lines = [line.strip() for line in place.read_text("utf-8-sig").splitlines()]
+        except (OSError, UnicodeError):
+            continue
+        key = next((line for line in lines if line and not line.startswith("#")), "")
+        if re.fullmatch(r"[A-Za-z0-9_\-]{20,200}", key) and not jarvis_secrets.get("fish"):
+            done = jarvis_secrets.set("fish", key) or done
+        try:
+            place.unlink()                       # ключ открытым текстом на диске не остаётся
+        except OSError:
+            pass
+    return done
+
+
+def core_running():
+    try:
+        kernel = ctypes.windll.kernel32
+        kernel.OpenMutexW.restype = ctypes.c_void_p
+        handle = kernel.OpenMutexW(0x00100000, False, "Local\\RoqMaxJarvisDesktopCore")
+        if handle:
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+        return bool(handle)
+    except Exception:
+        return False
+
+
+def ensure_core(profile=None):
+    """Ядро-голограмма на рабочем столе: показать, если владелец не выключил; убрать, если выключил."""
+    try:
+        data = (load() or {}) if profile is None else profile
+        wanted, widget = bool(data.get("core", True)), APP / "core_widget.py"
+        exe = Path(sys.executable).with_name("pythonw.exe")
+        if not widget.is_file() or not exe.is_file() or wanted == core_running():
+            return wanted
+        subprocess.Popen([str(exe), "-B", str(widget)] + ([] if wanted else ["--stop"]), cwd=str(APP),
+                         creationflags=0x00000008 | 0x00000200, close_fds=True)
+        return wanted
+    except Exception as error:
+        print("Profile: ядро —", type(error).__name__)
+        return False
+
+
+class _CoreView:
+    """Левая часть окна знакомства: то же 3D-ядро, что в главном окне, поверх космоса."""
+
+    def __init__(self, canvas):
+        import jarvis_dock
+        from PIL import Image, ImageEnhance, ImageTk
+        self.canvas, self.pack, self.Image, self.ImageTk, self.shape = canvas, jarvis_dock.Pack(), Image, ImageTk, None
+        try:
+            with Image.open(APP / "assets" / "space.png") as source:
+                self.space = ImageEnhance.Brightness(source.convert("RGB")).enhance(0.55)
+        except OSError:
+            self.space = Image.new("RGB", (64, 64), (5, 7, 11))
+        self.fps, self.started = self.pack.fps, time.perf_counter()
+
+    def draw(self):
+        canvas, w, h = self.canvas, self.canvas.winfo_width(), self.canvas.winfo_height()
+        if w < 80 or h < 80:
+            return
+        if self.shape != (w, h):
+            self.shape, scale = (w, h), max(w / self.space.width, h / self.space.height)
+            back = self.space.resize((max(w, int(self.space.width * scale) + 1), max(h, int(self.space.height * scale) + 1)))
+            back = back.crop(((back.width - w) // 2, (back.height - h) // 2, (back.width - w) // 2 + w, (back.height - h) // 2 + h))
+            side = max(120, int(min(w, h - 110) * 0.86))
+            self.at = ((w - side) // 2, max(70, (h - side) // 2))
+            self.ground = back.crop((self.at[0], self.at[1], self.at[0] + side, self.at[1] + side))
+            self.back = self.ImageTk.PhotoImage(back, master=canvas)
+            canvas.delete("all")
+            canvas.create_image(0, 0, anchor="nw", image=self.back)
+            canvas.create_text(28, 30, anchor="w", text="J A R V I S", fill="#ffc170", font=("Segoe UI Semibold", 17))
+            canvas.create_text(30, 56, anchor="w", text="ПЕРСОНАЛЬНЫЙ АССИСТЕНТ", fill="#b98a4e", font=("Segoe UI", 8))
+            canvas.create_text(w // 2, h - 26, text="Скажите «Джарвис» · дождитесь сигнала · произнесите команду", fill="#b98a4e", font=("Segoe UI", 9))
+            self.item = canvas.create_image(self.at[0], self.at[1], anchor="nw")
+        self.photo = self.ImageTk.PhotoImage(self.pack.over(int((time.perf_counter() - self.started) * self.fps), self.ground), master=canvas)
+        canvas.itemconfig(self.item, image=self.photo)
 
 
 def wipe_everything():
@@ -564,23 +655,29 @@ def wizard(master=None):
 
     left = tk.Canvas(window, bg="#05070b", highlightthickness=0, width=500)
     left.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
-    scene = None
+    scene, view = None, None
     try:
-        from jarvis_scene import HologramScene
-        scene = HologramScene(left)
+        view = _CoreView(left)                       # нынешнее 3D-ядро, как в главном окне
     except Exception as error:
-        print("Profile: сцена —", type(error).__name__)
+        print("Profile: ядро в знакомстве —", type(error).__name__)
+        try:
+            from jarvis_scene import HologramScene   # запасной вид, если кадры ядра не открылись
+            scene = HologramScene(left)
+        except Exception as error:
+            print("Profile: сцена —", type(error).__name__)
 
     def animate():
         if not done["alive"]:
             return
         done["phase"] += 0.04
-        if scene is not None:
-            try:
+        try:
+            if view is not None:
+                view.draw()
+            elif scene is not None:
                 scene.draw(done["phase"], "speaking" if done["phase"] < 6 else "idle", True)
-            except Exception:
-                pass
-        window.after(40, animate)
+        except Exception:
+            pass
+        window.after(66 if view is not None else 40, animate)
 
     panel = tk.Frame(window, bg=PANEL, highlightbackground=EDGE, highlightthickness=1, width=520)
     panel.pack(side="left", fill="both", padx=10, pady=10)
@@ -601,7 +698,8 @@ def wizard(master=None):
          "language": tk.StringVar(value=profile.get("language", "Русский")), "languages_extra": tk.StringVar(value=profile.get("languages_extra", "")),
          "style": tk.StringVar(value=profile.get("style", STYLES[0])),
          "remember": tk.BooleanVar(value=profile.get("remember", True)), "watch": tk.BooleanVar(value=profile.get("watch", False)),
-         "wake": tk.BooleanVar(value=profile.get("wake", True)), "updates": tk.BooleanVar(value=profile.get("updates", True))}
+         "wake": tk.BooleanVar(value=profile.get("wake", True)), "updates": tk.BooleanVar(value=profile.get("updates", True)),
+         "core": tk.BooleanVar(value=profile.get("core", True))}
     zone_now, zones = _timezones()
     v["timezone"] = tk.StringVar(value=profile.get("timezone", zone_now))
     texts, access = {}, {}
@@ -617,7 +715,9 @@ def wizard(master=None):
         kit.note(frame, WELCOME, color=TEXT, size=11).pack(fill="x")
         kit.note(frame, "\nЭто займёт пару минут. Всё, что вы расскажете, хранится только на этом компьютере. Электронная почта, "
                         "регистрация на сервере и интернет для знакомства не нужны.\n\nПоля со звёздочкой обязательны, остальные можно "
-                        "пропустить и заполнить позже командой «Измени профиль».", size=10).pack(fill="x")
+                        "пропустить и заполнить позже командой «Измени профиль»." + (
+                            "\n\nНа этом компьютере уже есть другой JARVIS. Эта отдельная версия хранит свою память и настройки "
+                            "в своей папке и его данных не касается." if os.environ.get("JARVIS_SEPARATE") else ""), size=10).pack(fill="x")
 
     def person(frame):
         kit.title(frame, "Как к вам обращаться").pack(fill="x", pady=(4, 8))
@@ -670,6 +770,7 @@ def wizard(master=None):
         kit.check(frame, "Ждать слово «Джарвис» через микрофон. Распознаётся на этом компьютере; пока слово не прозвучало, звук не сохраняется и не отправляется.", v["wake"]).pack(fill="x", pady=3)
         kit.check(frame, "Вести журнал входов: когда за компьютером работали и какие программы были впереди. Без клавиш, текста и снимков экрана; хранится 30 дней только здесь.", v["watch"]).pack(fill="x", pady=3)
         kit.check(frame, "Проверять обновления при запуске: запрос к странице обновлений, без передачи каких-либо данных о вас. Ставятся только по вашей команде.", v["updates"]).pack(fill="x", pady=3)
+        kit.check(frame, "Показывать ядро-голограмму JARVIS на рабочем столе.", v["core"]).pack(fill="x")
         kit.note(frame, "\nJARVIS ничего не отправляет разработчику. В интернет уходят только ваши вопросы — тому сервису, чей ключ вы подключили "
                         "(OpenAI, Fish Audio), и распознавание голосовых команд (Google). Действия на компьютере, которые нельзя отменить, "
                         "JARVIS выполняет только после вашего «да».\n\nЛюбое согласие можно изменить позже в «Настройках».", size=10).pack(fill="x")
@@ -778,16 +879,19 @@ def settings_window(master=None, app=None):
     remember, watch, wake = (tk.BooleanVar(value=profile.get("remember", True)), tk.BooleanVar(value=profile.get("watch", False)),
                              tk.BooleanVar(value=profile.get("wake", True)))
     updates = tk.BooleanVar(value=profile.get("updates", True))
+    desk = tk.BooleanVar(value=profile.get("core", True))
     kit.label(body, "Согласия").pack(fill="x", pady=(12, 0))
     kit.check(body, "Запоминать важное из моих слов (долгая память)", remember).pack(fill="x")
     kit.check(body, "Ждать слово «Джарвис» через микрофон", wake).pack(fill="x")
     kit.check(body, "Вести журнал входов за компьютер", watch).pack(fill="x")
     kit.check(body, "Проверять обновления при запуске", updates).pack(fill="x")
+    kit.check(body, "Показывать ядро-голограмму на рабочем столе", desk).pack(fill="x")
     state = tk.StringVar(value="")
     tk.Label(body, textvariable=state, bg=PANEL, fg=AMBER, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=540).pack(fill="x", pady=(8, 0))
 
     def apply(reopen):
-        fresh = update(**store(), remember=bool(remember.get()), watch=bool(watch.get()), wake=bool(wake.get()), updates=bool(updates.get()))
+        fresh = update(**store(), remember=bool(remember.get()), watch=bool(watch.get()), wake=bool(wake.get()), updates=bool(updates.get()),
+                       core=bool(desk.get()))
         apply_consents(fresh)
         if reopen and app is not None:
             window.destroy()
@@ -1097,6 +1201,8 @@ def install(core=None, app=None):
         addressed.jarvis_profile = True
         app.append_message = addressed
     threading.Thread(target=refresh_apps, daemon=True).start()
+    adopt_voice_key()
+    ensure_core()
     if app is not None and not setting("wake", True):
         try:  # владелец не разрешил ждать слово-активацию: микрофон включается только кнопкой «ГОВОРИТЬ»
             app.wake_enabled.clear()
