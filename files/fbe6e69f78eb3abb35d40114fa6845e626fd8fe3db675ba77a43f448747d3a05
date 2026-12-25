@@ -1,0 +1,114 @@
+"""Read-only Windows diagnostics. Model input never becomes shell code."""
+import base64
+import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+import ctypes
+import shutil
+import platform
+
+def fallback(check):
+    if check == 'system':
+        class Memory(ctypes.Structure):
+            _fields_ = [('length',ctypes.c_ulong),('load',ctypes.c_ulong)] + [(n,ctypes.c_ulonglong) for n in ('total','available','page_total','page_available','virtual_total','virtual_available','extended')]
+        memory = Memory(); memory.length = ctypes.sizeof(memory)
+        data = {'Windows':platform.platform(),'LogicalCPUs':os.cpu_count(),'Disks':[], 'limits':'Модель и текущая нагрузка CPU, время запуска ОС недоступны.'}
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
+            data.update(MemoryTotalMB=round(memory.total/1048576),MemoryFreeMB=round(memory.available/1048576),MemoryLoadPercent=memory.load)
+        for letter in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ':
+            root = letter + ':\\'
+            if ctypes.windll.kernel32.GetDriveTypeW(root) != 3:
+                continue
+            try:
+                usage = shutil.disk_usage(root)
+                data['Disks'].append({'Root':root,'Total':usage.total,'Free':usage.free})
+            except OSError:
+                pass
+        return data
+    commands = {'network':['ipconfig.exe','/all'], 'connections':['netstat.exe','-ano']}
+    if check in commands:
+        argv = commands[check]
+        executable = Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/argv[0]
+        result = subprocess.run([str(executable),*argv[1:]],capture_output=True,timeout=12,
+            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),shell=False)
+        encoding = 'cp' + str(ctypes.windll.kernel32.GetOEMCP())
+        text = result.stdout.decode(encoding,errors='replace')
+        if result.returncode or not text.strip():
+            return {'error': result.stderr.decode(encoding,errors='replace')[:1000] or 'Нет данных.'}
+        return {'source':argv[0],'output':text[:14000],'truncated':len(text)>14000,
+                'limits':'Снимок стандартной команды Windows. Для имён процессов сопоставь PID с проверкой processes; её список также ограничен.'}
+    return None
+
+SCRIPTS = {
+    'system': r"""
+$os = Get-CimInstance Win32_OperatingSystem
+$cpu = @(Get-CimInstance Win32_Processor | Select-Object Name,LoadPercentage)
+$disks = @(Get-PSDrive -PSProvider FileSystem | Select-Object Name,Root,Used,Free)
+[pscustomobject]@{Windows=$os.Caption;Version=$os.Version;LastBoot=$os.LastBootUpTime.ToString('o');MemoryTotalMB=[math]::Round($os.TotalVisibleMemorySize/1024);MemoryFreeMB=[math]::Round($os.FreePhysicalMemory/1024);CPU=$cpu;Disks=$disks} | ConvertTo-Json -Depth 5 -Compress
+""",
+    'processes': r"""
+$all = @(Get-Process)
+[pscustomobject]@{Total=$all.Count;TopByMemory=@($all | Sort-Object WorkingSet64 -Descending | Select-Object -First 25 Id,ProcessName,@{n='MemoryMB';e={[math]::Round($_.WorkingSet64/1MB)}},CPU);Note='CPU is cumulative processor seconds, not current CPU percent.'} | ConvertTo-Json -Depth 4 -Compress
+""",
+    'network': r"""
+[pscustomobject]@{Adapters=@(Get-NetAdapter | Select-Object Name,InterfaceDescription,Status,LinkSpeed);Addresses=@(Get-NetIPAddress | Select-Object InterfaceAlias,AddressFamily,IPAddress,PrefixLength);DNS=@(Get-DnsClientServerAddress | Select-Object InterfaceAlias,AddressFamily,ServerAddresses);DefaultRoutes=@(Get-NetRoute | Where-Object {$_.DestinationPrefix -in @('0.0.0.0/0','::/0')} | Select-Object InterfaceAlias,NextHop,RouteMetric)} | ConvertTo-Json -Depth 5 -Compress
+""",
+    'connections': r"""
+$processes = @{}; Get-Process | ForEach-Object {$processes[[int]$_.Id]=$_.ProcessName}
+$all = @(Get-NetTCPConnection)
+$rows = @($all | Sort-Object State,OwningProcess | Select-Object -First 100 LocalAddress,LocalPort,RemoteAddress,RemotePort,State,OwningProcess,@{n='ProcessName';e={$processes[[int]$_.OwningProcess]}})
+$udp = @(Get-NetUDPEndpoint)
+[pscustomobject]@{TCPCount=$all.Count;TCP=$rows;TCPTruncated=($all.Count -gt 100);UDPCount=$udp.Count;UDP=@($udp | Select-Object -First 40 LocalAddress,LocalPort,OwningProcess);UDPTruncated=($udp.Count -gt 40)} | ConvertTo-Json -Depth 4 -Compress
+""",
+    'security': r"""
+$result = [ordered]@{}
+try {$result.Defender = Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureLastUpdated,QuickScanEndTime} catch {$result.DefenderError=$_.Exception.Message}
+try {$result.Firewall = @(Get-NetFirewallProfile | Select-Object Name,Enabled,DefaultInboundAction,DefaultOutboundAction)} catch {$result.FirewallError=$_.Exception.Message}
+try {$result.RemoteDesktopDisabled = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections).fDenyTSConnections} catch {$result.RemoteDesktopError=$_.Exception.Message}
+try {$result.Services = @(Get-Service -Name WinRM,TermService,RemoteRegistry -ErrorAction Stop | Select-Object Name,Status,StartType)} catch {$result.ServicesError=$_.Exception.Message}
+$result | ConvertTo-Json -Depth 5 -Compress
+""",
+    'internet': r"""
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$r=[ordered]@{}
+try {$r.DNS=@(Resolve-DnsName www.microsoft.com -Type A -DnsOnly -QuickTimeout | Where-Object {$_.IPAddress} | Select-Object -ExpandProperty IPAddress)} catch {$r.DNSError=$_.Exception.Message}
+try {$response=Invoke-WebRequest -Uri 'https://www.microsoft.com' -Method Head -UseBasicParsing -TimeoutSec 8; $r.HTTPSStatus=[int]$response.StatusCode} catch {$r.HTTPSError=$_.Exception.Message}
+$r | ConvertTo-Json -Compress
+""",
+}
+
+def run(check):
+    if check not in SCRIPTS:
+        return {'error': 'Неизвестная проверка.', 'available': list(SCRIPTS)}
+    preamble = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding; $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue';\n"
+    wrapped = preamble + "try {\n" + SCRIPTS[check] + "\n} catch { [pscustomobject]@{error=$_.Exception.Message} | ConvertTo-Json -Compress; exit 1 }"
+    encoded = base64.b64encode(wrapped.encode('utf-16-le')).decode('ascii')
+    executable = Path(os.environ.get('SystemRoot', r'C:\Windows'))/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    result = {'check': check, 'time': datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
+              'read_only': True, 'limits': 'Разовый снимок. Недоступная проверка не означает отсутствие проблем. Сетевое соединение само по себе не доказывает удалённый доступ или вредоносность.'}
+    try:
+        process = subprocess.run([str(executable), '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+            capture_output=True, encoding='utf-8', errors='replace', timeout=20,
+            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0), shell=False)
+        raw = process.stdout.strip().lstrip('\ufeff')
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = {'error': (process.stderr or raw or 'Проверка не вернула данных.')[:2000]}
+        result['data'] = data
+        result['status'] = 'unavailable' if process.returncode or (isinstance(data,dict) and 'error' in data) else 'partial' if isinstance(data,dict) and any(k.endswith('Error') for k in data) else 'ok'
+    except subprocess.TimeoutExpired:
+        result.update(status='unavailable',error='Проверка превысила 20 секунд. Не завершена.')
+    except OSError as e:
+        result.update(status='unavailable',error=str(e))
+    if result['status'] == 'unavailable' and check in {'system','network','connections'}:
+        try:
+            extra = fallback(check)
+            if extra and 'error' not in extra:
+                result['primary_error'] = result.pop('data',result.get('error','Основной интерфейс недоступен.'))
+                result.update(status='partial',data=extra)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            result['fallback_error'] = str(e)
+    return result

@@ -1,0 +1,874 @@
+"""Презентации PowerPoint (.pptx) и документы PDF в поручениях JARVIS — без Office и без сторонних библиотек.
+
+Раньше поручение умело только Word и Excel, а про PDF и PowerPoint отвечало «создавать нечем». Теперь есть два инструмента:
+  - make_slides — настоящая презентация .pptx: титульный слайд, слайды с заголовком и пунктами, тёмное или светлое оформление,
+    длинные слайды сами делятся на продолжения, размер шрифта подбирается по количеству текста;
+  - make_pdf — настоящий PDF с текстом (его можно выделять и искать): заголовки, абзацы, списки, **жирный**, таблицы,
+    номера страниц. Шрифт берётся из Windows и вкладывается в файл только нужными буквами, поэтому PDF получается маленьким
+    и одинаково выглядит на любом устройстве.
+
+Безопасность (не ослаблять):
+  - файлы создаются по тем же правилам, что Word и Excel: рабочая зона поручений — сразу, любое другое место — только после «да»
+    владельца; запретные папки, системные каталоги, файлы ключей и паролей закрыты; прежняя версия файла сохраняется в
+    Documents\\JARVIS\\Копии документов;
+  - ничего не запускается и не скачивается: файл собирается в памяти и записывается на диск; шрифт только читается из папки Windows;
+  - готовый файл перечитывается и проверяется (целость архива и разметки, таблица ссылок PDF), и только потом о нём докладывается.
+Подключается из jarvis_attach.install() после мастерской. Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_slides.py pdf "путь.pdf"   или   py -3 jarvis_slides.py pptx "путь.pptx"
+"""
+import os
+import re
+import struct
+import sys
+import unicodedata
+import zipfile
+import zlib
+from datetime import datetime, timezone
+from pathlib import Path
+from xml.etree import ElementTree
+from xml.sax.saxutils import escape
+
+FONT_FOLDER = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+FONT_PAIRS = [("arial.ttf", "arialbd.ttf"), ("segoeui.ttf", "segoeuib.ttf"), ("tahoma.ttf", "tahomabd.ttf"), ("verdana.ttf", "verdanab.ttf")]
+LABELS = {"make_slides": "собираю презентацию", "make_pdf": "собираю PDF"}
+OLD_RULE = " Старые .doc и .xls, PDF и PowerPoint создавать нечем — скажи об этом в отчёте, если просили именно их."
+RULE = ("\nПрезентацию PowerPoint (.pptx) создавай инструментом make_slides: на слайде заголовок до 8 слов и 3–6 коротких пунктов, "
+        "одна мысль на слайд, без сплошного текста; цифры и примеры лучше общих слов. PDF создавай инструментом make_pdf "
+        "(разметка та же, что у make_word). Старые .doc и .xls создавать нечем — скажи об этом в отчёте, если просили именно их.\n")
+TEXTS = {}  # путь → текст созданного файла: его читает приёмка работы
+
+
+# ---------------------------------------------------------------------------------------------------------- шрифт
+
+def checksum(data):
+    data += b"\0" * (-len(data) % 4)
+    return sum(struct.unpack(f">{len(data) // 4}I", data)) & 0xFFFFFFFF
+
+
+class Font:
+    """Шрифт TrueType из Windows: какие в нём буквы, какой они ширины, и как вырезать из него только нужные."""
+
+    def __init__(self, path):
+        self.name, self.data = Path(path).stem, Path(path).read_bytes()
+        if self.data[:4] not in (b"\x00\x01\x00\x00", b"true"):
+            raise ValueError("не TrueType")
+        self.tables = {}
+        for index in range(struct.unpack(">H", self.data[4:6])[0]):
+            tag, _, offset, length = struct.unpack(">4sIII", self.data[12 + 16 * index:28 + 16 * index])
+            self.tables[tag.decode("latin-1")] = (offset, length)
+        head, hhea, os2 = self.table("head"), self.table("hhea"), self.table("OS/2")
+        self.units = struct.unpack(">H", head[18:20])[0]
+        self.box = struct.unpack(">4h", head[36:44])
+        self.long_loca = struct.unpack(">h", head[50:52])[0]
+        self.ascent, self.descent = struct.unpack(">hh", hhea[4:8])
+        self.count = struct.unpack(">H", self.table("maxp")[4:6])[0]
+        metrics, hmtx = struct.unpack(">H", hhea[34:36])[0], self.table("hmtx")
+        self.widths = [struct.unpack(">H", hmtx[4 * index:4 * index + 2])[0] for index in range(metrics)]
+        rights = struct.unpack(">H", os2[8:10])[0]
+        self.free = not rights & 0x0202  # владелец шрифта разрешил вкладывать его в документы
+        self.cap = struct.unpack(">h", os2[88:90])[0] if len(os2) >= 90 and struct.unpack(">H", os2[:2])[0] >= 2 else round(self.ascent * 0.72)
+        self.cmap = self.letters()
+
+    def table(self, tag):
+        offset, length = self.tables[tag]
+        return self.data[offset:offset + length]
+
+    def width(self, glyph):
+        return self.widths[glyph] if glyph < len(self.widths) else self.widths[-1]
+
+    def letters(self):
+        """Таблица «символ → номер знака в шрифте»."""
+        cmap, best = self.table("cmap"), None
+        for index in range(struct.unpack(">H", cmap[2:4])[0]):
+            platform, encoding, offset = struct.unpack(">HHI", cmap[4 + 8 * index:12 + 8 * index])
+            kind = struct.unpack(">H", cmap[offset:offset + 2])[0]
+            rank = {(3, 10, 12): 3, (0, 4, 12): 3, (3, 1, 4): 2, (0, 3, 4): 2}.get((platform, encoding, kind), 0)
+            if rank and (best is None or rank > best[0]):
+                best = (rank, kind, offset)
+        if best is None:
+            raise ValueError("в шрифте нет таблицы символов")
+        _, kind, at = best
+        found = {}
+        if kind == 12:
+            for index in range(struct.unpack(">I", cmap[at + 12:at + 16])[0]):
+                start, end, glyph = struct.unpack(">III", cmap[at + 16 + 12 * index:at + 28 + 12 * index])
+                for code in range(start, min(end, start + 70000) + 1):
+                    found[code] = glyph + code - start
+            return found
+        segments = struct.unpack(">H", cmap[at + 6:at + 8])[0] // 2
+        ends = struct.unpack(f">{segments}H", cmap[at + 14:at + 14 + 2 * segments])
+        position = at + 16 + 2 * segments
+        starts = struct.unpack(f">{segments}H", cmap[position:position + 2 * segments])
+        deltas = struct.unpack(f">{segments}h", cmap[position + 2 * segments:position + 4 * segments])
+        shifts_at = position + 4 * segments
+        shifts = struct.unpack(f">{segments}H", cmap[shifts_at:shifts_at + 2 * segments])
+        for index in range(segments):
+            for code in range(starts[index], ends[index] + 1):
+                if code == 0xFFFF:
+                    continue
+                if shifts[index] == 0:
+                    glyph = (code + deltas[index]) & 0xFFFF
+                else:
+                    place = shifts_at + 2 * index + shifts[index] + 2 * (code - starts[index])
+                    glyph = struct.unpack(">H", cmap[place:place + 2])[0]
+                    glyph = (glyph + deltas[index]) & 0xFFFF if glyph else 0
+                if glyph:
+                    found[code] = glyph
+        return found
+
+    def subset(self, used):
+        """Тот же шрифт, но только с нужными знаками (номера знаков сохраняются): файл в десятки раз меньше."""
+        loca, glyf = self.table("loca"), self.table("glyf")
+        if self.long_loca:
+            offsets = struct.unpack(f">{self.count + 1}I", loca[:4 * (self.count + 1)])
+        else:
+            offsets = [2 * value for value in struct.unpack(f">{self.count + 1}H", loca[:2 * (self.count + 1)])]
+        keep, queue = set(), [0] + list(used)
+        while queue:
+            glyph = queue.pop()
+            if glyph in keep or glyph >= self.count:
+                continue
+            keep.add(glyph)
+            part = glyf[offsets[glyph]:offsets[glyph + 1]]
+            if len(part) >= 10 and struct.unpack(">h", part[:2])[0] < 0:  # составной знак: нужны и его части
+                position = 10
+                while position + 4 <= len(part):
+                    flags, child = struct.unpack(">HH", part[position:position + 4])
+                    queue.append(child)
+                    position += 4 + (4 if flags & 1 else 2) + (2 if flags & 8 else 4 if flags & 0x40 else 8 if flags & 0x80 else 0)
+                    if not flags & 0x20:
+                        break
+        body, places = bytearray(), []
+        for glyph in range(self.count):
+            places.append(len(body))
+            if glyph in keep:
+                part = glyf[offsets[glyph]:offsets[glyph + 1]]
+                body += part + b"\0" * (-len(part) % 4)
+        places.append(len(body))
+        head = bytearray(self.table("head"))
+        head[8:12], head[50:52] = b"\0\0\0\0", struct.pack(">h", 1)
+        tables = {"head": bytes(head), "hhea": self.table("hhea"), "maxp": self.table("maxp"), "hmtx": self.table("hmtx"),
+                  "loca": struct.pack(f">{len(places)}I", *places), "glyf": bytes(body)}
+        for tag in ("cvt ", "fpgm", "prep"):
+            if tag in self.tables:
+                tables[tag] = self.table(tag)
+        tags = sorted(tables)
+        power = 1 << (len(tags).bit_length() - 1)
+        font = bytearray(struct.pack(">IHHHH", 0x00010000, len(tags), power * 16, len(tags).bit_length() - 1, len(tags) * 16 - power * 16))
+        offset, records, content, head_at = 12 + 16 * len(tags), b"", b"", 0
+        for tag in tags:
+            padded = tables[tag] + b"\0" * (-len(tables[tag]) % 4)
+            if tag == "head":
+                head_at = offset + len(content)
+            records += struct.pack(">4sIII", tag.encode("latin-1"), checksum(padded), offset + len(content), len(tables[tag]))
+            content += padded
+        font += records + content
+        font[head_at + 8:head_at + 12] = struct.pack(">I", (0xB1B0AFBA - checksum(bytes(font))) & 0xFFFFFFFF)
+        return bytes(font)
+
+
+FOUND = {}
+
+
+def fonts():
+    """Обычный и жирный шрифт с русскими буквами, который разрешено вкладывать в документы."""
+    if "pair" not in FOUND:
+        for regular, bold in FONT_PAIRS:
+            try:
+                pair = (Font(FONT_FOLDER / regular), Font(FONT_FOLDER / bold))
+            except (OSError, ValueError, KeyError, struct.error):
+                continue
+            if all(font.free and ord("Я") in font.cmap and "glyf" in font.tables for font in pair):
+                FOUND["pair"] = pair
+                break
+        else:
+            raise ValueError("В Windows не нашлось подходящего шрифта (Arial, Segoe UI, Tahoma, Verdana) — PDF собрать нечем.")
+    return FOUND["pair"]
+
+
+# ------------------------------------------------------------------------------------------------------------ PDF
+
+def tidy(text):
+    """Текст для документа: без управляющих знаков; редкие пробелы — обычными."""
+    text = str(text or "").replace("\t", "    ").replace("\u00a0", " ").replace("\u202f", " ").replace("\u2009", " ").replace("\ufeff", "")
+    return "".join(char for char in text if char == "\n" or unicodedata.category(char)[0] != "C")
+
+
+def inline(text, bold=False):
+    """«обычный **жирный** обычный» → куски (текст, жирный). Курсив и код остаются обычным текстом."""
+    runs = []
+    for index, part in enumerate(re.split(r"\*\*(.+?)\*\*", text)):
+        part = re.sub(r"(?<![\w*])\*(\S(?:.*?\S)?)\*(?![\w*])", r"\1", part).replace("`", "")
+        if part:
+            runs.append((part, bold or index % 2 == 1))
+    return runs
+
+
+def parse(content):
+    """Простая разметка → блоки документа."""
+    blocks, text, rows = [], [], []
+
+    def flush():
+        if text:
+            blocks.append(("text", list(text)))
+            text.clear()
+        if rows:
+            blocks.append(("table", [row for row in rows]))
+            rows.clear()
+
+    for raw in tidy(content).split("\n"):
+        line = raw.strip()
+        if line.startswith("|") and line.endswith("|") and len(line) > 2:
+            cells = [cell.strip() for cell in line[1:-1].split("|")]
+            if text:
+                flush()
+            if not all(re.fullmatch(r":?-{2,}:?", cell) for cell in cells):  # строка-разделитель шапки не нужна
+                rows.append(cells)
+            continue
+        if rows:
+            flush()
+        check = re.match(r"(?:[-*•–]\s+)?\[([ xXхХ✓✔]?)\]\s+(.+)", line)
+        heading = re.match(r"(#{1,3})\s+(.+)", line)
+        bullet = re.match(r"[-*•–]\s+(.+)", line)
+        number = re.match(r"(\d{1,3}[.)])\s+(.+)", line)
+        if not line:
+            flush()
+        elif re.fullmatch(r"[-*_]{3,}", line):
+            flush()
+            blocks.append(("rule", None))
+        elif check:
+            flush()
+            blocks.append(("check", (bool(check[1].strip()), check[2])))
+        elif heading:
+            flush()
+            blocks.append((f"h{len(heading[1])}", heading[2].strip(" #")))
+        elif bullet:
+            flush()
+            blocks.append(("bullet", (len(raw) - len(raw.lstrip()) >= 2, bullet[1])))
+        elif number:
+            flush()
+            blocks.append(("number", (number[1], number[2])))
+        else:
+            text.append(line)
+    flush()
+    return blocks
+
+
+class Pdf:
+    """Страницы A4: текст раскладывается по строкам и страницам, в конце всё записывается одним файлом."""
+    WIDTH, HEIGHT, MARGIN = 595.28, 841.89, 62.0
+
+    def __init__(self):
+        self.fonts = fonts()
+        self.used, self.back = ({0}, {0}), ({}, {})
+        self.pages, self.plain, self.missing = [], [], 0
+        self.page()
+
+    def page(self):
+        self.ops = []
+        self.pages.append(self.ops)
+        self.y = self.HEIGHT - self.MARGIN
+
+    def glyph(self, char, bold):
+        font = self.fonts[bold]
+        return font.cmap.get(ord(char)) or font.cmap.get(ord("?"), 0)
+
+    def measure(self, text, size, bold):
+        font = self.fonts[bold]
+        return sum(font.width(self.glyph(char, bold)) for char in text) * size / font.units
+
+    def show(self, x, y, text, size, bold, grey=0.13):
+        if not text:
+            return
+        codes, font = [], self.fonts[bold]
+        for char in text:
+            glyph = font.cmap.get(ord(char))
+            if glyph is None:
+                glyph, char = font.cmap.get(ord("?"), 0), "?"
+                self.missing += 1
+            codes.append(glyph)
+            self.used[bold].add(glyph)
+            self.back[bold].setdefault(glyph, char)
+        self.ops.append(f"{grey:.2f} g BT /F{bold + 1} {size:g} Tf {x:.2f} {y:.2f} Td <{''.join(f'{code:04X}' for code in codes)}> Tj ET")
+
+    def wrap(self, runs, size, width):
+        """Куски текста → строки, каждая строка — куски (текст, жирный) вместе с пробелами."""
+        tokens, space = [], True
+        for text, bold in runs:
+            for part in re.split(r"(\s+)", text):
+                if not part:
+                    continue
+                if part.isspace():
+                    space = True
+                    continue
+                while self.measure(part, size, bold) > width and len(part) > 1:  # слово длиннее строки — режем
+                    cut = len(part) - 1
+                    while cut > 1 and self.measure(part[:cut], size, bold) > width:
+                        cut -= 1
+                    tokens.append((part[:cut], bold, not space and bool(tokens)))
+                    part, space = part[cut:], True
+                tokens.append((part, bold, not space and bool(tokens)))
+                space = False
+        lines, line, used, index = [], [], 0.0, 0
+        while index < len(tokens):
+            atom = [tokens[index]]
+            while index + len(atom) < len(tokens) and tokens[index + len(atom)][2]:
+                atom.append(tokens[index + len(atom)])
+            index += len(atom)
+            need = sum(self.measure(word, size, bold) for word, bold, _ in atom)
+            gap = self.measure(" ", size, line[-1][1]) if line else 0.0
+            if line and used + gap + need > width:
+                lines.append(line)
+                line, used, gap = [], 0.0, 0.0
+            if line:
+                line[-1] = (line[-1][0] + " ", line[-1][1])
+            for word, bold, _ in atom:
+                if line and line[-1][1] == bold:
+                    line[-1] = (line[-1][0] + word, bold)
+                else:
+                    line.append((word, bold))
+            used += gap + need
+        if line:
+            lines.append(line)
+        return lines
+
+    def block(self, runs, size=11.0, left=0.0, lead=1.42, after=6.0, mark="", grey=0.13, together=0, box=None):
+        lines = self.wrap(runs, size, self.WIDTH - 2 * self.MARGIN - left)
+        if not lines:
+            return
+        step = size * lead
+        if self.y - step * min(len(lines), 2) - together < self.MARGIN:
+            self.page()
+        self.plain.append(("[x] " if box else "[ ] " if box is not None else "") + (mark + " " if mark else "") + "".join(text for line in lines for text, _ in line + [(" ", 0)]).strip())
+        for index, line in enumerate(lines):
+            if self.y - step < self.MARGIN:
+                self.page()
+            base, x = self.y - size * 0.95, self.MARGIN + left
+            if mark and index == 0:
+                self.show(x - self.measure(mark, size, 0) - 5, base, mark, size, 0, 0.35)
+            if box is not None and index == 0:  # квадратик для галочки; отмеченный — с галочкой внутри
+                side, at = size * 0.78, x - size * 0.78 - 6
+                self.ops.append(f"0.35 G 0.8 w {at:.2f} {base - 1:.2f} {side:.2f} {side:.2f} re S")
+                if box:
+                    self.ops.append(f"0.13 G 1.3 w {at + side * 0.2:.2f} {base - 1 + side * 0.5:.2f} m {at + side * 0.42:.2f} {base - 1 + side * 0.22:.2f} l "
+                                    f"{at + side * 0.82:.2f} {base - 1 + side * 0.8:.2f} l S")
+            for text, bold in line:
+                self.show(x, base, text, size, bold, grey)
+                x += self.measure(text, size, bold)
+            self.y -= step
+        self.y -= after
+
+    def space(self, points):
+        if self.y < self.HEIGHT - self.MARGIN:  # в начале страницы отступ не нужен
+            self.y -= points
+
+    def rule(self, accent=False):
+        self.ops.append(("0.85 0.55 0.16 RG 1.6 w" if accent else "0.78 G 0.6 w") +
+                        f" {self.MARGIN:.2f} {self.y:.2f} m {self.MARGIN + (120 if accent else self.WIDTH - 2 * self.MARGIN):.2f} {self.y:.2f} l S")
+        self.y -= 12
+
+    def table(self, rows):
+        columns = max(len(row) for row in rows)
+        rows = [row + [""] * (columns - len(row)) for row in rows]
+        total, size, lead, pad = self.WIDTH - 2 * self.MARGIN, 9.5, 12.6, 4.5
+        weight = [min(40, max(6, max(len(row[column]) for row in rows))) for column in range(columns)]
+        widths = [total * value / sum(weight) for value in weight]
+        limit = int((self.HEIGHT - 2 * self.MARGIN - 2 * pad) // lead)
+        for index, row in enumerate(rows):
+            cells = [self.wrap(inline(cell, index == 0), size, widths[column] - 2 * pad)[:limit] for column, cell in enumerate(row)]
+            height = max(1, max(len(lines) for lines in cells)) * lead + 2 * pad
+            if self.y - height < self.MARGIN:
+                self.page()
+            top, x = self.y, self.MARGIN
+            if index == 0:
+                self.ops.append(f"0.93 g {x:.2f} {top - height:.2f} {total:.2f} {height:.2f} re f")
+            for column, lines in enumerate(cells):
+                base = top - pad - size * 0.95
+                for line in lines:
+                    at = x + pad
+                    for text, bold in line:
+                        self.show(at, base, text, size, bold)
+                        at += self.measure(text, size, bold)
+                    base -= lead
+                self.ops.append(f"0.72 G 0.5 w {x:.2f} {top - height:.2f} {widths[column]:.2f} {height:.2f} re S")
+                x += widths[column]
+            self.plain.append(" | ".join(row))
+            self.y = top - height
+        self.y -= 10
+
+    def save(self, path, title):
+        for number, ops in enumerate(self.pages, 1):
+            if len(self.pages) > 1:
+                self.ops = ops
+                self.show((self.WIDTH - self.measure(str(number), 9, 0)) / 2, 32, str(number), 9, 0, 0.5)
+        objects = [b"", b""]  # 1 — каталог, 2 — список страниц
+
+        def add(body):
+            objects.append(body if isinstance(body, bytes) else body.encode("ascii"))
+            return len(objects)
+
+        def stream(extra, data):
+            packed = zlib.compress(data, 9)
+            return f"<< {extra}/Length {len(packed)} /Filter /FlateDecode >>\nstream\n".encode("ascii") + packed + b"\nendstream"
+
+        refs = []
+        for index, font in enumerate(self.fonts):
+            used, scale = sorted(self.used[index]), 1000 / font.units
+            data = font.subset(used)
+            name = f"JARVS{'AB'[index]}+{re.sub(r'[^A-Za-z0-9]', '', font.name) or 'Font'}"
+            file = add(stream(f"/Length1 {len(data)} ", data))
+            descriptor = add(f"<< /Type /FontDescriptor /FontName /{name} /Flags 4 /FontBBox [{' '.join(f'{value * scale:.0f}' for value in font.box)}] "
+                             f"/ItalicAngle 0 /Ascent {font.ascent * scale:.0f} /Descent {font.descent * scale:.0f} /CapHeight {font.cap * scale:.0f} "
+                             f"/StemV {140 if index else 80} /FontFile2 {file} 0 R >>")
+            child = add(f"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+                        f"/FontDescriptor {descriptor} 0 R /DW 1000 /W [{' '.join(f'{glyph} [{font.width(glyph) * scale:.0f}]' for glyph in used)}] /CIDToGIDMap /Identity >>")
+            pairs = [(glyph, self.back[index][glyph]) for glyph in used if glyph in self.back[index]]
+            lines = ["/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap",
+                     "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def", "/CMapName /Adobe-Identity-UCS def", "/CMapType 2 def",
+                     "1 begincodespacerange", "<0000> <FFFF>", "endcodespacerange"]
+            for start in range(0, len(pairs), 100):
+                chunk = pairs[start:start + 100]
+                lines += [f"{len(chunk)} beginbfchar"] + [f"<{glyph:04X}> <{char.encode('utf-16-be').hex().upper()}>" for glyph, char in chunk] + ["endbfchar"]
+            lines += ["endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"]
+            unicode = add(stream("", "\n".join(lines).encode("ascii")))
+            refs.append(add(f"<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H /DescendantFonts [{child} 0 R] /ToUnicode {unicode} 0 R >>"))
+        kids = []
+        for ops in self.pages:
+            content = add(stream("", "\n".join(ops).encode("ascii")))
+            kids.append(add(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {self.WIDTH} {self.HEIGHT}] "
+                            f"/Resources << /Font << /F1 {refs[0]} 0 R /F2 {refs[1]} 0 R >> >> /Contents {content} 0 R >>"))
+        objects[0] = b"<< /Type /Catalog /Pages 2 0 R /Lang (ru-RU) >>"
+        objects[1] = f"<< /Type /Pages /Count {len(kids)} /Kids [{' '.join(f'{kid} 0 R' for kid in kids)}] >>".encode("ascii")
+        name = ("\ufeff" + title).encode("utf-16-be").hex().upper()
+        info = add(f"<< /Title <{name}> /Producer (JARVIS) /CreationDate (D:{datetime.now():%Y%m%d%H%M%S}) >>")
+        out, offsets = bytearray(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n"), []
+        for number, body in enumerate(objects, 1):
+            offsets.append(len(out))
+            out += f"{number} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
+        start = len(out)
+        out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii") + b"".join(f"{offset:010d} 00000 n \n".encode("ascii") for offset in offsets)
+        out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R /Info {info} 0 R >>\nstartxref\n{start}\n%%EOF\n".encode("ascii")
+        fresh = Path(path).with_name(Path(path).name + ".new")
+        fresh.write_bytes(bytes(out))
+        os.replace(fresh, path)
+
+
+def write_pdf(path, title, content):
+    blocks = parse(content)
+    if not blocks:
+        raise ValueError("Документ пуст: в content нет текста.")
+    title = " ".join(tidy(title).split())
+    if blocks and blocks[0][0] == "h1" and (not title or blocks[0][1].casefold() == title.casefold()):
+        title = title or blocks[0][1]
+        blocks = blocks[1:]
+    doc, count = Pdf(), 0
+    if title:
+        doc.block(inline(title, True), size=22, lead=1.22, after=7)
+        doc.rule(accent=True)
+        doc.y -= 4
+    for kind, value in blocks:
+        if kind == "h1":
+            doc.space(12)
+            doc.block(inline(value, True), size=17, lead=1.25, after=6, together=40)
+        elif kind == "h2":
+            doc.space(9)
+            doc.block(inline(value, True), size=13.5, lead=1.28, after=5, together=36)
+        elif kind == "h3":
+            doc.space(6)
+            doc.block(inline(value, True), size=11.5, lead=1.3, after=4, together=32)
+        elif kind == "bullet":
+            doc.block(inline(value[1]), left=32 if value[0] else 16, after=3, mark="–" if value[0] else "•")
+        elif kind == "number":
+            doc.block(inline(value[1]), left=22, after=3, mark=value[0])
+        elif kind == "check":
+            doc.block(inline(value[1]), left=18, after=3, box=value[0])
+        elif kind == "table":
+            doc.table(value)
+        elif kind == "rule":
+            doc.rule()
+        else:
+            for index, part in enumerate(value):
+                doc.block(inline(part), after=7 if index == len(value) - 1 else 2)
+        count += 1
+    doc.save(path, title or Path(path).stem)
+    plain = "\n".join(doc.plain)
+    result = {"pages": len(doc.pages), "blocks": count, "text": plain}
+    if doc.missing:
+        result["replaced_characters"] = doc.missing
+        result["replaced_note"] = "Знаки, которых нет в шрифте (например, эмодзи), заменены на «?». Убери их из текста, если это заметно."
+    return result
+
+
+def check_pdf(path):
+    """Перечитывает PDF: заголовок, таблица ссылок и число страниц сходятся."""
+    data = Path(path).read_bytes()
+    if not data.startswith(b"%PDF-1.") or not data.rstrip().endswith(b"%%EOF"):
+        raise ValueError("Файл записан с ошибкой: это не PDF.")
+    start = int(re.search(rb"startxref\s+(\d+)\s+%%EOF\s*$", data)[1])
+    head = re.match(rb"xref\n0 (\d+)\n", data[start:start + 40])
+    if not head:
+        raise ValueError("Файл записан с ошибкой: нет таблицы ссылок.")
+    table = data[start + head.end():]
+    for number in range(1, int(head[1])):
+        offset = int(table[20 * number:20 * number + 10])
+        if not data[offset:offset + 20].startswith(f"{number} 0 obj".encode("ascii")):
+            raise ValueError(f"Файл записан с ошибкой: объект {number} не на месте.")
+    return len(re.findall(rb"/Type /Page ", data))
+
+
+# ----------------------------------------------------------------------------------------------------- PowerPoint
+
+A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+NS = f'xmlns:a="{A}" xmlns:r="{R}" xmlns:p="{P}"'
+HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+INCH = 914400
+STYLES = {"dark": {"back": "0B0F14", "title": "F3E9D2", "text": "D9DEE4", "muted": "8A939C", "accent": "E0922F"},
+          "light": {"back": "FFFFFF", "title": "14181D", "text": "2B333B", "muted": "7A838C", "accent": "D9822B"}}
+GROUP = ('<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
+         '<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>')
+
+
+def emu(inches):
+    return round(inches * INCH)
+
+
+def frame(x, y, width, height):
+    return f'<a:xfrm><a:off x="{emu(x)}" y="{emu(y)}"/><a:ext cx="{emu(width)}" cy="{emu(height)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+
+
+def run(text, size, colour, bold=False):
+    return (f'<a:r><a:rPr lang="ru-RU" sz="{round(size * 100)}" b="{int(bold)}" dirty="0"><a:solidFill><a:srgbClr val="{colour}"/></a:solidFill>'
+            f'<a:latin typeface="Arial"/><a:cs typeface="Arial"/></a:rPr><a:t>{escape(text)}</a:t></a:r>')
+
+
+def runs(text, size, colour, bold=False):
+    return "".join(run(part, size, colour, flag) for part, flag in inline(text, bold)) or run("", size, colour, bold)
+
+
+def holder(number, name, kind, place, body, anchor="t"):
+    """Место для текста: PowerPoint узнаёт в нём заголовок или содержимое слайда."""
+    return (f'<p:sp><p:nvSpPr><p:cNvPr id="{number}" name="{name}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph {kind}/></p:nvPr></p:nvSpPr>'
+            f'<p:spPr>{place}</p:spPr><p:txBody><a:bodyPr vert="horz" wrap="square" lIns="91440" tIns="45720" rIns="91440" bIns="45720" rtlCol="0" anchor="{anchor}">'
+            f'<a:normAutofit/></a:bodyPr><a:lstStyle/>{body}</p:txBody></p:sp>')
+
+
+def shape(number, name, place, colour):
+    return (f'<p:sp><p:nvSpPr><p:cNvPr id="{number}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>{place}<a:solidFill><a:srgbClr val="{colour}"/></a:solidFill>'
+            f'<a:ln><a:noFill/></a:ln></p:spPr><p:txBody><a:bodyPr rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:endParaRPr lang="ru-RU" dirty="0"/></a:p></p:txBody></p:sp>')
+
+
+def label(number, name, place, text, size, colour, align="r"):
+    return (f'<p:sp><p:nvSpPr><p:cNvPr id="{number}" name="{name}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr>{place}<a:noFill/></p:spPr>'
+            f'<p:txBody><a:bodyPr wrap="square" rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="{align}"/>{run(text, size, colour)}</a:p></p:txBody></p:sp>')
+
+
+def slide_xml(shapes, back):
+    return (f'{HEAD}<p:sld {NS}><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="{back}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>'
+            f'<p:spTree>{GROUP}{shapes}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>')
+
+
+def fit(points):
+    """Размер шрифта, при котором пункты помещаются в поле слайда; None — не помещаются и на самом мелком."""
+    for size in (26, 24, 22, 20, 18, 16, 14):
+        per_line = max(12, int(800 / (0.54 * size)))
+        height = sum(-(-max(1, len(text)) // (per_line - (4 if deep else 0))) * size * 1.2 + size * 0.45 for deep, text in points)
+        if height <= 340:
+            return size
+    return None
+
+
+def paginate(slides):
+    """Слайды, на которых слишком много текста, делятся на продолжения."""
+    result = []
+    for slide in slides:
+        title = " ".join(tidy(slide.get("title", "")).split())
+        points = []
+        for item in slide.get("bullets") or []:
+            raw = tidy(item).replace("\n", " ")
+            text = re.sub(r"^\s*(?:[-*•–]+|\d{1,2}[.)])\s+", "", raw).strip()
+            if text:
+                points.append((bool(re.match(r"\s{2,}\S|\s*[-–]{2}", raw)), text[:600]))
+        part, parts = [], []
+        for point in points:
+            if part and (len(part) >= 9 or fit(part + [point]) is None):
+                parts.append(part)
+                part = []
+            part.append(point)
+        parts.append(part)
+        for index, part in enumerate(parts):
+            result.append((title + (" (продолжение)" if index else ""), part))
+    return result
+
+
+def write_pptx(path, title, subtitle, slides, style="dark"):
+    look = STYLES.get(style) or STYLES["dark"]
+    title, subtitle = " ".join(tidy(title).split()), " ".join(tidy(subtitle).split())
+    pages = paginate(slides)
+    if not title and not pages:
+        raise ValueError("Презентация пуста: нужен заголовок или хотя бы один слайд.")
+    bar = shape(2, "Полоса", frame(0, 0, 0.16, 7.5), look["accent"])
+    parts = []
+    if title:
+        size = 44 if len(title) <= 40 else 36 if len(title) <= 70 else 30
+        body = holder(3, "Заголовок", 'type="ctrTitle"', frame(0.9, 2.0, 11.5, 1.9), f'<a:p><a:pPr algn="l"/>{runs(title, size, look["title"], True)}</a:p>', "b")
+        body += shape(4, "Черта", frame(0.98, 4.02, 1.6, 0.05), look["accent"])
+        body += holder(5, "Подзаголовок", 'type="subTitle" idx="1"', frame(0.9, 4.2, 11.5, 1.2),
+                       f'<a:p><a:pPr marL="0" indent="0" algn="l"><a:buNone/></a:pPr>{runs(subtitle, 22, look["muted"])}</a:p>')
+        parts.append(("title", slide_xml(bar + body, look["back"])))
+    total = len(pages) + len(parts)
+    for number, (heading, points) in enumerate(pages, len(parts) + 1):
+        size = fit(points) or 14
+        lines = ""
+        for deep, text in points:
+            indent = 742950 if deep else 342900
+            lines += (f'<a:p><a:pPr marL="{indent}" indent="-285750" algn="l"><a:spcBef><a:spcPts val="{round(size * 45)}"/></a:spcBef>'
+                      f'<a:buClr><a:srgbClr val="{look["accent"]}"/></a:buClr><a:buFont typeface="Arial"/><a:buChar char="{"–" if deep else "•"}"/></a:pPr>'
+                      f'{runs(text, size - 2 if deep else size, look["text"])}</a:p>')
+        head = 32 if len(heading) <= 48 else 26 if len(heading) <= 80 else 22
+        body = holder(3, "Заголовок", 'type="title"', frame(0.7, 0.45, 11.9, 1.15), f'<a:p><a:pPr algn="l"/>{runs(heading or " ", head, look["title"], True)}</a:p>', "b")
+        body += shape(4, "Черта", frame(0.78, 1.68, 1.2, 0.04), look["accent"])
+        body += holder(5, "Текст", 'idx="1"', frame(0.7, 1.9, 11.9, 4.9), lines or f'<a:p><a:pPr marL="0" indent="0"><a:buNone/></a:pPr>{run("", size, look["text"])}</a:p>')
+        body += label(6, "Номер", frame(11.2, 6.95, 1.75, 0.35), f"{number} / {total}", 11, look["muted"])
+        parts.append(("obj", slide_xml(bar + body, look["back"])))
+
+    def scheme(tag, items):
+        return f"<a:{tag}>" + "".join(items) + f"</a:{tag}>"
+
+    fill = '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+    colours = {"dk1": "14181D", "lt1": "FFFFFF", "dk2": "2B333B", "lt2": "EEF1F4", "accent1": "E0922F", "accent2": "2F6FDE", "accent3": "1D9E75",
+               "accent4": "C74B50", "accent5": "7A52C7", "accent6": "5E6A75", "hlink": "2F6FDE", "folHlink": "7A52C7"}
+    fonts_xml = '<a:latin typeface="Arial"/><a:ea typeface=""/><a:cs typeface=""/>'
+    theme = (f'{HEAD}<a:theme xmlns:a="{A}" name="JARVIS"><a:themeElements><a:clrScheme name="JARVIS">'
+             + "".join(f'<a:{name}><a:srgbClr val="{value}"/></a:{name}>' for name, value in colours.items())
+             + f'</a:clrScheme><a:fontScheme name="JARVIS"><a:majorFont>{fonts_xml}</a:majorFont><a:minorFont>{fonts_xml}</a:minorFont></a:fontScheme>'
+             + '<a:fmtScheme name="JARVIS">' + scheme("fillStyleLst", [fill] * 3)
+             + scheme("lnStyleLst", [f'<a:ln w="{width}" cap="flat" cmpd="sng" algn="ctr">{fill}<a:prstDash val="solid"/></a:ln>' for width in (6350, 12700, 19050)])
+             + scheme("effectStyleLst", ["<a:effectStyle><a:effectLst/></a:effectStyle>"] * 3) + scheme("bgFillStyleLst", [fill] * 3)
+             + "</a:fmtScheme></a:themeElements></a:theme>")
+
+    def level(size, extra=""):
+        return (f'<a:lvl1pPr {extra}algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1">%s<a:defRPr sz="{size}" kern="1200">'
+                '<a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr>')
+
+    sample = '<a:p><a:r><a:rPr lang="ru-RU" dirty="0"/><a:t>%s</a:t></a:r></a:p>'
+    master = (f'{HEAD}<p:sldMaster {NS}><p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg><p:spTree>{GROUP}'
+              + holder(2, "Заголовок", 'type="title"', frame(0.7, 0.45, 11.9, 1.15), sample % "Заголовок", "b")
+              + holder(3, "Текст", 'type="body" idx="1"', frame(0.7, 1.9, 11.9, 4.9), sample % "Текст")
+              + '</p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" '
+              'accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/>'
+              '<p:sldLayoutId id="2147483650" r:id="rId2"/></p:sldLayoutIdLst><p:txStyles><p:titleStyle>'
+              + level(3200) % '<a:lnSpc><a:spcPct val="90000"/></a:lnSpc><a:spcBef><a:spcPct val="0"/></a:spcBef><a:buNone/>' + "</p:titleStyle><p:bodyStyle>"
+              + level(2400, 'marL="342900" indent="-285750" ') % '<a:spcBef><a:spcPts val="1000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="•"/>'
+              + "</p:bodyStyle><p:otherStyle>" + level(1800, 'marL="0" ') % "" + "</p:otherStyle></p:txStyles></p:sldMaster>")
+
+    def layout(kind, name, first, second):
+        return (f'{HEAD}<p:sldLayout {NS} type="{kind}" preserve="1"><p:cSld name="{name}"><p:spTree>{GROUP}{first}{second}</p:spTree></p:cSld>'
+                '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>')
+
+    layouts = [layout("title", "Титульный слайд", holder(2, "Заголовок", 'type="ctrTitle"', frame(0.9, 2.0, 11.5, 1.9), sample % "Заголовок", "b"),
+                      holder(3, "Подзаголовок", 'type="subTitle" idx="1"', frame(0.9, 4.2, 11.5, 1.2), sample % "Подзаголовок")),
+               layout("obj", "Заголовок и текст", holder(2, "Заголовок", 'type="title"', frame(0.7, 0.45, 11.9, 1.15), sample % "Заголовок", "b"),
+                      holder(3, "Текст", 'idx="1"', frame(0.7, 1.9, 11.9, 4.9), sample % "Текст"))]
+
+    def rels(items):
+        return (f'{HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + "".join(f'<Relationship Id="rId{index}" Type="{kind}" Target="{target}"/>' for index, (kind, target) in enumerate(items, 1)) + "</Relationships>")
+
+    kinds = "application/vnd.openxmlformats-officedocument.presentationml."
+    types = (f'{HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+             '<Default Extension="xml" ContentType="application/xml"/>'
+             f'<Override PartName="/ppt/presentation.xml" ContentType="{kinds}presentation.main+xml"/>'
+             f'<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="{kinds}slideMaster+xml"/>'
+             + "".join(f'<Override PartName="/ppt/slideLayouts/slideLayout{index}.xml" ContentType="{kinds}slideLayout+xml"/>' for index in (1, 2))
+             + "".join(f'<Override PartName="/ppt/slides/slide{index}.xml" ContentType="{kinds}slide+xml"/>' for index in range(1, len(parts) + 1))
+             + '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
+             '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
+             '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>')
+    presentation = (f'{HEAD}<p:presentation {NS} saveSubsetFonts="1"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>'
+                    + "".join(f'<p:sldId id="{255 + index}" r:id="rId{index + 2}"/>' for index in range(1, len(parts) + 1))
+                    + f'</p:sldIdLst><p:sldSz cx="{emu(13.333)}" cy="{emu(7.5)}"/><p:notesSz cx="{emu(7.5)}" cy="{emu(10)}"/></p:presentation>')
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    core = (f'{HEAD}<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" '
+            'xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+            f'<dc:title>{escape(title or Path(path).stem)}</dc:title><dc:creator>JARVIS</dc:creator><cp:lastModifiedBy>JARVIS</cp:lastModifiedBy>'
+            f'<dcterms:created xsi:type="dcterms:W3CDTF">{now}</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">{now}</dcterms:modified></cp:coreProperties>')
+    app = (f'{HEAD}<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" '
+           f'xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>JARVIS</Application><Slides>{len(parts)}</Slides></Properties>')
+    files = {"[Content_Types].xml": types,
+             "_rels/.rels": rels([(REL + "/officeDocument", "ppt/presentation.xml"),
+                                  ("http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties", "docProps/core.xml"),
+                                  (REL + "/extended-properties", "docProps/app.xml")]),
+             "docProps/core.xml": core, "docProps/app.xml": app, "ppt/presentation.xml": presentation,
+             "ppt/_rels/presentation.xml.rels": rels([(REL + "/slideMaster", "slideMasters/slideMaster1.xml"), (REL + "/theme", "theme/theme1.xml")]
+                                                     + [(REL + "/slide", f"slides/slide{index}.xml") for index in range(1, len(parts) + 1)]),
+             "ppt/theme/theme1.xml": theme, "ppt/slideMasters/slideMaster1.xml": master,
+             "ppt/slideMasters/_rels/slideMaster1.xml.rels": rels([(REL + "/slideLayout", "../slideLayouts/slideLayout1.xml"),
+                                                                   (REL + "/slideLayout", "../slideLayouts/slideLayout2.xml"), (REL + "/theme", "../theme/theme1.xml")])}
+    for index, text in enumerate(layouts, 1):
+        files[f"ppt/slideLayouts/slideLayout{index}.xml"] = text
+        files[f"ppt/slideLayouts/_rels/slideLayout{index}.xml.rels"] = rels([(REL + "/slideMaster", "../slideMasters/slideMaster1.xml")])
+    for index, (kind, text) in enumerate(parts, 1):
+        files[f"ppt/slides/slide{index}.xml"] = text
+        files[f"ppt/slides/_rels/slide{index}.xml.rels"] = rels([(REL + "/slideLayout", f"../slideLayouts/slideLayout{1 if kind == 'title' else 2}.xml")])
+    fresh = Path(path).with_name(Path(path).name + ".new")
+    with zipfile.ZipFile(fresh, "w", zipfile.ZIP_DEFLATED) as box:
+        for name, text in files.items():
+            box.writestr(name, text.encode("utf-8"))
+    os.replace(fresh, path)
+    plain = "\n\n".join(([f"{title}\n{subtitle}".strip()] if title else []) + [heading + "".join(f"\n{'  –' if deep else '•'} {text}" for deep, text in points)
+                                                                             for heading, points in pages])
+    return {"slides": len(parts), "split_slides": len(pages) - len(slides) if len(pages) > len(slides) else 0, "style": style if style in STYLES else "dark", "text": plain}
+
+
+def check_pptx(path):
+    """Перечитывает презентацию: архив цел, каждая часть — правильная разметка, слайды на месте."""
+    with zipfile.ZipFile(path) as box:
+        broken = box.testzip()
+        if broken:
+            raise ValueError(f"Файл записан с ошибкой: {broken}")
+        names = box.namelist()
+        for name in names:
+            ElementTree.fromstring(box.read(name))
+        for name in [item for item in names if item.endswith(".rels")]:  # каждая ссылка ведёт на существующую часть
+            folder = Path(name).parent.parent
+            for link in ElementTree.fromstring(box.read(name)):
+                target = os.path.normpath(str(folder / link.get("Target"))).replace("\\", "/")
+                if target not in names:
+                    raise ValueError(f"Файл записан с ошибкой: нет части {target}")
+    return len([name for name in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)])
+
+
+# ---------------------------------------------------------------------------------------------------- поручения
+
+def tools(schema, text):
+    slide = {"type": "object", "additionalProperties": False, "required": ["title", "bullets"],
+             "properties": {"title": text, "bullets": {"type": "array", "items": text}}}
+    return [
+        schema("make_slides", "Создать презентацию PowerPoint (.pptx). title и subtitle — титульный слайд. slides — остальные слайды: заголовок и пункты "
+               "(короткие фразы; **жирный** выделяет; пункт, начатый с двух пробелов, — подпункт). Слишком длинный слайд сам делится на продолжения. "
+               "style — dark (тёмный, как у JARVIS) или light (светлый, для печати и проектора). path — полный путь или просто имя файла.",
+               {"path": text, "title": text, "subtitle": text, "style": {"type": "string", "enum": ["dark", "light"]}, "slides": {"type": "array", "items": slide}}),
+        schema("make_pdf", "Создать документ PDF. content — простой текст: «# Заголовок», «## Подзаголовок», «- пункт», «1. пункт», **жирный**, "
+               "таблица строками «| a | b |», галочки «[ ] пункт» и «[x] пункт». Каждая строка текста печатается с новой строки. title — крупный заголовок сверху (можно пустой); в content его не повторяй. "
+               "Эмодзи и редкие значки не печатаются. path — полный путь или просто имя файла.", {"path": text, "title": text, "content": text}),
+    ]
+
+
+def make(pilot, name, args):
+    """Инструмент поручения: проверить путь и разрешение, сохранить прежнюю версию, записать файл, перечитать его."""
+    import jarvis_auto
+    import jarvis_docs
+
+    suffix = ".pptx" if name == "make_slides" else ".pdf"
+    try:
+        path = Path(jarvis_docs.target(args.get("path", ""), suffix, jarvis_auto.RESULTS))
+    except ValueError as error:
+        return {"error": str(error)}
+    blocked = pilot.refused({"path": str(path)})
+    if blocked:
+        return {"error": blocked}
+    if not jarvis_auto.inside(path, jarvis_auto.ZONE):
+        if not path.parent.is_dir():
+            return {"error": f"Папки {path.parent} нет. Вне рабочей зоны папки не создаются — выбери существующую папку или рабочую зону."}
+        answer = re.sub(r"^\W+", "", pilot.ask(f"Можно записать файл вне рабочей папки: {path}? Ответьте «да» или «нет».") or "")
+        if not jarvis_auto.YES.match(answer):
+            return {"declined": "Владелец не разрешил писать сюда. Не повторяй: сохрани файл в рабочей зоне или заверши поручение с отчётом."}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        copy = jarvis_docs.keep_old(path)
+        if name == "make_slides":
+            result = write_pptx(path, args.get("title", ""), args.get("subtitle", ""), args.get("slides") or [], args.get("style") or "dark")
+            if check_pptx(path) != result["slides"]:
+                raise ValueError("Файл записан с ошибкой: число слайдов не сошлось.")
+        else:
+            result = write_pdf(path, args.get("title", ""), args.get("content", ""))
+            if check_pdf(path) != result["pages"]:
+                raise ValueError("Файл записан с ошибкой: число страниц не сошлось.")
+    except PermissionError:
+        return {"error": f"Файл {path} сейчас открыт в другой программе или защищён от записи. Выбери другое имя."}
+    except (ValueError, OSError, KeyError, struct.error, zipfile.BadZipFile, ElementTree.ParseError) as error:
+        return {"error": f"{type(error).__name__}: {str(error)[:300]}"}
+    TEXTS[str(path)] = result.pop("text")
+    result.update({"file": str(path), "size_bytes": path.stat().st_size, "readback_start": TEXTS[str(path)][:600],
+                   "verification": "Файл перечитан: " + ("архив и разметка целы, слайды на месте." if name == "make_slides" else "страницы и ссылки внутри файла сходятся.")})
+    if copy:
+        result["previous_version_saved"] = str(copy)
+    return result
+
+
+def install():
+    """Добавляет инструменты в режим «Поручение». Прежние файлы не меняются — дополнения только в памяти."""
+    import jarvis_auto
+
+    if getattr(jarvis_auto.Autopilot.tool, "jarvis_slides", False):
+        return
+    jarvis_auto.OWN_TOOLS.extend(tools(jarvis_auto.schema, jarvis_auto.TEXT))
+    jarvis_auto.ACTING.update(LABELS)
+    jarvis_auto.LABELS.update(LABELS)
+    jarvis_auto.RULES = jarvis_auto.RULES.replace(OLD_RULE, "") + RULE  # прежняя фраза «PDF и PowerPoint создавать нечем» больше не верна
+    original = jarvis_auto.Autopilot.tool
+
+    def tool(self, name, args):
+        if name not in LABELS:
+            return original(self, name, args)
+        blocked = self.refused(args)
+        if blocked:
+            return {"error": blocked}, None
+        try:  # мастерская должна быть подключена к исполнителю, даже если это его первый инструмент
+            import jarvis_work
+
+            jarvis_work.attach(self)
+        except Exception:
+            pass
+        self.engage()
+        result = make(self, name, args)
+        work = getattr(self, "work", None)  # мастерская: файл пойдёт на приёмку вместе с остальными
+        if isinstance(work, dict) and result.get("file") and result["file"] not in work["files"]:
+            work["files"].append(result["file"])
+        return result, None
+
+    tool.jarvis_slides = True
+    jarvis_auto.Autopilot.tool = tool
+    try:  # приёмщик мастерской должен видеть текст презентации и PDF, а не содержимое архива
+        import jarvis_work
+
+        if not getattr(jarvis_work.evidence, "jarvis_slides", False):
+            before = jarvis_work.evidence
+
+            def shown(name):
+                text = TEXTS.get(str(name))
+                if text is None and str(name).lower().endswith(".pptx"):
+                    try:
+                        import jarvis_attach
+
+                        text = jarvis_attach.office_text(Path(name))
+                    except Exception:
+                        text = None
+                return f"=== {name} ===\n{(text or '(текст недоступен: файл создан раньше этого поручения)')[:9000]}"
+
+            def evidence(files):
+                mine = [name for name in files if str(name).lower().endswith((".pptx", ".pdf"))]
+                rest = [name for name in files if name not in mine]
+                parts = [shown(name) for name in mine[-6:]]
+                return "\n\n".join(([before(rest)] if rest or not parts else []) + parts)
+
+            evidence.jarvis_slides = True
+            jarvis_work.evidence = evidence
+    except Exception as error:
+        print("Slides (приёмка):", error)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sample = ("## Зачем это нужно\n\nОбычный абзац с **жирным** словом и длинной строкой, чтобы проверить перенос по ширине страницы.\n\n"
+              "- первый пункт\n- второй пункт\n  - подпункт\n\n1. шаг один\n2. шаг два\n\n| Показатель | Значение |\n|---|---|\n| Страниц | 1 |\n| Шрифт | из Windows |\n")
+    if sys.argv[1:2] == ["pdf"] and len(sys.argv) > 2:
+        print(write_pdf(sys.argv[2], "Проверка PDF", sample)["pages"], "стр.; проверка:", check_pdf(sys.argv[2]))
+    elif sys.argv[1:2] == ["pptx"] and len(sys.argv) > 2:
+        made = write_pptx(sys.argv[2], "Проверка презентации", "собрано без PowerPoint", [{"title": "Первый слайд", "bullets": ["раз", "два", "  подпункт"]}])
+        print(made["slides"], "слайда; проверка:", check_pptx(sys.argv[2]))
+    else:
+        print(__doc__)

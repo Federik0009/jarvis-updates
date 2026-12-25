@@ -1,0 +1,389 @@
+"""Голографический пульт вокруг ядра JARVIS. Само ядро не меняется — всё добавляется рядом с ним.
+
+  - слева стеклянная панель «СИСТЕМЫ»: процессор, память, видеокарта, диск — настоящие показатели этого компьютера;
+  - справа «РАЗВИТИЕ»: уровень, навыки, память, уроки, модули (jarvis_evolve.py);
+  - пол-сетка в перспективе, секундная шкала вокруг ядра, импульсы от панелей к ядру, волны, когда JARVIS слушает, думает и говорит;
+  - глубина: слои чуть сдвигаются за мышью;
+  - кнопки «ВИДЕО», «КАРТИНКА», «ССЫЛКИ», «УЛУЧШИСЬ» только вписывают начало команды в поле — отправляет владелец.
+
+Показатели читаются здесь же, на компьютере, и никуда не отправляются. Когда окно свёрнуто, пульт не работает и не тратит силы.
+Подключается в памяти из jarvis_attach.install() после jarvis_style; jarvis_scene.py не меняется. Отключить: переименовать этот файл.
+"""
+import ctypes
+import math
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HOME = Path.home()
+PACKAGES = Path(__file__).resolve().parent / "packages"
+GLOW, BRIGHT, WARM, SOFT, FAINT, RED = "#ffbd60", "#e88b2d", "#e6ba7d", "#a38050", "#4c371e", "#ff6a3c"
+NIGHT = "#0b0a0b"
+CHIPS = (("ВИДЕО", "Создай видео: "), ("КАРТИНКА", "Нарисуй "), ("ССЫЛКИ", "Дай ссылки на "), ("УЛУЧШИСЬ", "Улучшись"))
+WIDE, TOP = 226, 98   # ширина панели и её верх
+
+
+def mix(a, b, part):
+    part = max(0.0, min(1.0, part))
+    return "#" + "".join(f"{round(int(a[i:i + 2], 16) + (int(b[i:i + 2], 16) - int(a[i:i + 2], 16)) * part):02x}" for i in (1, 3, 5))
+
+
+class Memory(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(name, ctypes.c_ulonglong) for name in ("total", "free", "a", "b", "c", "d", "e")]
+
+
+class Gauges:
+    """Показатели компьютера и развития. Считаются в стороне от окна."""
+
+    def __init__(self, app):
+        self.app, self.seen = app, 0.0
+        self.values = {"ПРОЦЕССОР": None, "ПАМЯТЬ": None, "ВИДЕОКАРТА": None, "ДИСК C": None}
+        self.heat, self.wave = None, [0.0] * 44
+        self.level = {"level": 1, "part": 0.0, "waiting": 0, "rows": []}
+        self.before = None
+        self.smi = shutil.which("nvidia-smi")
+
+    def processor(self):
+        idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        now = (idle.value, kernel.value + user.value)
+        was, self.before = self.before, now
+        if not was or now[1] <= was[1]:
+            return None
+        return max(0, min(100, round(100 * (1 - (now[0] - was[0]) / (now[1] - was[1])))))
+
+    def card(self):
+        if not self.smi:
+            return None, None
+        try:
+            text = subprocess.run([self.smi, "--query-gpu=utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                                  timeout=6, creationflags=0x08000000).stdout
+            load, heat = (round(float(item)) for item in text.strip().splitlines()[0].split(","))
+            return load, heat
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            return None, None
+
+    def growth(self):
+        try:
+            import jarvis_evolve
+
+            self.level = jarvis_evolve.summary()
+        except Exception:
+            pass
+
+    def run(self):
+        turn = 0
+        while not self.app.stop_event.wait(1.0):
+            if time.monotonic() - self.seen > 2:  # окно не видно — не считаем
+                self.before = None
+                continue
+            load = self.processor()
+            if load is not None:
+                self.values["ПРОЦЕССОР"] = load
+                self.wave = self.wave[1:] + [load / 100]
+            state = Memory(ctypes.sizeof(Memory))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(state)):
+                self.values["ПАМЯТЬ"] = int(state.load)
+            if turn % 4 == 0:
+                self.values["ВИДЕОКАРТА"], self.heat = self.card()
+            if turn % 30 == 0:
+                try:
+                    disk = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\")
+                    self.values["ДИСК C"] = round(100 * disk.used / disk.total)
+                except OSError:
+                    pass
+            if turn % 10 == 0:
+                self.growth()
+            turn += 1
+
+
+def glass(width, height, mirror=False):
+    """Стеклянная панель: скошенные углы, мягкое свечение, тонкие строки развёртки."""
+    from PIL import Image, ImageDraw, ImageFilter, ImageOps
+
+    k, pad = 3, 10
+    big = (width + pad * 2) * k, (height + pad * 2) * k
+    p = pad * k
+    w, h = width * k, height * k
+    shape = [(p, p + 14 * k), (p + 14 * k, p), (p + w, p + 9 * k), (p + w, p + h - 9 * k), (p + 14 * k, p + h), (p, p + h - 14 * k)]
+    mask = Image.new("L", big, 0)
+    ImageDraw.Draw(mask).polygon(shape, fill=255)
+    shade = Image.linear_gradient("L").resize(big)
+    body = Image.merge("RGBA", (shade.point(lambda v: 44 - v // 9), shade.point(lambda v: 29 - v // 14), shade.point(lambda v: 14 - v // 40), mask.point(lambda v: v * 176 // 255)))
+    lines = ImageDraw.Draw(body)
+    for y in range(p + 3 * k, p + h, 4 * k):
+        for x in (p, ):
+            lines.line([x, y, p + w, y], fill=(255, 190, 110, 12), width=k)
+    body.putalpha(Image.composite(body.getchannel("A"), Image.new("L", big, 0), mask))
+    glow = Image.new("RGBA", big, (255, 160, 60, 0))
+    ImageDraw.Draw(glow).line(shape + shape[:1], fill=(255, 160, 60, 150), width=3 * k, joint="curve")
+    glow = glow.filter(ImageFilter.GaussianBlur(4 * k))
+    edge = Image.new("RGBA", big, (200, 126, 50, 0))
+    pen = ImageDraw.Draw(edge)
+    pen.line(shape + shape[:1], fill=(200, 126, 50, 190), width=k, joint="curve")
+    for a, b in ((shape[0], shape[1]), (shape[4], shape[5])):  # яркие срезы углов
+        pen.line([a, b], fill=(255, 205, 130, 255), width=2 * k)
+    pen.line([(p + 14 * k, p), (p + 70 * k, p + 2 * k)], fill=(255, 205, 130, 255), width=2 * k)
+    out = Image.alpha_composite(Image.alpha_composite(glow, body), edge)
+    if mirror:
+        out = ImageOps.mirror(out)
+    return out.resize((width + pad * 2, height + pad * 2), Image.LANCZOS), pad
+
+
+def bloom(radius):
+    """Мягкое сияние вокруг кольца ядра."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    side = int(radius * 3.2)
+    image = Image.new("RGBA", (side, side), (255, 140, 40, 0))
+    m = side / 2
+    ImageDraw.Draw(image).ellipse([m - radius * 1.09, m - radius * 1.09, m + radius * 1.09, m + radius * 1.09], outline=(255, 150, 50, 150), width=max(2, round(radius * 0.07)))
+    return image.filter(ImageFilter.GaussianBlur(radius * 0.085))
+
+
+class Hud:
+    def __init__(self, app):
+        self.app, self.canvas, self.gauges = app, app.canvas, Gauges(app)
+        self.pictures, self.size = {}, None
+        self.mouse, self.drift = [0.0, 0.0], [0.0, 0.0]
+        self.shown, self.hover, self.turn = {}, None, 0
+        self.power, self.spin = 0.2, 0.0
+        canvas = self.canvas
+        canvas.bind("<Motion>", self.motion, add="+")
+        canvas.bind("<Leave>", lambda event: self.mouse.__setitem__(slice(None), [0.0, 0.0]), add="+")
+        for number in range(len(CHIPS)):
+            tag = f"chip{number}"
+            canvas.tag_bind(tag, "<Enter>", lambda event, n=number: self.over(n))
+            canvas.tag_bind(tag, "<Leave>", lambda event: self.over(None))
+            canvas.tag_bind(tag, "<Button-1>", lambda event, n=number: self.press(n))
+
+    def motion(self, event):
+        width, height = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
+        self.mouse[:] = [event.x / width * 2 - 1, event.y / height * 2 - 1]
+
+    def over(self, number):
+        self.hover = number
+        self.canvas.configure(cursor="hand2" if number is not None else "")
+
+    def press(self, number):
+        """Вписывает начало команды в поле. Ничего не отправляет и не стирает набранное."""
+        entry = self.app.entry
+        if not entry.get("1.0", "end-1c").strip():
+            entry.delete("1.0", "end")
+            entry.insert("1.0", CHIPS[number][1])
+            entry.mark_set("insert", "end-1c")
+        entry.focus_set()
+        return "break"
+
+    def picture(self, name, build):
+        from PIL import ImageTk
+
+        if name not in self.pictures:
+            if len(self.pictures) > 12:
+                self.pictures.clear()
+            made = build()
+            image, extra = made if isinstance(made, tuple) else (made, None)
+            self.pictures[name] = (ImageTk.PhotoImage(image, master=self.canvas), extra)
+        return self.pictures[name]
+
+    # ---- слои ---------------------------------------------------------------------------------------------
+
+    def floor(self, w, h, cx, t):
+        """Пол-сетка в перспективе, позади ядра."""
+        c, horizon = self.canvas, h * 0.66
+        shift = self.drift[0] * 26
+        for i in range(-13, 14):
+            near = cx + i * w * 0.105 - shift * 2.2
+            far = cx + i * w * 0.017 - shift * 0.4
+            fade = 1 - abs(i) / 15
+            c.create_line(far, horizon, near, h, fill=mix("#0a0a0c", "#5a3a17", 0.75 * fade), tags="hudback")
+        for i in range(9):
+            near = ((i + (t * 0.35) % 1) / 9) ** 2.1
+            y = horizon + (h - horizon) * near
+            c.create_line(0, y, w, y, fill=mix("#0a0a0c", "#6a441b", 0.15 + 0.75 * near), tags="hudback")
+        c.create_line(w * 0.12, horizon, w * 0.88, horizon, fill="#3a2813", tags="hudback")
+
+    def rings(self, cx, cy, r, t, mode):
+        c, power = self.canvas, self.power
+        second = time.time() % 60
+        lit = int(second / 60 * 72)
+        for i in range(73):  # секундная шкала: дуга, открытая снизу, где звуковая волна
+            angle = math.radians(130 + i * 280 / 72)
+            on, major = i <= lit, i % 6 == 0
+            inner, outer = r * 1.215, r * (1.265 if major else 1.24)
+            colour = mix("#3a2813", GLOW, 1 - min(1, (lit - i) / 26)) if on else "#33230f"
+            c.create_line(cx + math.cos(angle) * inner, cy + math.sin(angle) * inner, cx + math.cos(angle) * outer, cy + math.sin(angle) * outer, fill=colour, width=2 if major else 1, tags="hud")
+        self.spin += 0.5 + 1.6 * power
+        for i in range(12):  # два луча, бегущие по внешнему кругу; внизу, где звуковая волна, они гаснут
+            rr, at = r * 1.31, (-self.spin + (i % 6) * 8 + (i // 6) * 180) % 360
+            if not 218 < at < 318:
+                c.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=at, extent=8, style="arc", width=2, outline=mix("#1a1208", BRIGHT, (6 - i % 6) / 6), tags="hud")
+        if mode != "idle":  # волны: к ядру, когда слушает; от ядра, когда говорит или думает
+            for i in range(3):
+                phase = (t * 0.55 + i / 3) % 1
+                if mode == "listening":
+                    phase = 1 - phase
+                rr = r * (1.32 + 0.42 * phase)
+                c.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, outline=mix("#15100a", "#8fd0ff" if mode == "listening" else GLOW, 0.75 * (1 - phase)), tags="hud")
+
+    def links(self, cx, cy, r, left, right, t):
+        """Импульсы энергии от панелей к ядру."""
+        c = self.canvas
+        for side, start in ((-1, left), (1, right)):
+            finish = cx + side * r * 1.34
+            if (start - finish) * side < 14:
+                continue
+            for row, dy in enumerate((-30, 0, 30)):
+                bend = start - side * abs(start - finish) * 0.45
+                y = cy + dy * 1.5
+                path = [(start, y), (bend, y), (finish + side * abs(dy) * 0.22, cy + dy * 0.8)]
+                c.create_line(*[v for p in path for v in p], fill="#4a3216", tags="hud")
+                for pulse in range(2):
+                    part = (t * (0.28 + 0.5 * self.power) + pulse / 2 + row * 0.23) % 1
+                    a, b, inner = (path[0], path[1], part / 0.45) if part < 0.45 else (path[1], path[2], (part - 0.45) / 0.55)
+                    x, yy = a[0] + (b[0] - a[0]) * inner, a[1] + (b[1] - a[1]) * inner
+                    c.create_oval(x - 2, yy - 2, x + 2, yy + 2, fill=mix("#5b3618", "#ffe2a2", math.sin(math.pi * part)), outline="", tags="hud")
+
+    def meter(self, x, y, width, value, colour):
+        cells, c = 22, self.canvas
+        step = width / cells
+        for i in range(cells):
+            on = value is not None and i < round(value * cells)
+            c.create_rectangle(x + i * step, y, x + (i + 1) * step - 2, y + 4, fill=mix("#8a5320", colour, i / cells) if on else "#241a0e", outline="", tags="hudslow")
+
+    def place(self, w, real, cy):
+        """Где стоят панели: (верх, высота). На высоком окне — напротив ядра, а не до самого низа."""
+        room = real - 52 - TOP
+        height = int(min(room, 262))
+        return (TOP if room <= 262 else int(max(TOP, min(cy - height / 2, real - 52 - height)))), height
+
+    def panels(self, w, top, height):
+        c, left, right = self.canvas, 30, w - 30 - WIDE
+        for x, mirror in ((left, False), (right, True)):
+            image, pad = self.picture(("glass", height, mirror), lambda m=mirror: glass(WIDE, height, m))
+            c.create_image(x - pad, top - pad, image=image, anchor="nw", tags="hudslow")
+        gauges, inner = self.gauges, WIDE - 36
+
+        def title(x, text, note):
+            c.create_text(x, top + 14, text=text, anchor="nw", fill="#ffcb82", font=("Segoe UI", 9, "bold"), tags="hudslow")
+            c.create_text(x + inner, top + 14, text=note, anchor="ne", fill=SOFT, font=("Consolas", 8), tags="hudslow")
+
+        x = left + 18
+        title(x, "СИСТЕМЫ", f"{gauges.heat}°C" if gauges.heat else "")
+        rows = max(1, min(4, int((height - 70) // 27)))
+        for number, (name, value) in enumerate(list(gauges.values.items())[:rows]):
+            y = top + 38 + number * 27
+            goal = (value or 0) / 100
+            shown = self.shown[name] = self.shown.get(name, 0) + (goal - self.shown.get(name, 0)) * 0.45
+            hot = goal > 0.9
+            c.create_text(x, y, text=name, anchor="nw", fill=SOFT, font=("Segoe UI", 8), tags="hudslow")
+            c.create_text(x + inner, y - 1, text="—" if value is None else f"{round(shown * 100)}%", anchor="ne", fill=RED if hot else WARM, font=("Consolas", 10), tags="hudslow")
+            self.meter(x, y + 16, inner, None if value is None else shown, RED if hot else GLOW)
+        base, span = top + height - 16, min(40, height - 38 - rows * 27 - 22)
+        if span > 8:  # живая кривая нагрузки процессора
+            points = [v for i, value in enumerate(gauges.wave) for v in (x + i * inner / (len(gauges.wave) - 1), base - value * span)]
+            c.create_line(x, base, x + inner, base, fill=FAINT, tags="hudslow")
+            c.create_line(*points, fill=BRIGHT, smooth=True, width=1, tags="hudslow")
+            c.create_oval(points[-2] - 2, points[-1] - 2, points[-2] + 2, points[-1] + 2, fill="#ffe2a2", outline="", tags="hudslow")
+
+        x, growth = right + 18, gauges.level
+        title(x, "РАЗВИТИЕ", "ЕСТЬ ПРЕДЛОЖЕНИЯ" if growth["waiting"] else "")
+        c.create_text(x, top + 38, text="УРОВЕНЬ", anchor="nw", fill=SOFT, font=("Segoe UI", 8), tags="hudslow")
+        c.create_text(x + inner, top + 28, text=str(growth["level"]), anchor="ne", fill="#ffe2a2", font=("Consolas", 20, "bold"), tags="hudslow")
+        self.meter(x, top + 58, inner, growth["part"], GLOW)
+        voice = ("ГОЛОС", "АКТИВЕН" if self.app.wake_enabled.is_set() else "ПАУЗА") if hasattr(self.app, "wake_enabled") else ("ГОЛОС", "—")
+        lines = [voice] + list(growth["rows"])
+        for number, (name, value) in enumerate(lines[:max(0, int((height - 76) // 21))]):
+            y = top + 74 + number * 21
+            c.create_text(x, y, text=name, anchor="nw", fill=SOFT, font=("Segoe UI", 8), tags="hudslow")
+            c.create_text(x + inner, y - 1, text=str(value), anchor="ne", fill=WARM, font=("Consolas", 10), tags="hudslow")
+            c.create_line(x, y + 16, x + inner, y + 16, fill="#2c1f10", tags="hudslow")
+
+    def chips(self, w, y, t):
+        c = self.canvas
+        wide, gap = (WIDE - 10) / 2, 10
+        for number, (name, _) in enumerate(CHIPS):
+            x = (30 if number < 2 else w - 30 - WIDE) + (number % 2) * (wide + gap)
+            over = self.hover == number
+            calls = name == "УЛУЧШИСЬ" and self.gauges.level["waiting"]
+            edge = GLOW if over else mix("#6b4520", GLOW, 0.5 + 0.5 * math.sin(t * 3)) if calls else "#6b4520"
+            tags = ("hudslow", f"chip{number}")
+            c.create_polygon(x + 7, y, x + wide, y, x + wide, y + 19, x + wide - 7, y + 26, x, y + 26, x, y + 7, fill="#2a1c0c" if over else "#130e09", outline=edge, tags=tags)
+            c.create_text(x + wide / 2, y + 13, text=name, fill="#ffffff" if over else "#ecd3a4", font=("Segoe UI", 8, "bold"), tags=tags)
+
+    def paint(self, t, mode):
+        c = self.canvas
+        self.gauges.seen = time.monotonic()
+        w, h = max(c.winfo_width(), 500), max(c.winfo_height(), 380)
+        c.delete("hud", "hudback")
+        real = c.winfo_height()
+        for axis in (0, 1):  # слои догоняют мышь плавно
+            self.drift[axis] += (self.mouse[axis] - self.drift[axis]) * 0.10
+        self.power += ({"idle": 0.2, "listening": 0.55, "thinking": 1.0, "speaking": 0.8}.get(mode, 0.2) - self.power) * 0.08
+        cx, cy = w * 0.5, h * 0.52
+        r = min(w * 0.235, h * 0.315)
+        scene = c.find_withtag("scene")
+        for item in scene if w >= 2 * (WIDE + 30) + r * 2.7 and self.place(w, real, cy)[1] >= 130 else ():  # прежние боковые подписи заменены панелями
+            if c.type(item) == "text" and str(c.itemcget(item, "text")) in OLD:
+                c.delete(item)
+        self.floor(w, h, cx, t)
+        image, _ = self.picture(("bloom", round(r / 4) * 4), lambda: bloom(round(r / 4) * 4))
+        c.create_image(cx, cy, image=image, tags="hudback")
+        c.tag_lower("hudback")
+        if scene:
+            c.tag_lower(scene[0])  # космос остаётся самым дальним слоем
+        self.rings(cx, cy, r, t, mode)
+        top, height = self.place(w, real, cy)
+        roomy = w >= 2 * (WIDE + 30) + r * 2.7 and height >= 130
+        key = (w, real, self.hover, roomy)
+        if key != self.size or self.turn % 8 == 0:  # цифры меняются раз в секунду — рисовать их каждый кадр незачем
+            self.size = key
+            c.delete("hudslow")
+            if roomy:
+                self.panels(w, top, height)
+                self.chips(w, top + height + 14, t)
+        else:
+            c.tag_raise("hudslow")
+        self.turn += 1
+        if roomy:
+            self.links(cx, cy, r, 30 + WIDE, w - 30 - WIDE, t)
+        sweep = (t * 0.11) % 1.6  # луч развёртки
+        if sweep < 1:
+            y = 86 + (real - 100) * sweep
+            c.create_line(30, y, w - 30, y, fill=mix("#0b0a0b", "#59391a", math.sin(math.pi * sweep)), tags="hud")
+
+
+OLD = {"ГОЛОС", "АКТИВЕН", "ПАУЗА", "КОМПЬЮТЕР", "ПАПКИ · ПРИЛОЖЕНИЯ"}
+
+
+def install(app):
+    """Добавляет пульт поверх прежнего рисунка ядра. При ошибках остаётся прежний вид."""
+    scene = app.scene
+    if getattr(scene, "jarvis_hud", None):
+        return
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    import PIL.Image  # noqa: F401
+
+    hud = scene.jarvis_hud = Hud(app)
+    draw, faults = scene.draw, {"n": 0}
+
+    def drawn(t, mode, enabled=True):
+        draw(t, mode, enabled)
+        if faults["n"] > 5:
+            return
+        try:
+            hud.paint(t, mode)
+        except Exception as error:
+            faults["n"] += 1
+            print("Hud:", type(error).__name__, error)
+            if faults["n"] > 5:
+                app.canvas.delete("hud", "hudback", "hudslow")
+
+    scene.draw = drawn
+    threading.Thread(target=hud.gauges.run, daemon=True).start()

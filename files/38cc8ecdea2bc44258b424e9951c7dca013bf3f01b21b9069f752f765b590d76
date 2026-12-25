@@ -1,0 +1,264 @@
+"""Вдумчивые ответы JARVIS: на вопросы о знаниях он думает глубже и отвечает полнее.
+
+Раньше «мозг» JARVIS (jarvis_agent.py) на любой вопрос отвечал в одном режиме: минимум размышления, 45 секунд
+на ответ, «одним-двумя короткими предложениями». Для команд («открой», «запомни») это хорошо, для вопросов
+«почему», «как лучше», «сравни», «составь план» — мало. Теперь режим выбирается по самому вопросу:
+
+  быстро   — команды и короткие реплики: всё как раньше, без изменений;
+  справка  — погода, курс, цены, новости: среднее размышление, обязательно со свежим источником;
+  вдумчиво — вопросы и просьбы объяснить, сравнить, посоветовать, написать, рассчитать: глубокое размышление,
+             проверка расчётов, поиск в интернете для того, что могло измениться; ответ начинается со строки «Коротко: …».
+
+Владелец управляет: «Подумай: …» (вдумчиво), «Коротко: …» (быстро), «Отвечай кратко», «Отвечай подробно»,
+«Отвечай как обычно», «Режим ответов».
+Файлы «мозга» не меняются: настройки запроса к OpenAI подменяются в памяти (уровень размышления, длина ответа,
+время ожидания, повтор при сбое связи, дополнение к правилам). Все инструменты, подтверждения и запреты — прежние.
+Замеры (без текста вопросов и ответов): Documents\\JARVIS\\answers.log.
+Подключается из jarvis_attach.install(). Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_expert.py "вопрос"          (какой режим будет выбран)
+                    py -3 jarvis_expert.py --ask "вопрос"    (настоящий ответ и время)
+"""
+import json
+import re
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+SETTINGS = HOME / "Documents" / "JARVIS" / "answer-settings.json"
+LOG = HOME / "Documents" / "JARVIS" / "answers.log"
+MODES = {"auto": "как обычно: сам выбираю по вопросу", "short": "всегда кратко и быстро", "deep": "всегда вдумчиво"}
+
+DEEP_RULES = """
+
+Режим вдумчивого ответа. Он важнее правил о краткости выше: владелец готов подождать ради качества.
+— Сначала разберись в вопросе и продумай ответ, потом пиши.
+— Первая строка: «Коротко: …» — прямой ответ одним-двумя предложениями. Дальше — объяснение по существу: причины, шаги, цифры,
+  примеры. Без воды, без пересказа вопроса и без общих слов.
+— Объём — по сложности: обычно 120–350 слов. Длиннее — только когда просят подробно, план, готовый текст или разбор.
+— Точность: не выдумывай факты, цифры, цитаты, названия и ссылки. Если в чём-то не уверен — скажи, в чём именно и как это проверить.
+  Расчёты делай по шагам и перепроверь итог.
+— Всё, что могло измениться (цены, законы, правила, версии программ, новости, курсы, расписания, «что сейчас лучшее»), проверь через
+  web_search и назови источник и дату. Если поиск ответа не дал — так и скажи, не подменяй его догадкой.
+— Советы давай применимые: что сделать, в каком порядке, чего избегать. Если ответ зависит от обстоятельств, которых ты не знаешь,
+  разбери один-два главных варианта; уточняющий вопрос задавай, только если без него ответ бесполезен.
+— Здоровье, право, деньги: дай суть и практические шаги и отметь, где нужен специалист или официальный источник.
+— Ответ читается вслух: простые предложения, без таблиц и значков разметки, источники — в конце, короткие списки допустимы.
+"""
+LOOKUP_RULES = """
+
+Режим справки. Это вопрос о том, что меняется со временем: обязательно проверь через web_search, ответь прямо, назови источник (сайт или службу) и дату
+данных. Если свежих данных найти не удалось — скажи об этом. Два-четыре предложения, без лишнего.
+"""
+PROFILES = {  # уровень размышления, длина ответа (токены), секунд на один запрос, повторов при сбое связи, дополнение к правилам
+    "lookup": {"effort": "medium", "tokens": 4000, "timeout": 120, "retries": 2, "rules": LOOKUP_RULES, "label": "ИЩУ СВЕЖИЕ ДАННЫЕ"},
+    "deep": {"effort": "high", "tokens": 9000, "timeout": 240, "retries": 2, "rules": DEEP_RULES, "label": "ДУМАЮ НАД ОТВЕТОМ · ДО МИНУТЫ"},
+}
+
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+PREFIX_DEEP = re.compile(r"^(?:подумай(?: хорошо| хорошенько| как следует)?|подробно|подробнее|разбери(?: подробно)?|эксперт|глубоко|вдумчиво)\s*[:,—–-]\s*(.+)$", re.I | re.S)
+PREFIX_FAST = re.compile(r"^(?:коротко|кратко|быстро|в двух словах)\s*[:,—–-]\s*(.+)$", re.I | re.S)
+# Команды и служебные реплики — им глубина не нужна, они идут как раньше.
+COMMAND = re.compile(
+    r"^(?:подтверждаю|запомни|забудь|покажи|доверяю|отмена|отмени|стоп|хватит|очисти|новый разговор|открой|запусти|закрой|сверни|разверни|"
+    r"переключи|включи|выключи|найди|поищи|сохрани|создай|удали|убери|перенеси|перемести|скопируй|переименуй|прочитай|прочти|проверь|"
+    r"самопроверка|статус|список|почта|моя почта|расписание|навык|навыки|поручени|нарисуй|оживи|увеличь|студия|останови|сделай скриншот|"
+    r"поставь|напомни|офлайн|видео|анализ рынка|привет|здравствуй|доброе утро|добрый день|добрый вечер|спасибо|благодарю|пока|до свидания|"
+    r"спокойной ночи|как дела|как ты|ты тут|ты здесь|молодец|отлично|хорошо|ладно|понял|ясно|да|нет|ок|окей)\b", re.I)
+LOOKUP = re.compile(
+    r"погод|температур\w* (?:на улице|сегодня|завтра|в )|курс (?:доллар|евро|рубл|биткоин|валют|\w+ к )|сколько стоит|какая цена|цена на |цены на |"
+    r"новост|что нового в |что случилось|что произошло|кто выиграл|какой сч[её]т|результат матча|расписание (?:поезд|автобус|рейс|матч|сеанс)|"
+    r"когда (?:выйдет|выходит|начн[её]тся|состоится|премьера)|во сколько (?:начин|откры|закры)|работает ли сегодня|пробки", re.I)
+QUESTION = re.compile(
+    r"\b(?:почему|зачем|отчего|как|каким образом|что такое|что значит|что будет|что делать|что лучше|что выбрать|в ч[её]м разница|в ч[её]м смысл|"
+    r"чем отличается|чем отличаются|какой|какая|какое|какие|стоит ли|можно ли|нужно ли|правда ли|сколько|когда|кто такой|кто такая|кто такие|"
+    r"где|куда|откуда)\b", re.I)
+REQUEST = re.compile(
+    r"^(?:объясни|поясни|расскажи|опиши|сравни|посоветуй|порекомендуй|подскажи|составь|напиши|сочини|придумай|предложи|рассчитай|посчитай|"
+    r"вычисли|переведи|оцени|проанализируй|разбери|спланируй|распиши|помоги|научи|реши|докажи|исправь|улучши|перефразируй|сократи|"
+    r"перескажи|дай совет|дай план|сделай план|сделай разбор|подбери|выбери)\b", re.I)
+
+LOCAL = re.compile(
+    r"\b(?:мо[йеёяию]|мо[её]м|мои|моих|этот|этом|эта|этой) (?:файл|папк|диск|компьютер|ноутбук|пк|экран|рабоч)|"
+    r"\bна (?:мо[её]м |этом )(?:компьютере|диске|пк|ноутбуке)\b|\bна (?:рабочем столе|экране|диске [a-zа-я]\b)|\bв (?:папке|файле|загрузках|документах|заметках|разговорах)\b|"
+    r"какие (?:окна|программы|процессы)|открыт\w* окн|запущен\w* (?:программ|процесс)|свободн\w* мест|в (?:твоей |моей )?памяти\b", re.I)
+
+STATE = threading.local()
+APP = None
+
+
+def mode():
+    try:
+        value = json.loads(SETTINGS.read_text("utf-8")).get("mode")
+        return value if value in MODES else "auto"
+    except (OSError, ValueError, AttributeError):
+        return "auto"
+
+
+def set_mode(value):
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS.write_text(json.dumps({"mode": value}, ensure_ascii=False), "utf-8")
+
+
+def choose(question, setting="auto"):
+    """Вопрос → (режим, вопрос без служебной приставки). Режим: "fast" | "lookup" | "deep"."""
+    text = NAME.sub("", str(question).strip())
+    found = PREFIX_DEEP.match(text)
+    if found:
+        return "deep", found[1].strip()
+    found = PREFIX_FAST.match(text)
+    if found:
+        return "fast", found[1].strip()
+    low = " ".join(text.casefold().split())
+    words = low.strip(" .!?…").split()
+    if setting == "short" or not words or COMMAND.match(low):
+        return "fast", text
+    if setting == "deep":
+        return "deep", text
+    if LOCAL.search(low):  # вопросы про этот компьютер решаются инструментами — быстро, как раньше
+        return "fast", text
+    if len(words) < 3 and not REQUEST.match(low) or len(words) == 3 and not (REQUEST.match(low) or QUESTION.search(low)):
+        return "fast", text
+    if LOOKUP.search(low):
+        return "lookup", text
+    if REQUEST.match(low) or QUESTION.search(low) or low.endswith("?") or len(words) >= 14:
+        return "deep", text
+    return "fast", text
+
+
+def control(question):
+    """Команды владельца о режиме ответов. Ответ или None."""
+    clean = " ".join(NAME.sub("", str(question).strip()).casefold().split()).strip(" .!?")
+    if clean in {"режим ответов", "какой режим ответов", "как ты отвечаешь"}:
+        return (f"Режим ответов — {MODES[mode()]}. Команды: «Отвечай кратко», «Отвечай подробно», «Отвечай как обычно». "
+                "На один вопрос: «Подумай: …» — вдумчиво, «Коротко: …» — быстро.")
+    for value, pattern in (("short", r"(?:отвечай|говори) (?:кратко|коротко|быстро)|режим ответов:? (?:кратко|коротко|быстро)"),
+                           ("deep", r"(?:отвечай|говори) (?:подробно|вдумчиво|развернуто|развёрнуто)|режим ответов:? (?:подробно|вдумчиво)"),
+                           ("auto", r"(?:отвечай|говори) (?:как обычно|как раньше|авто|сам решай)|режим ответов:? (?:авто|обычный|как обычно)")):
+        if re.fullmatch(pattern, clean):
+            try:
+                set_mode(value)
+            except OSError:
+                return "Сэр, не удалось сохранить режим ответов."
+            return {"short": "Хорошо, сэр. Отвечаю кратко и быстро на всё. Вернуть: «Отвечай как обычно».",
+                    "deep": "Хорошо, сэр. На все вопросы отвечаю вдумчиво — это дольше. Вернуть: «Отвечай как обычно».",
+                    "auto": "Хорошо, сэр. Сам выбираю по вопросу: команды — быстро, вопросы — вдумчиво."}[value]
+    return None
+
+
+def note(profile, seconds, calls, answer, effort):
+    """Строка замера: без текста вопроса и ответа."""
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        failed = " (сбой — ответ об ошибке)" if re.match(r"(OpenAI|Нет соединения|Сервис OpenAI|Исчерпан|Ошибка обработки)", answer or "") else ""
+        with LOG.open("a", encoding="utf-8") as file:
+            file.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} режим {profile}, размышление {effort}, запросов {calls}, "
+                       f"{seconds:.1f} с, знаков в ответе {len(answer or '')}{failed}\n")
+    except OSError:
+        pass
+
+
+class Responses:
+    """Подмена настроек одного запроса «мозга» к OpenAI. Без выбранного режима запрос уходит без изменений."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def create(self, **request):
+        profile = PROFILES.get(getattr(STATE, "profile", None))
+        if not profile:
+            try:
+                return self.client.responses.create(**request)
+            except Exception as error:  # обрыв связи (не тайм-аут): тот же запрос ещё один раз; действия на компьютере при этом не повторяются
+                if type(error).__name__ != "APIConnectionError":
+                    raise
+                time.sleep(2)
+                return self.client.responses.create(**request)
+        STATE.calls = getattr(STATE, "calls", 0) + 1
+        request = dict(request)
+        request["instructions"] = str(request.get("instructions") or "") + profile["rules"]
+        request["max_output_tokens"] = max(int(request.get("max_output_tokens") or 0), profile["tokens"])
+        client = self.client.with_options(timeout=profile["timeout"], max_retries=profile["retries"])
+        effort = getattr(STATE, "effort", None) or profile["effort"]
+        try:
+            return client.responses.create(**dict(request, reasoning={"effort": effort}))
+        except Exception as error:
+            if getattr(error, "status_code", None) != 400 or effort == "medium":
+                raise
+            STATE.effort = "medium"  # модель не приняла такой уровень размышления — на ступень ниже
+            return client.responses.create(**dict(request, reasoning={"effort": "medium"}))
+
+
+class Proxy:
+    """Клиент OpenAI «мозга» с подменой responses; всё остальное — как у настоящего клиента."""
+
+    def __init__(self, client):
+        self._client, self.responses = client, Responses(client)
+
+    def with_options(self, **options):
+        return Proxy(self._client.with_options(**options))
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+
+def install(core=None, app=None):
+    """Подключает вдумчивые ответы. Файлы «мозга» не меняются — подмена только в памяти."""
+    global APP
+    import jarvis_agent
+
+    APP = app
+    brain = jarvis_agent.Assistant
+    if getattr(brain.ask, "jarvis_expert", False):
+        return
+    ask, answer = brain.ask, brain._ask_original
+
+    def guided_ask(self, question):
+        reply = control(question)
+        return reply if reply is not None else ask(self, question)
+
+    def tuned_answer(self, question):
+        profile, text = choose(question, mode())
+        if not isinstance(self.client, Proxy):
+            self.client = Proxy(self.client)
+        if profile == "fast":
+            return answer(self, text if PREFIX_FAST.match(NAME.sub("", str(question).strip())) else question)  # команды — слово в слово, как раньше
+        STATE.profile, STATE.calls, STATE.effort = profile, 0, None
+        started = time.monotonic()
+        try:
+            if APP is not None:
+                APP.set_mode("thinking", PROFILES[profile]["label"])
+        except Exception:
+            pass
+        try:
+            result = answer(self, text)
+        finally:
+            calls, effort = getattr(STATE, "calls", 0), getattr(STATE, "effort", None) or PROFILES[profile]["effort"]
+            STATE.profile = None
+        note(profile, time.monotonic() - started, calls, result, effort)
+        return result
+
+    guided_ask.jarvis_expert = True
+    brain.ask, brain._ask_original = guided_ask, tuned_answer
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    arguments = [a for a in sys.argv[1:] if a != "--ask"]
+    if not arguments:
+        print(__doc__)
+    elif "--ask" not in sys.argv:
+        for text in arguments:
+            print(f"{choose(text, mode())[0]:7} ← {text}")
+    else:
+        for extra in (Path(__file__).resolve().parent,):
+            sys.path.insert(0, str(extra))
+        import jarvis as core
+
+        install(core)
+        for text in arguments:
+            began = time.monotonic()
+            reply = core.ask_openai(text)
+            print(f"\n=== {choose(text, mode())[0]} · {time.monotonic() - began:.1f} с · {len(reply)} знаков ===\n{reply}")

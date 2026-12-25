@@ -1,0 +1,510 @@
+
+def _jarvis_raise_signal(owner=False):
+    import ctypes as ct
+    k=ct.WinDLL("kernel32",use_last_error=True)
+    ptr=ct.c_void_p
+    k.CreateEventW.argtypes=[ptr,ct.c_int,ct.c_int,ct.c_wchar_p]
+    k.CreateEventW.restype=ptr
+    k.OpenEventW.argtypes=[ct.c_ulong,ct.c_int,ct.c_wchar_p]
+    k.OpenEventW.restype=ptr
+    k.SetEvent.argtypes=[ptr]
+    k.CloseHandle.argtypes=[ptr]
+    k.WaitForSingleObject.argtypes=[ptr,ct.c_ulong]
+    name=r"Local\RoqMaxJarvisShowWindow_v2"
+    ct.set_last_error(0)
+    h=k.CreateEventW(None,False,False,name) if owner else k.OpenEventW(2,False,name)
+    exists=ct.get_last_error()==183
+    if not h:return False
+    if owner and not exists:
+        import sys
+        sys._jarvis_reopen=lambda:k.WaitForSingleObject(h,0)==0
+        return False
+    try:
+        if owner:
+            import sys
+            if "--background" in sys.argv:return True
+        return bool(k.SetEvent(h))
+    finally:k.CloseHandle(h)
+
+if __name__=="__main__" and _jarvis_raise_signal(True):
+    raise SystemExit(0)
+
+if __name__=="__main__":  # первый запуск: знакомство с новым владельцем (jarvis_profile.py)
+    import jarvis_profile as _first
+    if not _first.exists() and not _first.wizard():
+        raise SystemExit(0)
+
+import speech_recognition as sr
+import time
+import datetime
+import webbrowser
+import subprocess
+import tempfile
+import winsound
+import wave
+import re
+from pathlib import Path
+from urllib.parse import quote_plus
+from openai import OpenAI
+import sys
+import os
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import jarvis_secrets
+jarvis_secrets.apply_env()  # ключи нового владельца — из хранилища Windows, только в память процесса
+import jarvis_profile
+from jarvis_access import handle as handle_open_command
+from jarvis_agent import Assistant
+
+# =========================
+# JARVIS — НАСТРОЙКИ
+# =========================
+
+recognizer = sr.Recognizer()
+
+recognizer.energy_threshold = 300
+recognizer.dynamic_energy_threshold = True
+recognizer.pause_threshold = 0.6
+
+import jarvis_local
+client = jarvis_local.make_client(OpenAI)  # свой ключ OpenAI владельца либо локальная модель (Ollama)
+JARVIS_WORKSPACE = Path.home() / "Documents" / "JARVIS"
+
+SYSTEM = jarvis_profile.persona()  # характер тот же; имя и обращение — из профиля владельца
+
+
+# =========================
+# ГОЛОС JARVIS
+# =========================
+
+# BEGIN CINEMA VOICE
+def _cinema_filter(path):
+    import math
+    import wave
+    from array import array
+
+    with wave.open(str(path), "rb") as reader:
+        channels, width, rate = reader.getparams()[:3]
+        samples = array("h", reader.readframes(reader.getnframes()))
+    if width != 2 or not samples:
+        raise ValueError("Expected 16-bit PCM speech")
+    # Remove sub-bass, add restrained presence and a quiet, short room reflection.
+    bass_alpha = 1 - math.exp(-2 * math.pi * 85 / rate)
+    presence_alpha = 1 - math.exp(-2 * math.pi * 1500 / rate)
+    low = [0.0] * channels
+    middle = [0.0] * channels
+    delay = [0.0] * (max(1, round(rate * 0.016)) * channels)
+    for i, sample in enumerate(samples):
+        c = i % channels
+        low[c] += bass_alpha * (sample - low[c])
+        middle[c] += presence_alpha * (sample - middle[c])
+        clean = sample - 0.78 * low[c] + 0.16 * (sample - middle[c])
+        slot = i % len(delay)
+        value = 0.94 * clean + 0.055 * delay[slot]
+        delay[slot] = clean
+        samples[i] = round(max(-32768, min(32767, value)))
+    with wave.open(str(path), "wb") as writer:
+        writer.setparams((channels, width, rate, 0, "NONE", "not compressed"))
+        writer.writeframes(samples.tobytes())
+
+
+def _cinema_pavel(text, path, russian=True):
+    import base64
+    import subprocess
+    import os
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine()))
+$v = New-Object -ComObject SAPI.SpVoice
+$t = New-Object -ComObject SAPI.SpObjectToken
+if ($env:JARVIS_VOICE_RU -eq '1') {
+    try {  # русский голос Windows; если на компьютере его нет — говорит голос Windows по умолчанию
+        $t.SetId('HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens\MSTTS_V110_ruRU_PavelM')
+        $v.Voice = $t
+    } catch { }
+}
+$f = New-Object -ComObject SAPI.SpFileStream
+$f.Open($env:JARVIS_VOICE_WAV,3)
+try {
+    $v.AudioOutputStream = $f
+    $v.Rate = 0
+    $words = [Security.SecurityElement]::Escape($text)
+    [void]$v.Speak(('<pitch absmiddle="-3">' + $words + '</pitch>'),8)
+} finally { $f.Close() }
+"""
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                   input=base64.b64encode(text.encode()) + b"\n", check=True,
+                   env=dict(os.environ, JARVIS_VOICE_WAV=str(path), JARVIS_VOICE_RU="1" if russian else "0"),
+                   creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+# BEGIN FISH VOICE v2 (fish.audio "ДЖАРВИС"; при любой ошибке говорит прежним голосом)
+FISH_VOICE_ID = "4c3eaacc1a0545cdb0295bfddf3e3785"
+
+
+def _fish_key():
+    import os
+    return (os.environ.get("FISH_API_KEY") or jarvis_secrets.get("fish") or "").strip()
+
+
+def _fish_wav(text, key):
+    import io
+    import json
+    import struct
+    import wave
+    from urllib.request import Request, urlopen
+
+    text = jarvis_profile.address_filter(str(text))
+    payload = {"reference_id": FISH_VOICE_ID, "text": text, "format": "wav"}
+    request = Request("https://api.fish.audio/v1/tts", data=json.dumps(payload).encode(),
+                      headers={"Authorization": "Bearer " + key, "Content-Type": "application/json",
+                               "model": "s3-pro-free"})
+    with urlopen(request, timeout=15) as response:
+        audio = response.read(50_000_000)
+    if audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+        raise ValueError("Fish Audio вернул не WAV")
+    # Потоковый WAV может иметь неверные длины в заголовке: пересобираем их по факту.
+    i = audio.find(b"data", 12)
+    if i < 0:
+        raise ValueError("В WAV нет блока data")
+    body = audio[i + 8:]
+    body = body[:len(body) - (len(body) % 2)]
+    fixed = bytearray(audio[:i + 4] + struct.pack("<I", len(body)) + body)
+    fixed[4:8] = struct.pack("<I", len(fixed) - 8)
+    with wave.open(io.BytesIO(bytes(fixed)), "rb") as check:
+        if check.getnframes() <= 0 or check.getsampwidth() not in (1, 2, 3, 4):
+            raise ValueError("Пустой или неподдерживаемый WAV")
+    return bytes(fixed)
+
+
+def _voice_fx(audio, level=None):
+    # «Машинный» оттенок поверх голоса Fish Audio. Уровень 0-3 лежит в
+    # Documents\JARVIS\voice-settings.json ({"robot": 1}); 0 = чистый Fish Audio.
+    import io
+    import json
+    import math
+    import wave
+    from array import array
+    from itertools import cycle
+    from pathlib import Path as _P
+    try:
+        if level is None:
+            note = _P.home() / "Documents" / "JARVIS" / "voice-settings.json"
+            try:
+                level = json.loads(note.read_text("utf-8-sig")).get("robot", 1)
+            except (OSError, ValueError):
+                level = 1  # как в исходной версии: лёгкий «машинный» оттенок
+        level = max(0.0, min(3.0, float(level)))
+        if not level:
+            return audio
+        with wave.open(io.BytesIO(audio), "rb") as reader:
+            channels, width, rate = reader.getparams()[:3]
+            samples = array("h", reader.readframes(reader.getnframes()))
+        if width != 2 or not samples:
+            return audio
+        echo, ring = 0.16 * level, 0.05 * level  # металлический призвук и лёгкая «синтетика»
+        delay = max(1, round(rate * 0.006)) * channels
+        period = max(1, round(rate / 50))
+        table = [math.sin(2 * math.pi * i / period) for i in range(period) for _ in range(channels)]
+        past = array("h", [0] * delay) + samples  # громкость не меняем, только защищаем от перегруза
+        result = array("h", [max(-32768, min(32767, round(x + echo * y + ring * x * s)))
+                             for x, y, s in zip(samples, past, cycle(table))])
+        out = io.BytesIO()
+        with wave.open(out, "wb") as writer:
+            writer.setparams((channels, width, rate, 0, "NONE", "not compressed"))
+            writer.writeframes(result.tobytes())
+        return out.getvalue()
+    except Exception:
+        return audio
+
+
+def speak(text):
+    import os
+    import tempfile
+    import winsound
+    from pathlib import Path as _P
+
+    if globals().get("_JARVIS_VIDEO_LOCAL", False):
+        return _previous_speak(text)
+    path = None
+    try:
+        key = _fish_key()
+        if not key:
+            raise ValueError("нет ключа Fish Audio")
+        audio = _voice_fx(_fish_wav(str(text), key))
+        fd, name = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        path = _P(name)
+        path.write_bytes(audio)
+        winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+        return True
+    except Exception as error:
+        try:
+            print("Fish Audio:", error)
+        except Exception:
+            pass
+        try:  # причина перехода на запасной голос видна в Documents\JARVIS\voice.log
+            import datetime as _dt
+            _log = _P.home() / "Documents" / "JARVIS" / "voice.log"
+            _log.parent.mkdir(parents=True, exist_ok=True)
+            with _log.open("a", encoding="utf-8") as _file:
+                _file.write(f"{_dt.datetime.now():%Y-%m-%d %H:%M:%S} Fish Audio не сработал, говорю запасным голосом: {error!r}\n")
+        except Exception:
+            pass
+        return _previous_speak(text)
+    finally:
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+# END FISH VOICE v2
+
+
+def _previous_speak(text):
+    text = jarvis_profile.address_filter(str(text))
+    import tempfile
+    from pathlib import Path
+    import winsound
+    russian = any("\u0400" <= char <= "\u04ff" for char in text)
+    local_only = globals().get("_JARVIS_VIDEO_LOCAL", False)
+    if local_only and not russian:
+        return True
+    fd, filename = tempfile.mkstemp(suffix=".wav")
+    import os
+    os.close(fd)
+    path = Path(filename)
+    try:
+        if not local_only and os.environ.get("OPENAI_API_KEY"):  # без своего ключа OpenAI в сеть не ходим
+            try:
+                with client.audio.speech.with_streaming_response.create(
+                    model="gpt-4o-mini-tts", voice="onyx" if russian else "cedar",
+                    input=text, speed=1.02 if russian else 1.0, response_format="wav",
+                    instructions=("Speak standard Russian. A poised adult male technical aide speaking privately to one listener. "
+                                  "Use a resonant middle-low register, precise consonants and very even volume. "
+                                  "Deliver routine information briskly. Give the important word a small lift, "
+                                  "then land the sentence quietly. Use a short thoughtful pause before a conclusion. "
+                                  "Discreet dry wit only where the words warrant it. Read exactly as written."
+                                  if russian else "Read naturally in the original language."),
+                ) as response:
+                    response.stream_to_file(path)
+            except Exception:
+                _cinema_pavel(text, path, russian)
+        else:
+            _cinema_pavel(text, path, russian)
+        _cinema_filter(path)
+        winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+        return True
+    except Exception as error:
+        print("Voice:", error)
+        return False
+    finally:
+        path.unlink(missing_ok=True)
+# END CINEMA VOICE
+
+
+MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня",
+          "июля", "августа", "сентября", "октября", "ноября", "декабря")
+WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+
+def current_instructions():
+    now = datetime.datetime.now().astimezone()
+    return jarvis_profile.persona() + (
+        f"\nТекущие местные дата и время с часов компьютера: {now.isoformat(timespec='seconds')}. "
+        f"День недели: {WEEKDAYS[now.weekday()]}. "
+        "Это актуальное время этого запроса. Используй его для сегодняшней даты и года; "
+        "не путай дату с окончанием обучения. Обычно отвечай одним-двумя короткими предложениями. "
+        "Для новостей и других меняющихся фактов не выдавай непроверенные сведения за актуальные: "
+        "если свежих данных нет, прямо скажи об этом."
+    )
+
+
+def local_clock_answer(command):
+    q = re.sub(r"[^а-яёa-z0-9 ]", " ", command.lower()).replace("ё", "е")
+    q = re.sub(r"\b(?:джарвис|скажи|пожалуйста|мне)\b", " ", q)
+    q = " ".join(q.split())
+    now = datetime.datetime.now().astimezone()
+    if q in {"какой сейчас год", "какой сегодня год", "какой год", "сейчас какой год", "в каком году мы живем", "текущий год"}:
+        return f"Сейчас {now.year} год."
+    if q in {"какая сегодня дата", "какое сегодня число", "какая сейчас дата", "сегодня какое число", "дата", "дата сегодня", "какой сегодня день", "какой сегодня день недели"}:
+        return f"Сегодня {now.day} {MONTHS[now.month - 1]} {now.year} года, {WEEKDAYS[now.weekday()]}."
+    if q in {"который час", "сколько времени", "сколько сейчас времени", "который сейчас час", "время"}:
+        return f"Сейчас {now:%H:%M}."
+    return None
+
+
+_assistant = None
+
+def ask_openai(question):
+    global _assistant
+    hint = jarvis_local.missing_key()  # ключа нет и локальная модель не выбрана — честная подсказка вместо ошибки
+    if hint:
+        return hint
+    if _assistant is None:
+        _assistant = Assistant(client, current_instructions)
+    return _assistant.ask(question)
+
+
+def extract_name(command, prefixes):
+    for prefix in prefixes:
+        if command.startswith(prefix):
+            name = command[len(prefix):].strip(" .,!?")
+            name = re.sub(r'[<>:"/\\|?*]', "", name).strip(" .")
+            if name and ".." not in name:
+                return name[:80]
+    return ""
+
+
+def create_folder(name):
+    try:
+        folder = JARVIS_WORKSPACE / name
+        folder.mkdir(parents=True, exist_ok=False)
+        speak(f"Готово, сэр. Создал папку {name} в Документах, в папке JARVIS.")
+    except FileExistsError:
+        speak(f"Шеф, папка {name} уже существует. Я ничего не менял.")
+    except OSError:
+        speak("Не удалось создать папку. Попробуйте назвать её иначе.")
+
+
+def create_text_file(name):
+    try:
+        JARVIS_WORKSPACE.mkdir(parents=True, exist_ok=True)
+        file_path = JARVIS_WORKSPACE / f"{name}.txt"
+        file_path.touch(exist_ok=False)
+        speak(f"Готово, сэр. Создал текстовый файл {name} в Документах, в папке JARVIS.")
+    except FileExistsError:
+        speak(f"Шеф, файл {name} уже существует. Я его не перезаписывал.")
+    except OSError:
+        speak("Не удалось создать файл. Попробуйте назвать его иначе.")
+
+
+def open_workspace_folder(name):
+    folder = JARVIS_WORKSPACE / name
+    if folder.is_dir():
+        subprocess.Popen(["explorer.exe", str(folder)])
+        speak(f"Открываю папку {name}.")
+    else:
+        speak(f"Сэр, папка {name} в рабочей папке JARVIS не найдена.")
+
+
+# =========================
+# СЛУШАЕМ
+# =========================
+
+def listen(ready_signal=False):
+
+    with sr.Microphone() as source:
+
+        print("\n🎤 Слушаю...")
+
+        recognizer.adjust_for_ambient_noise(
+            source,
+            duration=0.5
+        )
+
+        try:
+
+            if ready_signal:
+                winsound.Beep(880, 100)
+
+            audio = recognizer.listen(
+                source,
+                timeout=8,
+                phrase_time_limit=15
+            )
+
+            print("🔄 Распознаю...")
+
+            text = recognizer.recognize_google(
+                audio,
+                language=jarvis_profile.speech_locale()
+            )
+
+            print("Ты:", text)
+
+            return text.lower()
+
+        except sr.WaitTimeoutError:
+
+            print("⌛ Команда не обнаружена.")
+            return ""
+
+        except sr.UnknownValueError:
+
+            print("❓ Не удалось разобрать речь.")
+            return ""
+
+        except sr.RequestError as error:
+
+            print("Ошибка распознавания:", error)
+            return ""
+
+
+# =========================
+# КОМАНДЫ WINDOWS И САЙТЫ
+# =========================
+
+def process_command(command):
+    if not command:
+        return True
+    command = command.strip()
+    # JARVIS_LOCAL_VIDEO_V1: unrelated commands keep their original handler.
+    from jarvis_video import handle as _local_video_handle
+    _local_video_reply = _local_video_handle(command)
+    if _local_video_reply is not None:
+        global _JARVIS_VIDEO_LOCAL
+        _JARVIS_VIDEO_LOCAL = True
+        try:
+            speak(_local_video_reply)
+        finally:
+            _JARVIS_VIDEO_LOCAL = False
+        return True
+    normalized = command.lower().strip(" .!?,")
+    if normalized in {"выключись", "завершить работу", "выход"}:
+        speak("Хорошо. Завершаю работу.")
+        return False
+    clock_answer = local_clock_answer(command)
+    if clock_answer is not None:
+        speak(clock_answer)
+        return True
+    speak(ask_openai(command))
+    return True
+
+
+def main():
+
+    print("=" * 50)
+    print("             JARVIS")
+    print("          СИСТЕМА ЗАПУЩЕНА")
+    print("=" * 50)
+
+    speak("Система запущена. Я готов.")
+
+    running = True
+
+    while running:
+        action = input("\nНажмите Enter, чтобы говорить, или напишите 'выход': ").strip().lower()
+
+        if action in ["выход", "exit", "quit"]:
+            speak("До встречи.")
+            break
+
+        command = listen()
+
+        if command:
+            running = process_command(command)
+
+        time.sleep(0.3)
+
+
+# =========================
+# START
+# =========================
+
+if __name__ == "__main__":
+    hologram = Path(__file__).resolve().parent / "jarvis_hologram.py"
+    if hologram.exists():
+        import runpy
+        runpy.run_path(str(hologram), run_name="__main__")
+    else:
+        main()

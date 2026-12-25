@@ -1,0 +1,345 @@
+import math
+import datetime
+import queue
+import winsound
+import ctypes
+import random
+import sys
+import threading
+import tkinter as tk
+from tkinter.scrolledtext import ScrolledText
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import jarvis as core
+from jarvis_agent import DialogueArchive, dialogue_control
+import sqlite3
+core.client = core.client.with_options(timeout=30, max_retries=0)
+from jarvis_wake import WakeListener
+from jarvis_scene import HologramScene
+
+
+def opening_greeting(hour=None):
+    if hour is None:
+        hour = datetime.datetime.now().hour
+    if 5 <= hour < 12:
+        greeting = "Доброе утро"
+    elif 12 <= hour < 18:
+        greeting = "Добрый день"
+    elif 18 <= hour < 23:
+        greeting = "Добрый вечер"
+    else:
+        greeting = "Доброй ночи"
+    import jarvis_profile
+    return jarvis_profile.greeting(greeting)
+
+
+class HologramJarvis:
+    def __init__(self, start_worker=True):
+        self.root = tk.Tk()
+        self.root.title("JARVIS • ORBITAL INTERFACE")
+        self.root.configure(bg="#070a0e")
+        width=min(1060,self.root.winfo_screenwidth()-80)
+        height=min(820,self.root.winfo_screenheight()-100)
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min(800,width), min(620,height))
+        self.root.resizable(True, True)
+        self.ui_queue = queue.Queue()
+        self.phase, self.mode, self.busy = 0.0, "idle", False
+        self.listen_event, self.stop_event = threading.Event(), threading.Event()
+        self.wake_enabled = threading.Event()
+        self.wake_enabled.set()
+        self.typed_commands = queue.Queue()
+        self.last_response = ''
+        self.panes=tk.PanedWindow(self.root,orient='vertical',bg='#49341c',sashwidth=7,sashrelief='flat')
+        self.panes.pack(fill='both',expand=True,padx=10,pady=10)
+        self.canvas = tk.Canvas(self.panes, bg="#05070b", highlightthickness=0,height=340)
+        self.panes.add(self.canvas,minsize=100,stretch='always')
+        self.scene=HologramScene(self.canvas)
+        panel=tk.Frame(self.panes,bg="#0d1015",highlightbackground="#49341c",highlightthickness=1)
+        self.panes.add(panel,minsize=300,stretch='always')
+        self.status = tk.StringVar(value="ЗАГРУЖАЮ ГОЛОСОВУЮ АКТИВАЦИЮ")
+        tk.Label(panel,textvariable=self.status,bg="#0d1015",fg="#ffc170",font=("Segoe UI",11,"bold"),anchor="w").pack(fill="x",padx=18,pady=(12,4))
+        row=tk.Frame(panel,bg="#0d1015")
+        row.pack(side='bottom',fill="x",padx=18,pady=(0,12))
+        self.entry=ScrolledText(panel,height=3,wrap='word',undo=True,bg="#161b22",fg="#f7d3a0",insertbackground="#ffbc66",relief="flat",font=("Segoe UI",11))
+        self.entry.pack(side='bottom',fill="x",padx=18,pady=(0,8))
+        self.entry.bind("<Return>",self.submit_text)
+        self.entry.bind('<Shift-Return>',self.input_newline)
+        self.attach_edit_menu(self.entry,editable=True)
+        tk.Button(row,text="ОТПРАВИТЬ",command=self.submit_text,bg="#302314",fg="#ffcf85",relief="flat",padx=12,pady=8).pack(side="left",padx=(0,8))
+        self.button=tk.Button(row,text="ГОВОРИТЬ",command=self.request_listen,bg="#c7802b",fg="#17100a",relief="flat",padx=18,pady=8,font=("Segoe UI",10,"bold"))
+        self.button.pack(side="left",padx=(0,8))
+        self.pause_button=tk.Button(row,text="МИКРОФОН: ВКЛ",command=self.toggle_wake,bg="#1b211e",fg="#d4c39f",relief="flat",padx=12,pady=8)
+        self.pause_button.pack(side="left")
+        tk.Button(row,text="ТЕКСТ",command=self.show_response,bg="#1b211e",fg="#d4c39f",relief="flat",padx=8,pady=8).pack(side="left",padx=(8,0))
+        tk.Label(row,text='Enter — отправить · Shift+Enter — новая строка',bg='#0d1015',fg='#a89b83',font=('Segoe UI',9)).pack(side='right')
+        self.history=ScrolledText(panel,height=10,wrap='word',state='disabled',bg='#0a0e13',fg='#e5dccd',relief='flat',font=('Segoe UI',11),padx=12,pady=10,selectbackground='#655033',selectforeground='#ffffff')
+        self.history.pack(fill='both',expand=True,padx=18,pady=(0,8))
+        self.history.tag_configure('user',foreground='#93c8ff',font=('Segoe UI',11,'bold'))
+        self.history.tag_configure('assistant',foreground='#ffcf85',font=('Segoe UI',11,'bold'))
+        self.attach_edit_menu(self.history,editable=False)
+        self.archive = DialogueArchive()
+        try:
+            for stamp, question, answer in self.archive.recent(40):
+                self.append_message('user', question, stamp)
+                self.append_message('assistant', answer, stamp)
+            self.history.see('end')
+        except (OSError, sqlite3.Error):
+            self.append_message('assistant','История переписки сейчас недоступна.')
+        self.root.bind("<space>", lambda event: self.request_listen() if not isinstance(event.widget, (tk.Entry,tk.Text)) else None)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        try:  # вложения: фото, файлы, видео, заметки (jarvis_attach.py)
+            import jarvis_attach
+            self.root.jarvis_intro = True  # skip the blocking flight animation
+            jarvis_attach.install(self)
+        except Exception as error:
+            print("Attachments:", error)
+        self.animate()
+        self.drain_ui()
+
+        self._background_pending="--background" in sys.argv
+        def awaken():
+            if self.stop_event.is_set():return
+            try:
+                check=getattr(sys,"_jarvis_reopen",None)
+                if check and check():
+                    self._background_pending=False
+                    if self.root.state() in ("iconic","withdrawn"):
+                        self.root.deiconify()
+                    self.root.lift()
+                    self.root.focus_force()
+            finally:
+                if not self.stop_event.is_set():self.root.after(95,awaken)
+        self.root.after(5,awaken)
+        if self._background_pending:
+            self.root.after(150,lambda:self.root.iconify() if self._background_pending else None)
+
+        if start_worker:
+            threading.Thread(target=self.worker, daemon=True).start()
+
+    def edit_action(self, widget, action):
+        try:
+            if action=='select':
+                widget.tag_add('sel','1.0','end-1c')
+                widget.mark_set('insert','end-1c')
+            elif action=='copy':
+                text=widget.get('sel.first','sel.last')
+                widget.clipboard_clear(); widget.clipboard_append(text)
+            elif action=='paste':
+                text=widget.clipboard_get()
+                if widget.tag_ranges('sel'): widget.delete('sel.first','sel.last')
+                widget.insert('insert',text); widget.see('insert')
+            elif action=='cut':
+                self.edit_action(widget,'copy')
+                widget.delete('sel.first','sel.last')
+            elif action=='undo': widget.edit_undo()
+        except tk.TclError:
+            pass
+        return 'break'
+
+    def edit_shortcut(self,event,widget,editable):
+        # Windows virtual key codes remain stable with a Russian keyboard layout.
+        action={65:'select',67:'copy',86:'paste',88:'cut',90:'undo'}.get(event.keycode)
+        if action and (editable or action in {'select','copy'}):
+            return self.edit_action(widget,action)
+
+    def attach_edit_menu(self,widget,editable):
+        widget.bind('<Control-KeyPress>',lambda e:self.edit_shortcut(e,widget,editable))
+        widget.bind('<Control-Insert>',lambda e:self.edit_action(widget,'copy'))
+        if editable:
+            widget.bind('<Shift-Insert>',lambda e:self.edit_action(widget,'paste'))
+        menu=tk.Menu(widget,tearoff=False)
+        for label,action in [('Копировать','copy'),('Вставить','paste'),('Вырезать','cut'),('Выделить всё','select')]:
+            if editable or action in {'copy','select'}:
+                menu.add_command(label=label,command=lambda a=action:self.edit_action(widget,a))
+        def popup(event):
+            widget.focus_set()
+            try: menu.tk_popup(event.x_root,event.y_root)
+            finally: menu.grab_release()
+            return 'break'
+        widget.bind('<Button-3>',popup)
+
+    def append_message(self,role,text,stamp=None):
+        follow=self.history.yview()[1]>=.98
+        self.history.configure(state='normal')
+        self.history.insert('end',('Вы' if role=='user' else 'Джарвис')+' · '+(stamp or datetime.datetime.now().strftime('%H:%M'))+'\n',role)
+        self.history.insert('end',str(text)+'\n\n')
+        self.history.configure(state='disabled')
+        if follow: self.history.see('end')
+
+    def input_newline(self,event=None):
+        self.entry.insert('insert','\n')
+        return 'break'
+
+    def drain_ui(self):
+        if self.stop_event.is_set():
+            return
+        try:
+            while True:
+                callback = self.ui_queue.get_nowait()
+                try:callback()
+                except Exception:
+                    try:self.root.report_callback_exception(*sys.exc_info())
+                    except Exception:pass
+                if self.stop_event.is_set():
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(50, self.drain_ui)
+
+    def set_mode(self, mode, label):
+        def update():
+            self.mode = mode
+            self.status.set(label)
+        self.ui_queue.put(update)
+
+    def toggle_wake(self):
+        if self.wake_enabled.is_set():
+            self.wake_enabled.clear()
+            self.pause_button.config(text="МИКРОФОН: ВЫКЛ")
+        else:
+            self.wake_enabled.set()
+            self.pause_button.config(text="МИКРОФОН: ВКЛ")
+
+    def show_response(self):
+        dialog=tk.Toplevel(self.root)
+        dialog.title('JARVIS — история разговора')
+        dialog.geometry('780x540')
+        area=ScrolledText(dialog,wrap='word',font=('Segoe UI',11))
+        area.pack(fill='both',expand=True,padx=12,pady=12)
+        area.insert('1.0',self.history.get('1.0','end-1c') or 'Ответов пока нет.')
+        area.configure(state='disabled')
+        self.attach_edit_menu(area,editable=False)
+        area.see('end')
+
+    def submit_text(self, event=None):
+        text=self.entry.get('1.0','end-1c').strip()
+        if not text or self.busy:
+            return 'break'
+        self.entry.delete('1.0',"end")
+        self.typed_commands.put(text)
+        self.listen_event.set()
+        return 'break'
+
+    def request_listen(self):
+        if not self.busy:
+            self.listen_event.set()
+
+    def worker(self):
+        listen, speak = core.listen, core.speak
+        current_question = None
+        def visual_speak(text):
+            nonlocal current_question
+            if current_question is not None:
+                if dialogue_control(current_question):
+                    if 'недоступен' not in text:
+                        def clear_view():
+                            self.history.configure(state='normal')
+                            self.history.delete('1.0','end')
+                            self.history.configure(state='disabled')
+                        self.ui_queue.put(clear_view)
+                elif not current_question.casefold().strip().startswith('найди в разговорах:'):
+                    try:
+                        self.archive.save(current_question,str(text))
+                    except (OSError, sqlite3.Error):
+                        text = str(text) + '\nПереписку сохранить не удалось.'
+                current_question = None
+            if self.stop_event.is_set():
+                return
+            self.last_response = text
+            self.ui_queue.put(lambda value=text:self.append_message('assistant',value))
+            self.set_mode("speaking", "ГОВОРЮ")
+            if speak(text) is False:
+                self.set_mode("idle", "ОШИБКА ОЗВУЧКИ — " + text[:80])
+                self.stop_event.wait(5)
+        core.speak = visual_speak
+        # Greet once on a visible launch, before opening the microphone.
+        if "--background" not in sys.argv and not self.stop_event.is_set():
+            visual_speak(opening_greeting())
+        wake = None
+        try:
+            wake = WakeListener()
+        except Exception as error:
+            print("Wake initialization:", error)
+            self.wake_enabled.clear()
+            self.ui_queue.put(lambda: self.pause_button.config(state="disabled", text="ГОЛОСОВАЯ АКТИВАЦИЯ НЕДОСТУПНА"))
+        while not self.stop_event.is_set():
+            try:
+                if not self.typed_commands.empty():
+                    pass  # Text commands must not depend on microphone availability.
+                elif wake is not None and self.wake_enabled.is_set():
+                    self.set_mode("idle", "ЖДУ СЛОВО «ДЖАРВИС»")
+                    try:
+                        trigger = wake.wait(self.stop_event, self.listen_event, self.wake_enabled)
+                    except Exception as error:
+                        print("Wake microphone unavailable:", error)
+                        self.wake_enabled.clear()
+                        self.ui_queue.put(lambda: self.pause_button.config(text="МИКРОФОН: ВЫКЛ"))
+                        continue
+                    if trigger not in {"wake", "manual"}:
+                        continue
+                else:
+                    self.set_mode("idle", "ГОЛОСОВАЯ АКТИВАЦИЯ ВЫКЛЮЧЕНА — КНОПКА «ГОВОРИТЬ»")
+                    if not self.listen_event.wait(.2):
+                        continue
+                if self.stop_event.is_set():
+                    return
+                self.listen_event.clear()
+                self.busy = True
+                self.ui_queue.put(lambda: self.button.config(state="disabled", text="СЛУШАЮ"))
+                self.set_mode("listening", "СЛУШАЮ КОМАНДУ")
+                # Start command capture only after local wake capture has closed.
+                # Calibration happens before this cue, so speech after the beep is kept.
+                try:
+                    command = self.typed_commands.get_nowait()
+                except queue.Empty:
+                    command = listen(ready_signal=True)
+                if command:
+                    self.ui_queue.put(lambda value=command:self.append_message('user',value))
+                if self.stop_event.is_set():
+                    return
+                if command:
+                    self.set_mode("thinking", "ДУМАЮ")
+                    current_question = command
+                    if not core.process_command(command):
+                        self.ui_queue.put(self.close)
+                        return
+            except Exception as error:
+                print("Voice activation:", error)
+                self.set_mode("idle", "МИКРОФОН НЕДОСТУПЕН — ПОВТОР ЧЕРЕЗ 3 СЕКУНДЫ")
+                self.stop_event.wait(3)
+            finally:
+                self.busy = False
+                self.ui_queue.put(lambda: self.button.config(state="normal", text="ГОВОРИТЬ"))
+
+    def animate(self):
+        if self.stop_event.is_set():
+            return
+        self.phase += {"idle":.03,"listening":.045,"thinking":.055,"speaking":.05}[self.mode]
+        if self.root.state() != "iconic":
+            self.scene.draw(self.phase,self.mode,self.wake_enabled.is_set())
+        self.root.after(40,self.animate)
+
+    def close(self):
+        self.stop_event.set(); self.root.destroy()
+
+    def run(self): self.root.mainloop()
+
+
+if __name__ == "__main__":
+    # One voice listener per Windows login, including desktop and startup launches.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel.CreateMutexW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    mutex = kernel.CreateMutexW(None, False, "Local\\RoqMaxJarvisVoiceAssistant")
+    duplicate = ctypes.get_last_error() == 183
+    if not mutex:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not duplicate:
+            HologramJarvis().run()
+    finally:
+        kernel.CloseHandle(mutex)
+

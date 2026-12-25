@@ -1,0 +1,522 @@
+"""Обновления JARVIS: проверка, загрузка только изменённых файлов, подпись, копия и откат.
+
+Как устроено
+  1. У разработчика есть страница обновлений (адрес — product.json, поле feed). На ней для каждого канала лежит
+     описание версии: stable.json (стабильный) и test.json (тестовый), рядом — подпись (.sig) и сами файлы,
+     названные своим отпечатком sha256 (files/<отпечаток>).
+  2. JARVIS при запуске (не чаще раза в сутки) и по команде скачивает описание своего канала, проверяет подпись
+     Ed25519 открытым ключом из product.json и сравнивает версию со своей. Версию ниже своей не принимает.
+  3. По команде «Обнови JARVIS» скачивает только те файлы, отпечаток которых отличается от установленных, сверяет
+     размер и sha256 каждого, закрывает окно, делает копию заменяемых файлов (папка rollback рядом с программой),
+     ставит новые, проверяет результат. Не сошлось — возвращает прежние файлы сам.
+  4. Если обновилась сама среда Python или библиотеки, отдельными файлами это не поставить: тогда в описании версии
+     указан полный установщик; он скачивается, сверяется по sha256 и запускается поверх (память он не трогает).
+
+Что не меняется при обновлении: всё личное лежит в «Документах» (JARVIS, JARVIS-Память и другие папки) и в
+Диспетчере учётных данных Windows — обновление туда не пишет.
+
+Команды: «Проверь обновления», «Обнови JARVIS», «Отложи обновление» / «Отложи обновление на 14 дней»,
+«Список изменений», «Версия программы», «Канал обновлений: тестовый» / «стабильный», «Откати обновление»,
+«Не проверяй обновления» / «Проверяй обновления».
+
+Безопасность (не ослаблять)
+- Без верной подписи описание версии не принимается вообще; файл с другим sha256 или размером не ставится.
+- Адрес обновлений — только https (http разрешён лишь для 127.0.0.1 при проверке на своём компьютере).
+- Пути в описании — только внутри папки app; «..», диски и абсолютные пути отклоняются.
+- При проверке обновлений JARVIS ничего о владельце не передаёт: это обычный запрос файла, без имён и номеров.
+- Установка — только по команде владельца. Режим «store» (product.json, mode): обновляет Microsoft Store, а
+  этот модуль только показывает версию.
+"""
+import base64
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+APP = Path(__file__).resolve().parent
+ROOT = APP.parent
+PRODUCT = APP / "product.json"
+LISTING = APP / "manifest.json"
+RUNTIME = ROOT / "runtime" / "runtime.json"
+ROLLBACK = ROOT / "rollback"
+STATE = Path.home() / "Documents" / "JARVIS" / "обновления.json"
+CACHE = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "ROQ-MAX" / "JARVIS-Update"
+CHANNELS = {"stable": "стабильный", "test": "тестовый"}
+MANIFEST_LIMIT, FILE_LIMIT, INSTALLER_LIMIT = 2_000_000, 200_000_000, 600_000_000
+DAY = 86400
+NAME = re.compile(r"^\s*(?:эй[, ]+)?(?:джарвис|jarvis)[\s,.!:—-]*", re.I)
+SAFE = re.compile(r"^app/[^\\:*?\"<>|]+$")
+_found = {}
+_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------- состояние
+
+def product():
+    try:
+        data = json.loads(PRODUCT.read_text("utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    data.setdefault("version", "0")
+    data.setdefault("channel", "stable")
+    data.setdefault("feed", "")
+    data.setdefault("public_key", "")
+    data.setdefault("mode", "self")
+    data.setdefault("notes", [])
+    return data
+
+
+def state():
+    try:
+        data = json.loads(STATE.read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def remember(**values):
+    data = state()
+    data.update(values)
+    try:
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    except OSError:
+        pass
+    return data
+
+
+def number(version):
+    return tuple(int(part) for part in re.findall(r"\d+", str(version))[:4]) or (0,)
+
+
+def channel():
+    chosen = state().get("channel") or product()["channel"]
+    return chosen if chosen in CHANNELS else "stable"
+
+
+def runtime_id():
+    try:
+        return str(json.loads(RUNTIME.read_text("utf-8")).get("id") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def digest(path):
+    block = hashlib.sha256()
+    with open(path, "rb") as file:
+        for chunk in iter(lambda: file.read(1 << 20), b""):
+            block.update(chunk)
+    return block.hexdigest()
+
+
+# ---------------------------------------------------------------- сеть и подпись
+
+def allowed(url):
+    parts = urlsplit(url)
+    return parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in {"127.0.0.1", "localhost"})
+
+
+def fetch(url, limit):
+    if not allowed(url):
+        raise ValueError("адрес обновлений должен начинаться с https://")
+    with urlopen(Request(url, headers={"User-Agent": "JARVIS-Update"}), timeout=30) as reply:
+        data = reply.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("файл больше допустимого")
+    return data
+
+
+def verify(data, signature, key):
+    """True, только если подпись Ed25519 верна для этих байтов и этого открытого ключа."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        Ed25519PublicKey.from_public_bytes(base64.b64decode(key)).verify(base64.b64decode(signature), data)
+        return True
+    except Exception:
+        return False
+
+
+def read_manifest(raw, wanted):
+    """Проверяет содержание описания версии. Возвращает словарь или бросает ValueError с причиной."""
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or data.get("product") != "JARVIS" or data.get("channel") != wanted:
+        raise ValueError("описание версии не для этой программы или не для этого канала")
+    files = data.get("files")
+    if not isinstance(files, dict) or not files:
+        raise ValueError("в описании версии нет списка файлов")
+    for rel, item in files.items():
+        if not SAFE.match(rel) or ".." in rel.split("/") or not re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256"))) \
+                or not isinstance(item.get("size"), int) or not 0 <= item["size"] <= FILE_LIMIT:
+            raise ValueError("в описании версии недопустимая запись: " + rel[:80])
+    installer = data.get("installer")
+    if installer is not None and (not re.fullmatch(r"[A-Za-z0-9._-]{1,80}\.exe", str(installer.get("name")))
+                                  or not re.fullmatch(r"[0-9a-f]{64}", str(installer.get("sha256")))
+                                  or not isinstance(installer.get("size"), int) or installer["size"] > INSTALLER_LIMIT
+                                  or not (installer.get("url") is None or (isinstance(installer["url"], str) and len(installer["url"]) <= 300
+                                                                           and allowed(installer["url"])))):
+        raise ValueError("в описании версии недопустимый установщик")
+    data["notes"] = [str(line)[:300] for line in data.get("notes") or []][:30]
+    return data
+
+
+def check(force=True):
+    """Есть ли новая версия. Возвращает {"status": none|available|off|store|error, "text": …, "manifest": …}."""
+    info = product()
+    if info["mode"] == "store":
+        return {"status": "store", "text": "Эта версия обновляется через Microsoft Store — отдельно ставить ничего не нужно."}
+    if not info["feed"] or not info["public_key"]:
+        return {"status": "off", "text": "Адрес обновлений в этой сборке не задан: новые версии ставятся новым установщиком."}
+    if not force and time.time() - float(state().get("last_check") or 0) < DAY:
+        return {"status": "none", "text": ""}
+    wanted, base = channel(), info["feed"].rstrip("/")
+    try:
+        raw = fetch(f"{base}/{wanted}.json", MANIFEST_LIMIT)
+        signature = fetch(f"{base}/{wanted}.json.sig", 4096).decode("ascii", "replace").strip()
+        if not verify(raw, signature, info["public_key"]):
+            raise ValueError("подпись описания версии не сошлась — обновление отклонено")
+        manifest = read_manifest(raw, wanted)
+    except Exception as error:
+        remember(last_check=time.time(), last_error=str(error)[:200])
+        return {"status": "error", "text": "Проверить обновления не удалось: " + (str(error)[:160] or type(error).__name__) + "."}
+    remember(last_check=time.time(), last_error="")
+    if number(manifest["version"]) <= number(info["version"]):
+        _found.clear()
+        return {"status": "none", "text": f"Установлена последняя версия: {info['version']} (канал {CHANNELS[wanted]})."}
+    _found.clear()
+    _found.update(manifest)
+    return {"status": "available", "manifest": manifest, "text": offer(manifest)}
+
+
+def offer(manifest):
+    lines = [f"Доступно обновление JARVIS {manifest['version']}" + (f" от {manifest.get('date')}" if manifest.get("date") else "") +
+             f" (канал {CHANNELS[channel()]}). Что нового:"]
+    lines += ["— " + line for line in manifest["notes"]] or ["— описание не приложено"]
+    lines.append("Команды: «Обнови JARVIS» — поставить, «Отложи обновление» — напомнить через неделю. Память и настройки сохранятся.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- загрузка и установка
+
+def needs_full(manifest):
+    return (manifest.get("runtime") or "") != runtime_id() or number(product()["version"]) < number(manifest.get("min_version") or "0")
+
+
+def plan(manifest):
+    """Что скачать (отпечаток отличается от установленного файла) и что убрать (было в прежней версии, в новой нет)."""
+    changed = [rel for rel, item in manifest["files"].items()
+               if not (ROOT / rel).is_file() or (ROOT / rel).stat().st_size != item["size"] or digest(ROOT / rel) != item["sha256"]]
+    try:
+        old = json.loads(LISTING.read_text("utf-8")).get("files") or {}
+    except (OSError, ValueError):
+        old = {}
+    removed = [rel for rel in old if rel not in manifest["files"] and SAFE.match(rel) and (ROOT / rel).is_file()]
+    return changed, removed
+
+
+def download(manifest):
+    """Скачивает изменённые файлы в кэш и сверяет каждый. Возвращает (папка, изменённые, лишние)."""
+    base = product()["feed"].rstrip("/")
+    folder = CACHE / re.sub(r"[^0-9A-Za-z.]", "_", str(manifest["version"]))
+    (folder / "files").mkdir(parents=True, exist_ok=True)
+    changed, removed = plan(manifest)
+    for rel in changed:
+        item = manifest["files"][rel]
+        blob = folder / "files" / item["sha256"]
+        if not (blob.is_file() and blob.stat().st_size == item["size"] and digest(blob) == item["sha256"]):
+            data = fetch(f"{base}/files/{item['sha256']}", item["size"])
+            if len(data) != item["size"] or hashlib.sha256(data).hexdigest() != item["sha256"]:
+                raise ValueError("скачанный файл не совпал с описанием версии: " + rel)
+            blob.write_bytes(data)
+    return folder, changed, removed
+
+
+def python(window=False):
+    exe = Path(sys.executable).with_name("pythonw.exe" if window else "python.exe")
+    return str(exe if exe.exists() else sys.executable)
+
+
+def start(app=None):
+    """Команда «Обнови JARVIS»: скачать, проверить и передать установку отдельному процессу. Возвращает текст."""
+    if not _lock.acquire(blocking=False):
+        return "Обновление уже готовится."
+    try:
+        found = check(force=True)
+        if found["status"] != "available":
+            return found["text"]
+        manifest = found["manifest"]
+        if needs_full(manifest):
+            installer = manifest.get("installer")
+            if not installer:
+                return (f"Версия {manifest['version']} меняет и встроенную среду — отдельными файлами её не поставить. "
+                        "Нужен новый установщик от разработчика; память и настройки при установке поверх сохранятся.")
+            folder = CACHE / re.sub(r"[^0-9A-Za-z.]", "_", str(manifest["version"]))
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / installer["name"]
+            if not (target.is_file() and digest(target) == installer["sha256"]):
+                data = fetch(installer.get("url") or f"{product()['feed'].rstrip('/')}/full/{installer['name']}", installer["size"])
+                if hashlib.sha256(data).hexdigest() != installer["sha256"]:
+                    return "Скачанный установщик не совпал с описанием версии — обновление отменено."
+                target.write_bytes(data)
+            words = ["--installer", str(target)]
+        else:
+            folder, changed, removed = download(manifest)
+            job = folder / "job.json"
+            job.write_text(json.dumps({"manifest": manifest, "changed": changed, "removed": removed, "folder": str(folder),
+                                       "from": product()["version"]}, ensure_ascii=False), "utf-8")
+            words = ["--apply", str(job)]
+        subprocess.Popen([python(True), "-B", str(APP / "jarvis_update.py"), *words, str(os.getpid())], cwd=str(ROOT),
+                         creationflags=0x00000008 | 0x00000200, close_fds=True)
+        if app is not None:
+            threading.Timer(4.0, lambda: app.ui_queue.put(app.close)).start()
+        return f"Обновление {manifest['version']} скачано и проверено. Закрываюсь, ставлю и открываюсь снова — это меньше минуты."
+    except Exception as error:
+        return "Обновление не удалось подготовить: " + (str(error)[:160] or type(error).__name__) + ". Установленная версия не тронута."
+    finally:
+        _lock.release()
+
+
+def _wait(pid, seconds=90):
+    try:
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, int(pid))
+        if handle:
+            ctypes.windll.kernel32.WaitForSingleObject(handle, int(seconds * 1000))
+            ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        time.sleep(5)
+    time.sleep(1.0)
+
+
+def _put(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fresh = target.with_name(target.name + ".new")
+    shutil.copyfile(source, fresh)
+    os.replace(fresh, target)
+
+
+def selftest():
+    """Установленные файлы совпадают с описанием версии и читаются как программа. 0 — порядок."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    try:
+        files = json.loads(LISTING.read_text("utf-8"))["files"]
+        for rel, item in files.items():
+            path = ROOT / rel
+            if not path.is_file() or digest(path) != item["sha256"]:
+                print("selftest: не совпал", rel)
+                return 1
+            if path.suffix in {".py", ".pyw"}:
+                compile(path.read_bytes(), str(path), "exec")
+        import jarvis_local  # noqa: F401
+        import jarvis_profile  # noqa: F401
+        import jarvis_secrets  # noqa: F401
+        return 0
+    except Exception as error:
+        print("selftest:", type(error).__name__, str(error)[:200])
+        return 1
+
+
+def restore():
+    """Вернуть файлы из папки rollback. True, если было что возвращать."""
+    try:
+        note = json.loads((ROLLBACK / "rollback.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return False
+    for rel in note.get("added") or []:
+        if SAFE.match(rel):
+            (ROOT / rel).unlink(missing_ok=True)
+    for rel in note.get("files") or []:
+        if SAFE.match(rel) and (ROLLBACK / rel).is_file():
+            _put(ROLLBACK / rel, ROOT / rel)
+    return True
+
+
+def apply(job_path, pid):
+    """Отдельный процесс: ждёт закрытия JARVIS, делает копию, ставит файлы, проверяет; при неудаче возвращает прежние."""
+    job = json.loads(Path(job_path).read_text("utf-8"))
+    manifest, folder = job["manifest"], Path(job["folder"])
+    _wait(pid)
+    touched = [rel for rel in job["changed"] + job["removed"] if SAFE.match(rel)]
+    shutil.rmtree(ROLLBACK, ignore_errors=True)
+    keep = [rel for rel in dict.fromkeys(touched + ["app/manifest.json"]) if (ROOT / rel).is_file()]
+    for rel in keep:
+        _put(ROOT / rel, ROLLBACK / rel)
+    (ROLLBACK / "rollback.json").write_text(json.dumps({"from": job["from"], "to": manifest["version"], "files": keep,
+                                                        "added": [rel for rel in job["changed"] if rel not in keep]}, ensure_ascii=False), "utf-8")
+    ok, reason = True, ""
+    try:
+        for rel in job["changed"]:
+            _put(folder / "files" / manifest["files"][rel]["sha256"], ROOT / rel)
+        for rel in job["removed"]:
+            (ROOT / rel).unlink(missing_ok=True)
+        LISTING.write_text(json.dumps({"version": manifest["version"], "files": manifest["files"]}, ensure_ascii=False), "utf-8")
+        done = subprocess.run([python(), "-B", str(APP / "jarvis_update.py"), "--selftest"], cwd=str(APP), capture_output=True,
+                              timeout=180, creationflags=0x08000000)
+        ok, reason = done.returncode == 0, done.stdout.decode("utf-8", "replace").strip()[-200:]
+    except Exception as error:
+        ok, reason = False, type(error).__name__ + ": " + str(error)[:160]
+    if ok:
+        text = f"Обновление {manifest['version']} установлено. Прежняя версия {job['from']} сохранена: вернуть её — «Откати обновление»."
+    else:
+        restore()
+        text = f"Обновление {manifest['version']} не установилось ({reason or 'проверка не прошла'}). Я вернул версию {job['from']}; всё работает как раньше."
+    remember(last_result={"ok": ok, "text": text, "at": datetime.datetime.now().isoformat(timespec="seconds")}, announce=True)
+    relaunch()
+    return ok
+
+
+def run_installer(path, pid):
+    _wait(pid)
+    try:
+        done = subprocess.run([str(path), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"], timeout=1800)
+        ok = done.returncode == 0
+    except Exception:
+        ok = False
+    text = "Полное обновление установлено." if ok else "Полное обновление не установилось; прежняя версия на месте."
+    remember(last_result={"ok": ok, "text": text, "at": datetime.datetime.now().isoformat(timespec="seconds")}, announce=True)
+    relaunch()
+
+
+def rollback(pid):
+    _wait(pid)
+    ok = restore()
+    text = "Вернул прежнюю версию: " + product()["version"] + "." if ok else "Возвращать нечего: копии прежней версии нет."
+    remember(last_result={"ok": ok, "text": text, "at": datetime.datetime.now().isoformat(timespec="seconds")}, announce=True,
+             postponed_until=time.time() + 7 * DAY if ok else state().get("postponed_until", 0))
+    relaunch()
+
+
+def relaunch():
+    if os.environ.get("JARVIS_UPDATE_NO_RELAUNCH"):
+        return
+    launcher = ROOT / "JARVIS.exe"
+    words = [str(launcher)] if launcher.is_file() else [python(True), str(APP / "jarvis.py")]
+    try:
+        subprocess.Popen(words, cwd=str(APP), creationflags=0x00000008 | 0x00000200, close_fds=True)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- команды владельца
+
+def about():
+    info, own = product(), state()
+    checked = own.get("last_check")
+    lines = [f"JARVIS, версия программы {info['version']}" + (f" от {info.get('date')}" if info.get("date") else "") + ".",
+             f"Канал обновлений: {CHANNELS[channel()]}. Проверка при запуске: {'выключена' if own.get('auto') is False else 'включена'}.",
+             "Последняя проверка: " + (datetime.datetime.fromtimestamp(float(checked)).strftime("%d.%m.%Y %H:%M") if checked else "ещё не было") + "."]
+    if info["mode"] == "store":
+        lines.append("Обновляет Microsoft Store.")
+    elif not info["feed"]:
+        lines.append("Адрес обновлений в этой сборке не задан.")
+    return "\n".join(lines)
+
+
+def changes():
+    info = product()
+    lines = [f"Версия {info['version']}" + (f" от {info.get('date')}" if info.get("date") else "") + ":"] + ["— " + str(line) for line in info["notes"]]
+    if _found:
+        lines += ["", f"В обновлении {_found['version']}:"] + ["— " + line for line in _found["notes"]]
+    return "\n".join(lines) if len(lines) > 1 else lines[0] + " список изменений не приложен."
+
+
+def handle(text, app=None):
+    """Ответ на команду об обновлениях или None, если команда не об этом."""
+    clean = NAME.sub("", str(text or "")).strip().rstrip(".!").casefold()
+    if clean in {"проверь обновления", "проверить обновления", "обновления", "есть обновления", "есть ли обновления"}:
+        return check(force=True)["text"]
+    if clean in {"обнови jarvis", "обнови джарвис", "обнови джарвиса", "установи обновление", "обновись", "поставь обновление"}:
+        return start(app)
+    found = re.fullmatch(r"отложи обновление(?: на (\d{1,3}) (?:дн\w*|сут\w*))?", clean)
+    if found:
+        days = max(1, min(180, int(found.group(1) or 7)))
+        remember(postponed_until=time.time() + days * DAY)
+        return f"Отложил. Напомню об обновлении через {days} дн.; поставить раньше — «Обнови JARVIS»."
+    if clean in {"список изменений", "что нового в обновлении", "что изменилось", "изменения версии"}:
+        return changes()
+    if clean in {"версия программы", "версия сборки", "какая версия программы"}:
+        return about()
+    found = re.fullmatch(r"канал обновлений\s*[:—-]?\s*(тестов\w*|стабильн\w*|test|stable)", clean)
+    if found:
+        chosen = "test" if found.group(1).startswith(("тест", "test")) else "stable"
+        remember(channel=chosen, last_check=0)
+        _found.clear()
+        return f"Канал обновлений: {CHANNELS[chosen]}." + (" В тестовом версии выходят раньше, но могут быть сырыми." if chosen == "test" else "")
+    if clean in {"откати обновление", "верни прежнюю версию", "откат обновления"}:
+        if not (ROLLBACK / "rollback.json").is_file():
+            return "Копии прежней версии нет — откатывать нечего."
+        subprocess.Popen([python(True), "-B", str(APP / "jarvis_update.py"), "--rollback", str(os.getpid())], cwd=str(ROOT),
+                         creationflags=0x00000008 | 0x00000200, close_fds=True)
+        if app is not None:
+            threading.Timer(3.0, lambda: app.ui_queue.put(app.close)).start()
+        return "Возвращаю прежнюю версию: закрываюсь и открываюсь снова."
+    if clean in {"не проверяй обновления", "выключи проверку обновлений"}:
+        remember(auto=False)
+        return "Проверку обновлений при запуске выключил. Вручную — «Проверь обновления»."
+    if clean in {"проверяй обновления", "включи проверку обновлений"}:
+        remember(auto=True)
+        return "Проверка обновлений при запуске включена."
+    return None
+
+
+def install(core=None, app=None):
+    """Команды — в окно JARVIS; через 25 секунд после запуска — тихая проверка (не чаще раза в сутки)."""
+    if core is not None and not getattr(core.process_command, "jarvis_update", False):
+        process = core.process_command
+
+        def with_update(command):
+            reply = handle(command, app) if isinstance(command, str) else None
+            if reply is not None:
+                core.speak(reply)
+                return True
+            return process(command)
+
+        with_update.jarvis_update = True
+        core.process_command = with_update
+    if app is None:
+        return
+
+    def show(text):
+        try:
+            app.ui_queue.put(lambda: app.append_message("assistant", text))
+        except Exception:
+            pass
+
+    def background():
+        time.sleep(25)
+        own = state()
+        if own.get("announce") and own.get("last_result"):
+            remember(announce=False)
+            show(own["last_result"]["text"])
+        if own.get("auto") is False or product()["mode"] == "store" or not product()["feed"]:
+            return
+        found = check(force=False)
+        if found["status"] == "available" and time.time() >= float(state().get("postponed_until") or 0):
+            show(found["text"])
+
+    threading.Thread(target=background, daemon=True).start()
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1:2]
+    if mode == ["--apply"]:
+        raise SystemExit(0 if apply(sys.argv[2], sys.argv[3]) else 1)
+    if mode == ["--installer"]:
+        run_installer(sys.argv[2], sys.argv[3])
+    elif mode == ["--rollback"]:
+        rollback(sys.argv[2])
+    elif mode == ["--selftest"]:
+        raise SystemExit(selftest())
+    else:
+        print(about())

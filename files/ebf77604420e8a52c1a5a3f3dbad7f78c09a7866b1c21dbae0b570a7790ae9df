@@ -1,0 +1,173 @@
+"""Стили картинок и видео и склейка роликов в один длинный — для локальной студии JARVIS, бесплатно.
+
+Что добавляет (jarvis_neon.py и jarvis_create.py не меняются, всё — в памяти):
+— двенадцать готовых стилей: кино, неон, аниме, реализм, мультфильм, акварель, нуар, ретро, минимализм, документальный, фэнтези, джарвис.
+  Слово стиля в просьбе («Нарисуй кота в стиле нуар», «Создай видео: город, неон») превращается в точное описание для модели рисования,
+  одинаковое во всех сценах ролика — кадры получаются в одном ключе;
+— «Мой стиль: неон» — стиль по умолчанию для всех картинок и видео, где стиль не назван; «Мой стиль: нет» — убрать; «Стили» — список;
+— «Склей видео» / «Склей последние 3 видео» — последние ролики из папки «Студия» становятся одним файлом (до 8 штук). Так собирается
+  ролик длиннее 30 секунд: каждый кусок делается отдельно, склейка занимает секунды и видеокарту не грузит.
+
+Безопасность (не ослаблять): запреты студии те же (чужой рендер не прерывается, порт 8288, только 127.0.0.1, отказ от недопустимых сцен) — модуль меняет
+только слова описания и вызывает те же функции студии; склейка читает и пишет только папку «Студия»; ничего не скачивается.
+
+Проверка без окна: `py -3 jarvis_styles.py "нарисуй кота в стиле нуар"` — покажет, что уйдёт в студию.
+"""
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STORE = HOME / "Documents" / "JARVIS" / "Studio" / "стиль.json"
+MOST = 8
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+STYLES = {  # название: (как узнаётся в просьбе, английское описание для модели)
+    "кино": (r"кино\w*|кинематограф\w*|как в фильме|киношн\w*", "cinematic film still, anamorphic lens, shallow depth of field, dramatic directional lighting, subtle film grain, rich color grade"),
+    "неон": (r"неон\w*|киберпанк\w*", "cyberpunk neon style, glowing magenta and cyan lights, wet reflective streets, night, high contrast, atmospheric haze"),
+    "аниме": (r"аниме", "anime style, clean line art, cel shading, vivid colors, detailed painted background"),
+    "реализм": (r"реализм\w*|реалистичн\w*|фотореали\w*|как фото\w*", "photorealistic, natural light, 50mm lens, high detail, true-to-life colors and skin texture"),
+    "мультфильм": (r"мультфильм\w*|мультяшн\w*|3d|3д", "3D animated movie style, soft global illumination, expressive rounded shapes, smooth materials, warm palette"),
+    "акварель": (r"акварел\w*", "watercolor painting, soft washes, visible paper texture, gentle bleeding colors, light outlines"),
+    "нуар": (r"нуар\w*", "film noir, black and white, hard shadows, venetian blind light, smoke, 1940s mood"),
+    "ретро": (r"ретро|80-х|восьмидесят\w*|синтвейв", "retro 1980s synthwave style, purple and orange sunset, neon grid, VHS softness"),
+    "минимализм": (r"минимали\w*", "minimalist composition, few elements, large negative space, flat muted colors, clean geometry"),
+    "документальный": (r"документальн\w*|репортаж\w*", "documentary photography, available light, candid moment, handheld feel, natural muted colors"),
+    "фэнтези": (r"фэнтези|фентези|сказочн\w*", "epic fantasy art, painterly, volumetric light rays, rich detail, majestic scale"),
+    "джарвис": (r"джарвис\w*|голограмм\w*", "dark futuristic interface aesthetic, amber and orange holographic light on black, thin glowing lines, volumetric glow"),
+}
+FOUND = {name: re.compile(rf"(?:в\s+стиле\s+|стиль[:\s]+|,\s*)(?:{pattern})(?![а-яёa-z0-9])", re.I) for name, (pattern, _) in STYLES.items()}
+FREE = {"неон": r"неонов\w+|киберпанк\w*", "аниме": r"аниме", "реализм": r"фотореали\w+|реалистичн\w+", "акварель": r"акварельн\w+", "нуар": r"нуар\w*",
+        "мультфильм": r"мультяшн\w+", "фэнтези": r"фэнтези|фентези", "ретро": r"синтвейв\w*", "документальный": r"документальн\w+"}  # слова, которые и без «в стиле» значат стиль
+FREE = {name: re.compile(rf"(?<![а-яёa-z0-9])(?:{pattern})(?![а-яёa-z0-9])", re.I) for name, pattern in FREE.items()}
+MINE = re.compile(r"^мой\s+стиль\s*[:—–-]?\s*(.*)$", re.I)
+LIST = re.compile(r"^(?:стили|какие (?:есть )?стили|список стилей|стили студии)$", re.I)
+GLUE = re.compile(r"^(?:склей|соедини|объедини|собери)\s+(?:мне\s+)?(?:(?:последни[ех]|эти)\s+)?(?:(\d{1,2}|два|три|четыре|пять|шесть|семь|восемь)\s+)?(?:видео|ролик\w*|клип\w*)(?:\s+в\s+од\w+(?:\s+\w+)?)?$", re.I)
+WORDS = {"два": 2, "три": 3, "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8}
+
+
+def default():
+    try:
+        name = json.loads(STORE.read_text("utf-8")).get("style")
+        return name if name in STYLES else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def pick(wish):
+    """Какой стиль назван в просьбе (или стиль владельца по умолчанию)."""
+    text = " " + str(wish or "")
+    for table in (FOUND, FREE):
+        for name, pattern in table.items():
+            if pattern.search(text):
+                return name
+    return default()
+
+
+def styled(wish):
+    """Просьба с точным описанием стиля для модели. Без стиля возвращается как есть."""
+    name = pick(wish)
+    if not name or "Стиль (сохрани" in str(wish):
+        return wish
+    return f"{wish}\nСтиль (сохрани эти слова в английском описании, одинаково во всех сценах): {STYLES[name][1]}."
+
+
+def listing():
+    mine = default()
+    return ("Сэр, стили студии: " + ", ".join(STYLES) + ". Назовите стиль в просьбе: «Нарисуй маяк в стиле акварель», «Создай видео: ночной город, неон». "
+            + (f"Ваш стиль по умолчанию — {mine}." if mine else "Стиль по умолчанию не задан: «Мой стиль: кино» — и он будет во всех картинках и видео.")
+            + " Длинный ролик: сделайте несколько видео и скажите «Склей последние 3 видео».")
+
+
+def choose(word):
+    word = word.strip(" .!«»\"").casefold()
+    if word in ("нет", "никакой", "убери", "сбрось", "без стиля", "обычный"):
+        STORE.unlink(missing_ok=True)
+        return "Сделано, сэр. Стиля по умолчанию больше нет."
+    if not word:
+        return listing()
+    name = word if word in STYLES else next((name for name, (pattern, _) in STYLES.items() if re.fullmatch(pattern, word, re.I)), None)
+    if not name:
+        return f"Сэр, такого стиля у меня нет. Есть: {', '.join(STYLES)}."
+    STORE.parent.mkdir(parents=True, exist_ok=True)
+    STORE.write_text(json.dumps({"style": name}, ensure_ascii=False), "utf-8")
+    return f"Сделано, сэр. Стиль по умолчанию — {name}: он будет во всех картинках и видео, где вы не назвали другой. Убрать — «Мой стиль: нет»."
+
+
+def clips(count, results):
+    """Последние ролики студии по времени создания, от старого к новому. Прежние склейки не берутся."""
+    found = sorted((path for path in Path(results).glob("*.mp4") if not path.name.startswith("Склейка")), key=lambda path: path.stat().st_mtime)
+    return found[-count:]
+
+
+def glue(files, results, attach):
+    """Склеивает ролики в один файл того же размера, что первый. Звук сохраняется, только если он есть у всех."""
+    if len(files) < 2:
+        raise ValueError("для склейки нужно хотя бы два видео в папке «Студия»")
+    probes = [attach.run([attach.tool("ffmpeg"), "-hide_banner", "-i", str(path)], 30).stderr.decode("utf-8", "replace") for path in files]
+    size = re.search(r"Video:.*?\b(\d{3,4})x(\d{3,4})\b", probes[0])
+    width, height = (int(size[1]), int(size[2])) if size else (1280, 720)
+    sound = all("Audio:" in probe for probe in probes)
+    inputs = [part for path in files for part in ("-i", str(path))]
+    chain = "".join(f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=32[v{index}];"
+                    for index in range(len(files)))
+    streams = "".join(f"[v{index}]" + (f"[{index}:a]" if sound else "") for index in range(len(files)))
+    chain += f"{streams}concat=n={len(files)}:v=1:a={1 if sound else 0}[v]" + ("[a]" if sound else "")
+    target = Path(results) / f"Склейка {time.strftime('%Y-%m-%d %H-%M-%S')}.mp4"
+    maps = ["-map", "[v]"] + (["-map", "[a]", "-c:a", "aac", "-b:a", "160k"] if sound else ["-an"])
+    done = attach.run([attach.tool("ffmpeg"), "-nostdin", "-loglevel", "error", "-y", *inputs, "-filter_complex", chain, *maps,
+                       "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(target)], 900)
+    if not target.is_file() or target.stat().st_size < 2000:
+        raise ValueError("не удалось склеить видео: " + done.stderr.decode("utf-8", "replace")[-200:])
+    return target
+
+
+def install(core=None, app=None, studio=None):
+    """Стили — в описание для студии; команды «Стили», «Мой стиль», «Склей видео»."""
+    if studio is None or getattr(studio, "jarvis_styles", False):
+        return
+    import jarvis_attach as attach
+    import jarvis_create
+    import jarvis_neon
+
+    studio.jarvis_styles = True
+    draw, board, handle = studio.picture, jarvis_create.storyboard, studio.handle
+    studio.picture = lambda wish, *rest, **more: draw(styled(wish), *rest, **more)
+    jarvis_create.storyboard = lambda place, wish, count: board(place, styled(wish), count)
+
+    def stylish(text, files=()):
+        clean = re.sub(r"\s+", " ", NAME.sub("", str(text or "").strip())).strip(" \t.!?…")
+        if not files:
+            if LIST.match(clean):
+                return listing()
+            found = MINE.match(clean)
+            if found:
+                return choose(found[1])
+            found = GLUE.match(clean)
+            if found:
+                count = max(2, min(MOST, WORDS.get((found[1] or "").casefold()) or int(found[1] or 2)))
+                files_ = clips(count, jarvis_neon.RESULTS)
+                if len(files_) < 2:
+                    return "Сэр, в папке «Студия» меньше двух видео — склеивать нечего. Сначала сделайте ролики: «Создай видео: …»."
+                return jarvis_create.begin(studio, f"Склейка {len(files_)} видео", "меньше минуты", lambda: glue(files_, jarvis_neon.RESULTS, attach))
+        return handle(text, files)
+
+    studio.handle = stylish
+    if core is not None and not getattr(core.current_instructions, "jarvis_styles", False):
+        known = core.current_instructions
+        rule = ("\n\nСтили студии. У картинок и видео есть готовые стили: " + ", ".join(STYLES) + ". Если владелец назвал стиль — передай его слово в описании для "
+                "create_media как есть. Команды владельца: «Стили», «Мой стиль: …», «Склей последние 3 видео» (так делается ролик длиннее 30 секунд).")
+
+        def instructions():
+            return known() + rule
+
+        instructions.__dict__.update(known.__dict__)
+        instructions.jarvis_styles = True
+        core.current_instructions = instructions
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    phrase = " ".join(sys.argv[1:])
+    print(__doc__ if not phrase else f"стиль: {pick(phrase) or 'не назван'}\n{styled(phrase)}")

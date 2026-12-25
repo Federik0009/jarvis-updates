@@ -1,0 +1,607 @@
+"""Управление компьютером по одной фразе: звук, музыка, окна, программы, экран, питание.
+
+До этого JARVIS умел действовать на компьютере только внутри поручений (мышь и клавиатура по снимку экрана) и
+открывать программы. Простые вещи — «сделай тише», «сверни всё», «закрой хром», «выключи компьютер через час» —
+требовали поручения или не делались вовсе. Теперь это готовые действия: быстро, без снимков экрана.
+
+Что умеет (инструмент pc — и в обычном разговоре, и в поручениях; частые фразы выполняются сразу, без OpenAI):
+  звук       — громкость (точно в процентах, громче, тише), выключить и включить звук;
+  музыка     — пауза/продолжить, следующий и предыдущий трек;
+  окна       — список, показать окно, свернуть, развернуть, восстановить, свернуть всё, закрыть;
+  программы  — список открытых, закрыть программу, завершить зависшую;
+  экран      — снимок экрана в файл, погасить экран, тёмная и светлая тема, заблокировать компьютер;
+  питание    — выключить, перезагрузить (с отсрочкой), отменить, спящий режим, выйти из системы;
+  ещё        — положить текст в буфер обмена, открыть раздел «Параметров», очистить корзину.
+
+Безопасность (не ослаблять):
+- только готовые действия из списка: никаких произвольных команд, терминала, реестра по желанию модели;
+- всегда спрашивает владельца («да» первым сообщением, в течение 2 минут; в поручении — обычным вопросом):
+  выключение, перезагрузка, сон, выход из системы, закрытие окна или программы, завершение процесса, очистка корзины.
+  Разрешение «дальше сам» на это не распространяется;
+- никогда не закрывает и не завершает: системные процессы Windows, защиту, сам JARVIS, любой Python, ComfyUI;
+- не трогает пароли, учётные записи, защиту Windows, установку и удаление программ; прав администратора нет.
+Подключается из jarvis_attach.install(). Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_system.py windows | volume | say "<фраза>"   (say показывает, как фраза будет понята, ничего не делая)
+"""
+import ctypes
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from ctypes import wintypes
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+SHOTS = HOME / "Documents" / "JARVIS" / "Снимки"
+CONFIRM_WINDOW = 120
+user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPCWSTR, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+
+ACTIONS = ["volume_set", "volume_up", "volume_down", "mute", "unmute", "volume_get", "media_play_pause", "media_next", "media_previous",
+           "windows_list", "window_show", "window_minimize", "window_maximize", "window_restore", "window_close", "show_desktop",
+           "programs_list", "program_close", "program_kill", "screenshot", "screen_off", "theme_dark", "theme_light", "lock",
+           "shutdown", "restart", "power_cancel", "sleep", "logoff", "clipboard_set", "settings_open", "recycle_bin_empty"]
+ASK = {"window_close", "program_close", "program_kill", "shutdown", "restart", "sleep", "logoff", "recycle_bin_empty"}
+PROTECTED = {"system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "svchost.exe", "dwm.exe",
+             "fontdrvhost.exe", "sihost.exe", "ctfmon.exe", "taskhostw.exe", "runtimebroker.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+             "shellexperiencehost.exe", "textinputhost.exe", "msmpeng.exe", "nissrv.exe", "securityhealthservice.exe", "securityhealthsystray.exe",
+             "smartscreen.exe", "consent.exe", "credentialuibroker.exe", "lockapp.exe", "logonui.exe", "audiodg.exe", "spoolsv.exe", "wudfhost.exe",
+             "python.exe", "pythonw.exe", "py.exe", "claude.exe", "conhost.exe", "comfyui.exe"}
+NO_KILL = {"explorer.exe", "applicationframehost.exe"}  # закрыть окно можно, завершить процесс нельзя: на нём держится рабочий стол и приложения Магазина
+import jarvis_profile
+PROTECTED_FOLDERS = [*jarvis_profile.closed_folders()]
+SETTINGS = {"звук": "ms-settings:sound", "экран": "ms-settings:display", "дисплей": "ms-settings:display", "bluetooth": "ms-settings:bluetooth",
+            "блютуз": "ms-settings:bluetooth", "сеть": "ms-settings:network", "wi-fi": "ms-settings:network-wifi", "вайфай": "ms-settings:network-wifi",
+            "обновления": "ms-settings:windowsupdate", "приложения": "ms-settings:appsfeatures", "память": "ms-settings:storagesense",
+            "хранилище": "ms-settings:storagesense", "питание": "ms-settings:powersleep", "персонализация": "ms-settings:personalization",
+            "мышь": "ms-settings:mousetouchpad", "клавиатура": "ms-settings:keyboard", "язык": "ms-settings:regionlanguage",
+            "время": "ms-settings:dateandtime", "уведомления": "ms-settings:notifications", "принтеры": "ms-settings:printers",
+            "автозагрузка": "ms-settings:startupapps", "параметры": "ms-settings:"}
+LABELS = {"window_close": "закрыть окно «{}»", "program_close": "закрыть программу «{}»", "program_kill": "принудительно завершить «{}» (несохранённое пропадёт)",
+          "shutdown": "выключить компьютер {}", "restart": "перезагрузить компьютер {}", "sleep": "перевести компьютер в спящий режим",
+          "logoff": "выйти из системы (все программы закроются)", "recycle_bin_empty": "очистить корзину (вернуть удалённое будет нельзя)"}
+RULE = """
+
+Управление компьютером. Простые действия делай инструментом pc — он быстрый и не требует снимков экрана: громкость и звук, пауза и
+треки, окна (список, показать, свернуть, развернуть, закрыть), программы (список, закрыть, завершить зависшую), снимок экрана,
+погасить экран, тёмная и светлая тема, блокировка, выключение, перезагрузка, сон, буфер обмена, разделы «Параметров», корзина.
+target — название окна или программы (часть заголовка или имя, например «chrome»), текст для буфера или раздел параметров;
+value — число: проценты громкости или отсрочка выключения в минутах; если не нужно — 0.
+Если pc вернул waiting — действие ещё НЕ выполнено: передай владельцу вопрос слово в слово и жди его «да». Не говори, что сделал,
+пока pc не вернул done. Открыть программу или сайт — open_item. Чего pc не умеет — в поручении делай мышью и клавиатурой.
+"""
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+YES = re.compile(r"^(?:да|ага|угу|давай|делай|можно|разрешаю|ок|окей|ok|yes|подтверждаю|хорошо|выключай|закрывай)\b", re.I)
+PENDING = {}
+LOCK = threading.Lock()
+
+
+# ---------- звук ----------
+
+def endpoint():
+    """Главная громкость Windows (Core Audio через comtypes)."""
+    import comtypes
+    from comtypes import COMMETHOD, GUID, HRESULT, IUnknown
+
+    void, flt, pointer = ctypes.c_void_p, ctypes.c_float, ctypes.POINTER
+
+    class Volume(IUnknown):
+        _iid_ = GUID("{5CDF2C82-841E-4546-9722-0CF74078229A}")
+        _methods_ = [COMMETHOD([], HRESULT, "RegisterControlChangeNotify", (["in"], void, "p")),
+                     COMMETHOD([], HRESULT, "UnregisterControlChangeNotify", (["in"], void, "p")),
+                     COMMETHOD([], HRESULT, "GetChannelCount", (["out"], pointer(ctypes.c_uint), "n")),
+                     COMMETHOD([], HRESULT, "SetMasterVolumeLevel", (["in"], flt, "level"), (["in"], void, "context")),
+                     COMMETHOD([], HRESULT, "SetMasterVolumeLevelScalar", (["in"], flt, "level"), (["in"], void, "context")),
+                     COMMETHOD([], HRESULT, "GetMasterVolumeLevel", (["out"], pointer(flt), "level")),
+                     COMMETHOD([], HRESULT, "GetMasterVolumeLevelScalar", (["out"], pointer(flt), "level")),
+                     COMMETHOD([], HRESULT, "SetChannelVolumeLevel", (["in"], ctypes.c_uint, "c"), (["in"], flt, "l"), (["in"], void, "g")),
+                     COMMETHOD([], HRESULT, "SetChannelVolumeLevelScalar", (["in"], ctypes.c_uint, "c"), (["in"], flt, "l"), (["in"], void, "g")),
+                     COMMETHOD([], HRESULT, "GetChannelVolumeLevel", (["in"], ctypes.c_uint, "c"), (["out"], pointer(flt), "l")),
+                     COMMETHOD([], HRESULT, "GetChannelVolumeLevelScalar", (["in"], ctypes.c_uint, "c"), (["out"], pointer(flt), "l")),
+                     COMMETHOD([], HRESULT, "SetMute", (["in"], ctypes.c_int, "mute"), (["in"], void, "context")),
+                     COMMETHOD([], HRESULT, "GetMute", (["out"], pointer(ctypes.c_int), "mute"))]
+
+    class Device(IUnknown):
+        _iid_ = GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
+        _methods_ = [COMMETHOD([], HRESULT, "Activate", (["in"], pointer(GUID), "iid"), (["in"], ctypes.c_uint, "context"), (["in"], void, "params"),
+                               (["out"], pointer(pointer(Volume)), "interface"))]
+
+    class Enumerator(IUnknown):
+        _iid_ = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+        _methods_ = [COMMETHOD([], HRESULT, "EnumAudioEndpoints", (["in"], ctypes.c_uint, "flow"), (["in"], ctypes.c_uint, "mask"), (["out"], pointer(void), "list")),
+                     COMMETHOD([], HRESULT, "GetDefaultAudioEndpoint", (["in"], ctypes.c_uint, "flow"), (["in"], ctypes.c_uint, "role"),
+                               (["out"], pointer(pointer(Device)), "device"))]
+
+    try:
+        comtypes.CoInitialize()
+    except OSError:
+        pass
+    enumerator = comtypes.CoCreateInstance(GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), Enumerator, comtypes.CLSCTX_ALL)
+    return enumerator.GetDefaultAudioEndpoint(0, 1).Activate(ctypes.byref(Volume._iid_), comtypes.CLSCTX_ALL, None)
+
+
+def tap(code, times=1):
+    """Нажатие служебной клавиши (громкость, музыка)."""
+    for _ in range(times):
+        user32.keybd_event(code, 0, 0, 0)
+        user32.keybd_event(code, 0, 2, 0)
+        time.sleep(0.02)
+
+
+def volume(action, value=0):
+    try:
+        control = endpoint()
+        now, muted = round(control.GetMasterVolumeLevelScalar() * 100), bool(control.GetMute())
+        if action == "volume_get":
+            return {"done": f"Громкость {now}%" + (", звук выключен" if muted else "")}
+        if action in ("mute", "unmute"):
+            control.SetMute(int(action == "mute"), None)
+            return {"done": "Звук выключен" if action == "mute" else f"Звук включён, громкость {now}%"}
+        step = max(1, min(100, int(value or 10)))
+        level = max(0, min(100, int(value) if action == "volume_set" else now + step if action == "volume_up" else now - step))
+        control.SetMasterVolumeLevelScalar(level / 100, None)
+        if muted and level > 0 and action != "volume_down":
+            control.SetMute(0, None)
+        return {"done": f"Громкость {level}% (было {now}%)"}
+    except Exception as error:  # запасной путь — клавиши громкости, по 2% за нажатие
+        if action == "volume_get":
+            return {"error": f"Громкость узнать не удалось ({type(error).__name__})."}
+        if action in ("mute", "unmute"):
+            tap(0xAD)
+            return {"done": "Нажал клавишу «без звука» (точное состояние узнать не удалось)."}
+        if action == "volume_set":
+            tap(0xAE, 50)
+            tap(0xAF, max(0, min(50, int(value) // 2)))
+            return {"done": f"Громкость около {max(0, min(100, int(value)))}% (выставил клавишами)."}
+        tap(0xAF if action == "volume_up" else 0xAE, max(1, int(value or 10) // 2))
+        return {"done": "Громкость изменена клавишами."}
+
+
+# ---------- окна и программы ----------
+
+def process_path(pid):
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(1024)
+        buffer = ctypes.create_unicode_buffer(1024)
+        return buffer.value if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)) else ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def windows():
+    """Обычные окна на экране: [{hwnd, title, pid, program, path, minimized}]."""
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4):  # невидимые и подчинённые окна пропускаем
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if not length or user32.GetWindowLongW(hwnd, -20) & 0x80:  # без заголовка и служебные панели
+            return True
+        cloaked = wintypes.DWORD()
+        try:
+            ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)
+        except Exception:
+            pass
+        if cloaked.value:
+            return True
+        title = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, title, length + 1)
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        path = process_path(pid.value)
+        program = Path(path).name.lower() if path else ""
+        if title.value in ("Program Manager",) or program in ("textinputhost.exe", "shellexperiencehost.exe", "searchhost.exe"):
+            return True
+        found.append({"hwnd": hwnd, "title": title.value, "pid": pid.value, "program": program, "path": path, "minimized": bool(user32.IsIconic(hwnd))})
+        return True
+
+    user32.EnumWindows(each, 0)
+    return found
+
+
+def protected(window):
+    program, path = window.get("program", ""), window.get("path", "")
+    if window.get("pid") == os.getpid() or program in PROTECTED or not program:
+        return True
+    try:
+        resolved = Path(path).resolve()
+        return any(root == resolved or root in resolved.parents for root in PROTECTED_FOLDERS)
+    except OSError:
+        return True
+
+
+def match(target, items=None, one=False):
+    """Окна, подходящие под название: по имени программы или части заголовка."""
+    wanted = re.sub(r"\.exe$", "", " ".join(str(target).casefold().split()).strip(" .«»\"'"))
+    if len(wanted) < 2:
+        return []
+    alias = {"хром": "chrome", "гугл хром": "chrome", "блокнот": "notepad", "калькулятор": "calc", "проводник": "explorer", "телеграм": "telegram",
+             "телеграмм": "telegram", "дискорд": "discord", "ворд": "winword", "эксель": "excel", "обс": "obs", "капкат": "capcut", "спотифай": "spotify",
+             "файрфокс": "firefox", "эдж": "msedge", "edge": "msedge", "стим": "steam", "браузер": "chrome", "яндекс": "browser", "ватсап": "whatsapp"}
+    names = {wanted, alias.get(wanted, wanted)}
+    items = windows() if items is None else items
+    by_program = [w for w in items if any(n in w["program"].replace(".exe", "") for n in names) or
+                  wanted == "calc" and "calculator" in w["program"] or "calc" in names and "калькулятор" in w["title"].casefold()]
+    return by_program or [w for w in items if any(n in w["title"].casefold() for n in names)][:1 if one else None]
+
+
+def window_action(action, target):
+    if action == "windows_list" or action == "programs_list":
+        items = windows()
+        if action == "programs_list":
+            programs = {}
+            for w in items:
+                programs.setdefault(w["program"] or "?", []).append(w["title"][:60])
+            return {"programs": [{"program": p, "windows": len(t), "example": t[0]} for p, t in sorted(programs.items())]}
+        return {"windows": [{"title": w["title"][:90], "program": w["program"], "minimized": w["minimized"]} for w in items][:40]}
+    if action == "show_desktop":
+        user32.keybd_event(0x5B, 0, 0, 0)
+        tap(0x44)
+        user32.keybd_event(0x5B, 0, 2, 0)
+        return {"done": "Свернул все окна (Win+D). Повторная команда вернёт их."}
+    found = match(target)
+    if not found:
+        return {"error": f"Окна или программы «{str(target)[:60]}» не нашёл. Открытые: " + ", ".join(sorted({w['program'] for w in windows() if w['program']}))[:400]}
+    if action in ("window_close", "program_close", "program_kill"):
+        if any(protected(w) for w in found):
+            return {"error": "Нельзя: это системная или защищённая программа (Windows, защита, JARVIS, Python, ComfyUI). Не ищи обходов."}
+        if action == "window_close":
+            found = found[:1]
+        else:  # программа целиком — только окна той же программы, что и первое найденное; по заголовку — одно окно
+            found = [w for w in match(target, one=True) if w["program"] == found[0]["program"]]
+        if action == "program_kill" and found[0]["program"] in NO_KILL:
+            return {"error": "Нельзя завершить этот процесс: на нём держатся рабочий стол или приложения Windows. Можно закрыть окно."}
+        if action == "program_kill":
+            killed = 0
+            for pid in {w["pid"] for w in found}:
+                handle = kernel32.OpenProcess(0x0001, False, pid)
+                if handle:
+                    killed += bool(kernel32.TerminateProcess(handle, 1))
+                    kernel32.CloseHandle(handle)
+            return {"done": f"Принудительно завершил: {found[0]['program']} (процессов: {killed})."} if killed else {"error": "Завершить не удалось: Windows не дала доступ (нужны права администратора)."}
+        for w in found:
+            user32.PostMessageW(w["hwnd"], 0x0010, 0, 0)  # WM_CLOSE — как крестик: программа сама спросит о несохранённом
+        time.sleep(1.2)
+        left = [w for w in windows() if w["hwnd"] in {x["hwnd"] for x in found}]
+        if left:
+            return {"done": f"Попросил закрыться: {found[0]['program']}. Окно ещё открыто — возможно, программа спрашивает о сохранении: «{left[0]['title'][:60]}»."}
+        return {"done": f"Закрыл: {found[0]['title'][:60]} ({found[0]['program']})" + (f" и ещё окон: {len(found) - 1}" if len(found) > 1 else "") + "."}
+    window = found[0]
+    if action == "window_minimize":
+        user32.ShowWindow(window["hwnd"], 6)
+    elif action == "window_maximize":
+        user32.ShowWindow(window["hwnd"], 3)
+        user32.SetForegroundWindow(window["hwnd"])
+    else:  # window_show, window_restore
+        user32.ShowWindow(window["hwnd"], 9 if window["minimized"] or action == "window_restore" else 5)
+        user32.keybd_event(0x12, 0, 0, 0)  # Alt: без него Windows не даёт вывести чужое окно вперёд
+        user32.keybd_event(0x12, 0, 2, 0)
+        user32.SetForegroundWindow(window["hwnd"])
+    done = {"window_minimize": "Свернул", "window_maximize": "Развернул на весь экран", "window_restore": "Восстановил", "window_show": "Показал"}[action]
+    return {"done": f"{done}: {window['title'][:60]} ({window['program']})."}
+
+
+# ---------- экран, питание, прочее ----------
+
+def screenshot():
+    import jarvis_hands  # там же, где берёт снимки режим мыши и клавиатуры: папка с библиотекой картинок
+
+    if str(jarvis_hands.PACKAGES) not in sys.path:
+        sys.path.insert(0, str(jarvis_hands.PACKAGES))
+    from PIL import ImageGrab
+
+    jarvis_hands.physical()
+
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    path = SHOTS / f"Экран {datetime.now():%Y-%m-%d %H-%M-%S}.png"
+    ImageGrab.grab(all_screens=True).save(path)
+    return {"done": f"Снимок экрана сохранён: {path}", "path": str(path)}
+
+
+def theme(dark):
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", 0, winreg.KEY_SET_VALUE) as key:
+        for name in ("AppsUseLightTheme", "SystemUsesLightTheme"):
+            winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, 0 if dark else 1)
+    user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "ImmersiveColorSet", 2, 1000, None)
+    return {"done": "Включил тёмную тему Windows." if dark else "Включил светлую тему Windows."}
+
+
+def clipboard(text):
+    text = str(text)[:20000]
+    if not text:
+        return {"error": "Нет текста для буфера обмена."}
+    import tkinter
+
+    root = tkinter.Tk()
+    root.withdraw()
+    root.clipboard_clear()
+    root.clipboard_append(text)
+    root.update()
+    root.destroy()
+    return {"done": f"Положил в буфер обмена {len(text)} знаков. Вставить: Ctrl+V."}
+
+
+def run(arguments):
+    """Запуск системной утилиты Windows с фиксированными аргументами (не оболочка)."""
+    program = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / arguments[0]
+    return subprocess.run([str(program)] + arguments[1:], capture_output=True, timeout=20, creationflags=0x08000000).returncode
+
+
+def power(action, minutes):
+    minutes = max(0, min(1440, int(minutes or 0)))
+    if action == "power_cancel":
+        return {"done": "Выключение отменено."} if run(["shutdown.exe", "/a"]) == 0 else {"done": "Запланированного выключения не было."}
+    if action == "sleep":
+        threading.Timer(3, lambda: ctypes.windll.powrprof.SetSuspendState(0, 0, 0)).start()
+        return {"done": "Перевожу компьютер в спящий режим через 3 секунды."}
+    if action == "logoff":
+        return {"done": "Выхожу из системы."} if run(["shutdown.exe", "/l"]) == 0 else {"error": "Выйти из системы не удалось."}
+    seconds = max(30, minutes * 60)  # полминуты запаса, чтобы успеть сказать «отмени выключение»
+    code = run(["shutdown.exe", "/r" if action == "restart" else "/s", "/t", str(seconds)])
+    if code != 0:
+        return {"error": "Windows не приняла команду (возможно, выключение уже запланировано — скажите «отмени выключение»)."}
+    what = "Перезагрузка" if action == "restart" else "Выключение"
+    return {"done": f"{what} через {f'{minutes} мин' if minutes else '30 секунд'}. Отменить: «Отмени выключение»."}
+
+
+def when(minutes):
+    minutes = max(0, min(1440, int(minutes or 0)))
+    return f"через {minutes} мин" if minutes else "через 30 секунд"
+
+
+def perform(action, target="", value=0):
+    """Выполняет действие без вопросов (вопросы — в do)."""
+    if action.startswith("volume") or action in ("mute", "unmute"):
+        return volume(action, value)
+    if action.startswith("media_"):
+        tap({"media_play_pause": 0xB3, "media_next": 0xB0, "media_previous": 0xB1}[action])
+        return {"done": {"media_play_pause": "Нажал «пауза / продолжить».", "media_next": "Следующий трек.", "media_previous": "Предыдущий трек."}[action]}
+    if action.startswith(("window", "program")) or action == "show_desktop":
+        return window_action(action, target)
+    if action == "screenshot":
+        return screenshot()
+    if action == "screen_off":
+        threading.Timer(1.5, lambda: user32.PostMessageW(0xFFFF, 0x0112, 0xF170, 2)).start()
+        return {"done": "Гашу экран. Он включится от движения мыши или клавиши."}
+    if action in ("theme_dark", "theme_light"):
+        return theme(action == "theme_dark")
+    if action == "lock":
+        return {"done": "Компьютер заблокирован."} if user32.LockWorkStation() else {"error": "Заблокировать не удалось."}
+    if action in ("shutdown", "restart", "power_cancel", "sleep", "logoff"):
+        return power(action, value)
+    if action == "clipboard_set":
+        return clipboard(target)
+    if action == "settings_open":
+        key = " ".join(str(target).casefold().split()) or "параметры"
+        page = SETTINGS.get(key) or next((uri for name, uri in SETTINGS.items() if name in key), None)
+        if not page:
+            return {"error": "Такого раздела не знаю. Есть: " + ", ".join(SETTINGS)}
+        os.startfile(page)
+        return {"done": f"Открыл «Параметры»: {key}."}
+    if action == "recycle_bin_empty":
+        code = ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 7)
+        return {"done": "Корзина очищена."} if code == 0 else {"done": "Корзина уже пуста."}
+    return {"error": "Такого действия нет. Есть: " + ", ".join(ACTIONS)}
+
+
+def question(action, target, value):
+    """Вопрос владельцу для действий из ASK; None — спрашивать не о чем (например, окно не найдено)."""
+    if action in ("window_close", "program_close", "program_kill"):
+        found = match(target)
+        if not found or any(protected(w) for w in found):
+            return None
+        subject = found[0]["title"][:60] if action == "window_close" else found[0]["program"]
+        return f"Сэр, {LABELS[action].format(subject)}?"
+    return "Сэр, " + LABELS[action].format(when(value)) + "?"
+
+
+def do(action, target="", value=0, ask=None):
+    """Действие с правилами. ask — функция вопроса владельцу (в поручении); без неё действие из ASK ждёт «да» в окне."""
+    action = str(action).strip()
+    if action not in ACTIONS:
+        return {"error": "Такого действия нет. Есть: " + ", ".join(ACTIONS)}
+    try:
+        value = int(value or 0)
+    except (TypeError, ValueError):
+        value = 0
+    try:
+        if action not in ASK:
+            return perform(action, target, value)
+        asked = question(action, target, value)
+        if asked is None:
+            return perform(action, target, value)  # вернёт понятный отказ: не найдено или защищено
+        if ask is not None:
+            answer = re.sub(r"^\W+", "", ask(asked + " Ответьте «да» или «нет».") or "")
+            if not YES.match(answer):
+                return {"declined": "Владелец не разрешил. Не повторяй это действие."}
+            return perform(action, target, value)
+        with LOCK:
+            PENDING.clear()
+            PENDING.update(action=action, target=target, value=value, time=time.monotonic(), question=asked)
+        return {"waiting": asked + " Скажите «да» — и я выполню.", "note": "Действие НЕ выполнено. Передай владельцу этот вопрос слово в слово и ничего не добавляй."}
+    except Exception as error:
+        return {"error": f"Не получилось: {type(error).__name__}: {str(error)[:200]}"}
+
+
+# ---------- частые фразы без OpenAI ----------
+
+def number(text, default=0):
+    words = {"один": 1, "одну": 1, "две": 2, "два": 2, "три": 3, "пять": 5, "десять": 10, "пятнадцать": 15, "двадцать": 20, "тридцать": 30, "сорок": 40,
+             "пятьдесят": 50, "половину": 50, "максимум": 100, "минимум": 5}
+    found = re.search(r"\d+", text)
+    if found:
+        return int(found[0])
+    return next((n for w, n in words.items() if re.search(rf"\b{w}\b", text)), default)
+
+
+def minutes(text):
+    if "полчаса" in text:
+        return 30
+    if re.search(r"\bчас", text):
+        return number(text, 1) * 60
+    return number(text, 0) if re.search(r"через|минут", text) else 0
+
+
+PHRASES = [
+    (r"(?:сделай |поставь |установи )?(?:громкость|звук)(?: на)? (?:\d+|максимум|минимум|половину)(?: ?%| процент\w*)?", lambda t: ("volume_set", "", number(t))),
+    (r"(?:сделай |поставь )?(?:по)?громче|прибавь (?:звук|громкость)|увеличь (?:звук|громкость)", lambda t: ("volume_up", "", number(t, 10))),
+    (r"(?:сделай |поставь )?(?:по)?тише|убавь (?:звук|громкость)|уменьши (?:звук|громкость)", lambda t: ("volume_down", "", number(t, 10))),
+    (r"(?:выключи|отключи|убери) звук|без звука|заглуши звук", lambda t: ("mute", "", 0)),
+    (r"(?:включи|верни) звук", lambda t: ("unmute", "", 0)),
+    (r"какая (?:сейчас )?громкость|сколько громкость", lambda t: ("volume_get", "", 0)),
+    (r"(?:поставь (?:на )?паузу|пауза|продолжи (?:музыку|воспроизведение|видео)|сними с паузы|останови музыку)", lambda t: ("media_play_pause", "", 0)),
+    (r"(?:следующ\w+ (?:трек|песн\w+|композици\w+)|переключи (?:трек|песню)|дальше трек)", lambda t: ("media_next", "", 0)),
+    (r"(?:предыдущ\w+ (?:трек|песн\w+|композици\w+)|верни (?:трек|песню))", lambda t: ("media_previous", "", 0)),
+    (r"(?:сверни (?:вс[её]|все окна)|покажи рабочий стол)", lambda t: ("show_desktop", "", 0)),
+    (r"(?:какие окна (?:сейчас )?открыты|список окон|покажи окна|что открыто)", lambda t: ("windows_list", "", 0)),
+    (r"(?:какие программы (?:сейчас )?(?:открыты|запущены)|список программ)", lambda t: ("programs_list", "", 0)),
+    (r"(?:сделай )?(?:скриншот|снимок экрана)(?: экрана)?", lambda t: ("screenshot", "", 0)),
+    (r"(?:выключи|погаси|потуши) (?:экран|монитор)", lambda t: ("screen_off", "", 0)),
+    (r"(?:включи |поставь )?т[её]мн\w+ тем\w+", lambda t: ("theme_dark", "", 0)),
+    (r"(?:включи |поставь )?светл\w+ тем\w+", lambda t: ("theme_light", "", 0)),
+    (r"(?:заблокируй|блокируй) (?:компьютер|пк|экран|комп)", lambda t: ("lock", "", 0)),
+    (r"(?:отмени|отмена) (?:выключени\w+|перезагрузк\w+)|не выключай(?: компьютер| комп| пк)?", lambda t: ("power_cancel", "", 0)),
+    (r"(?:выключи|отключи|выруби) (?:компьютер|пк|комп)(?: через .+)?", lambda t: ("shutdown", "", minutes(t))),
+    (r"(?:перезагрузи|перезапусти) (?:компьютер|пк|комп|систему|windows)(?: через .+)?", lambda t: ("restart", "", minutes(t))),
+    (r"(?:спящий режим|усыпи (?:компьютер|пк|комп)|переведи (?:компьютер|пк|комп) в сон|отправь (?:компьютер|пк|комп) спать)", lambda t: ("sleep", "", 0)),
+    (r"(?:очисти|почисти) корзину", lambda t: ("recycle_bin_empty", "", 0)),
+    (r"открой (?:параметры|настройки) (?:windows )?(.+)", lambda t: ("settings_open", re.sub(r"^открой (?:параметры|настройки) (?:windows )?", "", t), 0)),
+    (r"сверни (?:окно )?(.+)", lambda t: ("window_minimize", re.sub(r"^сверни (?:окно )?", "", t), 0)),
+    (r"разверни (?:окно )?(.+?)(?: на весь экран)?", lambda t: ("window_maximize", re.sub(r"^разверни (?:окно )?| на весь экран$", "", t), 0)),
+    (r"(?:переключись на|покажи окно|перейди в|перейди на) (.+)", lambda t: ("window_show", re.sub(r"^(?:переключись на|покажи окно|перейди в|перейди на) ", "", t), 0)),
+    (r"(?:закрой|выйди из) (?:программу |приложение |окно )?(.+)", lambda t: ("program_close", re.sub(r"^(?:закрой|выйди из) (?:программу |приложение |окно )?", "", t), 0)),
+    (r"(?:заверши|убей|сними) (?:процесс |программу |задачу )?(.+)", lambda t: ("program_kill", re.sub(r"^(?:заверши|убей|сними) (?:процесс |программу |задачу )?", "", t), 0)),
+]
+
+
+def understand(text):
+    """Частая фраза → (действие, цель, число) или None. Только точное совпадение всей фразы."""
+    clean = " ".join(NAME.sub("", str(text).strip()).casefold().replace("ё", "е").split()).strip(" .!?")
+    clean = re.sub(r"^(?:пожалуйста,? )|(?:,? пожалуйста)$", "", clean)
+    for pattern, build in PHRASES:
+        if re.fullmatch(pattern.replace("ё", "е").replace("[ее]", "е"), clean):
+            action, target, value = build(clean)
+            if action in ("window_minimize", "window_maximize", "window_show", "program_close", "program_kill"):
+                if len(target.split()) > 3 or not match(target):
+                    return None  # не окно и не программа — пусть разбирается «мозг» (может быть, речь о файле или поручении)
+            return action, target, value
+    return None
+
+
+def speak(result):
+    """Ответ инструмента → фраза владельцу."""
+    if "waiting" in result:
+        return result["waiting"]
+    if "windows" in result:
+        return "Сэр, открыто окон: " + str(len(result["windows"])) + ".\n" + "\n".join(f"— {w['title']} ({w['program']})" + (" — свёрнуто" if w["minimized"] else "") for w in result["windows"])
+    if "programs" in result:
+        return "Сэр, открытые программы: " + ", ".join(f"{p['program'].replace('.exe', '')} ({p['windows']})" for p in result["programs"]) + "."
+    if "done" in result:
+        return result["done"][0].upper() + result["done"][1:] if result["done"].startswith(("Громкость", "Звук")) else "Готово, сэр. " + result["done"]
+    return "Сэр, " + (result.get("error") or result.get("declined") or "не получилось.")
+
+
+def confirm(text):
+    """«да» первым сообщением после вопроса → выполнить отложенное действие. Ответ или None."""
+    with LOCK:
+        pending = dict(PENDING)
+        PENDING.clear()
+    if not pending or time.monotonic() - pending["time"] > CONFIRM_WINDOW:
+        return None
+    answer = re.sub(r"^\W+", "", " ".join(NAME.sub("", str(text).strip()).casefold().split()))
+    if YES.match(answer):
+        return speak(perform(pending["action"], pending["target"], pending["value"]))
+    if re.match(r"^(?:нет|не надо|не нужно|отмена|отмени|стоп)\b", answer):
+        return "Хорошо, сэр. Не делаю."
+    return None
+
+
+def install(core=None, app=None):
+    """Подключает управление компьютером к «мозгу» и поручениям. Прежние файлы не меняются — только в памяти."""
+    import jarvis_agent
+
+    brain = jarvis_agent.Assistant
+    if getattr(brain.ask, "jarvis_system", False):
+        return
+    description = ("Готовое действие на компьютере владельца: звук, музыка, окна, программы, экран, питание, буфер обмена, параметры, корзина. "
+                   "target — название окна/программы, текст или раздел; value — число (проценты, минуты) или 0.")
+    fields = {"action": {"type": "string", "enum": ACTIONS}, "target": {"type": "string"}, "value": {"type": "integer"}}
+    if not any(isinstance(item, dict) and item.get("name") == "pc" for item in jarvis_agent.TOOLS):
+        jarvis_agent.TOOLS.insert(len(jarvis_agent.TOOLS) - 1, jarvis_agent.schema("pc", description, fields))
+    ask, dispatch = brain.ask, brain._raw_dispatch
+
+    if core is not None and not getattr(core.current_instructions, "jarvis_system", False):
+        persona = core.current_instructions
+
+        def instructions():
+            return persona() + RULE
+
+        for mark in ("jarvis_memory", "jarvis_knowledge"):
+            if getattr(persona, mark, False):
+                setattr(instructions, mark, True)
+        instructions.jarvis_system = True
+        core.current_instructions = instructions
+
+    def commanding_ask(self, question):
+        reply = confirm(question)
+        if reply is None and not getattr(self.extended, "pending", None):
+            understood = understand(question)
+            if understood:
+                reply = speak(do(*understood))
+        return reply if reply is not None else ask(self, question)
+
+    def commanding_dispatch(self, name, args):
+        if name == "pc":
+            args = args or {}
+            return do(args.get("action", ""), args.get("target", ""), args.get("value", 0))
+        return dispatch(self, name, args)
+
+    commanding_ask.jarvis_system = True
+    brain.ask, brain._raw_dispatch = commanding_ask, commanding_dispatch
+
+    try:
+        import jarvis_auto
+
+        jarvis_auto.OWN_TOOLS.append(jarvis_auto.schema("pc", description, fields))
+        jarvis_auto.LABELS["pc"] = "управляю компьютером"
+        jarvis_auto.ACTING.add("pc")
+        original = jarvis_auto.Autopilot.tool
+
+        def tool_with_pc(self, name, args):
+            if name == "pc":
+                args = args or {}
+                return do(args.get("action", ""), args.get("target", ""), args.get("value", 0), ask=self.ask), None
+            return original(self, name, args)
+
+        jarvis_auto.Autopilot.tool = tool_with_pc
+    except Exception as error:
+        print("System (missions):", error)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if sys.argv[1:2] == ["windows"]:
+        print(speak(window_action("windows_list", "")))
+    elif sys.argv[1:2] == ["volume"]:
+        print(speak(volume("volume_get")))
+    elif sys.argv[1:2] == ["say"]:
+        for phrase in sys.argv[2:]:
+            print(f"{phrase} → {understand(phrase) or 'к мозгу (OpenAI)'}")
+    else:
+        print(__doc__)

@@ -1,0 +1,192 @@
+"""Значок JARVIS на панели задач: движущееся ядро, которое не пропадает.
+
+Почему отдельный файл. Раньше значок ставился только через Tk (jarvis_style.py): Windows об этой смене не узнаёт и после
+обновлений показывает вместо ядра значок Python. Здесь значок ставится самим Windows-способом (сообщение WM_SETICON),
+а сторож каждые несколько секунд проверяет, что он на месте, и возвращает его.
+
+Что сделано, чтобы ядро не уходило годами:
+  - значки создаются один раз и живут, пока открыт JARVIS (Windows не может получить «мёртвый» значок);
+  - кадры ядра хранятся в файле Documents\\JARVIS\\значок-ядро.json и в копии Documents\\JARVIS\\Оформление\\значок-ядро.json:
+    если библиотека рисования пропадёт после обновления, значок возьмётся из файла;
+  - если движение почему-либо остановилось, сторож запускает его снова; любая ошибка кадра не останавливает значок;
+  - кнопка на панели задач заводится заново под именем JARVIS (иначе Windows оставляет на ней значок Python — причина сбоя 18.12);
+  - окно пересоздано или открыто новое (вторая задача, «ТЕКСТ») — значок ставится и на него.
+Ярлык на рабочем столе, голос и остальные модули не меняются. Ничего не пишется в реестр и автозагрузку.
+Подключается из jarvis_attach.install(). Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_icon.py
+"""
+import base64
+import ctypes
+import json
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STORE = HOME / "Documents" / "JARVIS" / "значок-ядро.json"
+SPARE = HOME / "Documents" / "JARVIS" / "Оформление" / "значок-ядро.json"
+APP_ID = "RoqMax.JARVIS.Window"
+PERIOD, WATCH = 130, 4000  # мс: кадр и проверка сторожа
+SPEEDS = {"idle": 1, "listening": 2, "thinking": 3, "speaking": 2}
+WM_SETICON, WM_GETICON = 0x80, 0x7F
+
+
+def frames():
+    """Кадры ядра (PNG в base64). Сначала рисуем заново, как в jarvis_style; не вышло — берём сохранённые."""
+    data = None
+    try:
+        import jarvis_style
+
+        data = jarvis_style.core_frames()
+    except Exception as error:
+        print("Icon: кадры не нарисованы:", type(error).__name__)
+    if data:
+        for path in (STORE, SPARE):
+            try:
+                if not path.is_file() and path.parent.is_dir():
+                    path.write_text(json.dumps(data), "utf-8")
+            except OSError:
+                pass
+        return data
+    for path in (STORE, SPARE):
+        try:
+            data = json.loads(path.read_text("utf-8"))
+            if isinstance(data, list) and data:
+                return data
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def api():
+    user = ctypes.windll.user32
+    user.CreateIconFromResourceEx.restype = ctypes.c_void_p
+    user.CreateIconFromResourceEx.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_int, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    user.SendMessageW.restype = ctypes.c_void_p
+    user.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+    user.IsWindow.argtypes = [ctypes.c_void_p]
+    user.IsWindowVisible.argtypes = user.IsIconic.argtypes = [ctypes.c_void_p]
+    user.ShowWindowAsync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user.GetForegroundWindow.restype = ctypes.c_void_p
+    return user
+
+
+def make_icons(user, data, size):
+    """Значки Windows из кадров PNG. Живут до закрытия программы."""
+    result = []
+    for item in data:
+        raw = base64.b64decode(item)
+        handle = user.CreateIconFromResourceEx(raw, len(raw), 1, 0x00030000, size, size, 0)
+        if handle:
+            result.append(handle)
+    return result
+
+
+def windows(root):
+    """Главное окно и все открытые окна JARVIS: номера их рамок в Windows."""
+    found = []
+    for widget in [root] + [child for child in root.winfo_children() if child.winfo_class() == "Toplevel"]:
+        try:
+            if widget.winfo_exists() and not widget.overrideredirect():
+                found.append(int(widget.wm_frame(), 16))
+        except Exception:
+            continue
+    return found
+
+
+def install(app):
+    """Ставит движущееся ядро на панель задач и сторожа за ним."""
+    if getattr(app, "jarvis_icon", None):
+        return app.jarvis_icon
+    root = app.root
+    data = frames()
+    if not data:
+        print("Icon: кадров нет — значок остаётся прежним")
+        return None
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except Exception:
+        pass
+    user = api()
+    big, small = make_icons(user, data, 64), make_icons(user, data, 32)
+    if not big or len(big) != len(small):
+        print("Icon: Windows не создал значки — значок остаётся прежним")
+        return None
+    state = {"frame": 0, "beat": time.monotonic(), "big": big, "small": small, "faults": 0, "shown": 0}
+    try:  # прежняя смена значка через Tk больше не нужна: она только мешала бы и тратила силы
+        root.iconphoto = lambda *args, **kwargs: None
+    except Exception:
+        pass
+
+    def show():
+        frame = state["frame"]
+        for handle in windows(root):
+            if user.IsWindow(handle):
+                user.SendMessageW(handle, WM_SETICON, 1, big[frame])
+                user.SendMessageW(handle, WM_SETICON, 0, small[frame])
+        state["shown"] += 1
+
+    def tick():
+        if app.stop_event.is_set():
+            return
+        try:
+            state["frame"] = (state["frame"] + SPEEDS.get(getattr(app, "mode", "idle"), 1)) % len(big)
+            show()
+        except Exception as error:
+            state["faults"] += 1
+            if state["faults"] in (1, 50):
+                print("Icon:", type(error).__name__, error)
+        state["beat"] = time.monotonic()
+        try:
+            root.after(PERIOD, tick)
+        except Exception:
+            pass  # окно закрывается
+
+    def watch():
+        if app.stop_event.is_set():
+            return
+        try:
+            if time.monotonic() - state["beat"] > WATCH / 1000 * 2:  # движение встало — запускаем снова
+                state["beat"] = time.monotonic()
+                root.after(PERIOD, tick)
+            handle = int(root.wm_frame(), 16)
+            if not user.SendMessageW(handle, WM_GETICON, 1, 0):  # значок сняли — возвращаем
+                show()
+        except Exception:
+            pass
+        try:
+            root.after(WATCH, watch)
+        except Exception:
+            pass
+
+    def rejoin():
+        """Кнопка на панели задач создаётся раньше, чем JARVIS называет Windows своё имя, и остаётся со значком Python.
+        Один раз прячем и сразу показываем окно: Windows заводит кнопку заново — уже под именем JARVIS и с ядром."""
+        try:
+            handle = int(root.wm_frame(), 16)
+            if not user.IsWindowVisible(handle) or user.IsIconic(handle):
+                return  # окно ещё не показано или свёрнуто: кнопка появится позже сама, уже правильная
+            front = user.GetForegroundWindow() == handle
+            # Только ShowWindowAsync: просьба встаёт в очередь окна. Прямой ShowWindow отсюда роняет JARVIS (проверено 18.12).
+            user.ShowWindowAsync(handle, 0)
+            user.ShowWindowAsync(handle, 5 if front else 8)
+            state["rejoined"] = True
+        except Exception as error:
+            print("Icon:", type(error).__name__, error)
+
+    show()
+    root.after(60, rejoin)
+    root.after(PERIOD, tick)
+    root.after(WATCH, watch)
+    app.jarvis_icon = state
+    return state
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    found = frames()
+    print("кадров:", len(found or []), "| файл:", STORE.is_file(), "| копия:", SPARE.is_file())
+    if found:
+        icons = make_icons(api(), found, 64)
+        print("значков Windows создано:", len(icons))

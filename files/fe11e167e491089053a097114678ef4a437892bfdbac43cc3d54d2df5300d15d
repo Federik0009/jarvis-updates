@@ -1,0 +1,1466 @@
+"""Вид «Док»: окно JARVIS как рабочий стол. В центре — большое 3D-ядро, то же, что у значка-ядра на рабочем столе
+(вид «Максимум»), вокруг — плавающие окна, внизу — док с разделами. Цвета, голос и прежние модули не меняются.
+
+Что на экране (только оформление, в памяти работающего окна):
+  - ядро: готовые кадры 3D-ядра «Максимум» из jarvis_dock_core.zip (тот же рисунок, что у виджета, только крупнее);
+    щелчок по ядру — «говорить» (нажимается прежняя кнопка);
+  - окно «Чат»: прежняя переписка и прежнее поле ввода; «+» — прикрепить файл, стрелка — отправить, маленькое ядро — говорить;
+    под полем — прежние переключатели (микрофон, голос, текст, медиа);
+  - окно «Проект»: открытый проект, его цель, настройки, заметки и загруженные файлы плитками; кнопки «Загрузить»,
+    «Изучить», «Улучшить»; без проекта — список проектов;
+  - окно «Студия»: последние картинки и видео из папки «Студия»; щелчок открывает файл;
+  - окна «Развитие» и «Компьютер»: те же числа, что у пульта;
+  - док внизу: значки открывают и прячут окна; окна можно двигать за заголовок, место запоминается.
+
+Команды владельца: «Вид Док» (или «Новый вид»), «Созвездие» — прежний новый вид, «Старый вид» — самый первый.
+Выбор хранится в Documents\\JARVIS\\вид-док.json. Ошибка в рисунке — окно само возвращается к прежнему виду.
+Отключить совсем: переименовать этот файл.
+
+Безопасность (не ослаблять): модуль ничего не выполняет сам. Значки и кнопки либо нажимают прежние кнопки
+(button.invoke()), либо вписывают команду в поле ввода и отправляют её прежним путём — со всеми проверками, охраной
+и вопросами «да»; если в поле уже есть текст, он не стирается и ничего не отправляется. Открывается щелчком только
+картинка или видео из папки «Студия». Показывает то же, что уже показывали пульт и команды «Проект» / «Файлы проекта»;
+журнал сторожа входов в окно не выводится. На диск пишет только свой выбор вида и места окон, в сеть не ходит.
+Подключается из jarvis_attach.install() после вида «Созвездие», перед охраной.
+"""
+import datetime
+import io
+import json
+import math
+import os
+import random
+import re
+import sys
+import threading
+import time
+import tkinter as tk
+import zipfile
+from pathlib import Path
+
+HOME = Path.home()
+PACKAGES = Path(__file__).resolve().parent / "packages"
+STORE = HOME / "Documents/JARVIS/вид-док.json"
+PACK = Path(__file__).resolve().parent / "jarvis_dock_core.zip"
+STUDIO = HOME / "Documents" / "JARVIS-Работа" / "Студия"
+FONTS = Path("C:/Windows/Fonts")
+GLOW, BRIGHT, WARM, SOFT, FAINT, RED, HOT = "#ffbd60", "#e88b2d", "#e6ba7d", "#a38050", "#4c371e", "#ff6a3c", "#ffe2a2"
+NIGHT, GLASS, FIELD, COOL = "#05070b", "#0a0c10", "#10141b", "#8fd0ff"
+TH = 38                      # высота заголовка окна
+PL, PR, PT = 46, 92, 9       # поля вокруг строки ввода: слева «+», справа «отправить» и «говорить»
+WINDOWS = ("chat", "project", "studio", "growth", "computer")
+TITLES = {"chat": "ЧАТ", "project": "ПРОЕКТ", "studio": "СТУДИЯ", "growth": "РАЗВИТИЕ", "computer": "КОМПЬЮТЕР"}
+DOCK = WINDOWS + ("plus",)
+TIPS = {"chat": "ЧАТ", "project": "ПРОЕКТ И ФАЙЛЫ", "studio": "СТУДИЯ", "growth": "РАЗВИТИЕ", "computer": "КОМПЬЮТЕР", "plus": "ВТОРАЯ ЗАДАЧА · CTRL+N",
+        "attach": "ПРИКРЕПИТЬ ФАЙЛ", "send": "ОТПРАВИТЬ · ENTER", "mic": "ГОВОРИТЬ · ПРОБЕЛ"}
+IMAGES, FILM = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}, {".mp4", ".mov", ".mkv", ".webm"}
+DAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря")
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+VERB = r"(?:(?:верни|включи|покажи|поставь|сделай)\s+)?"
+ON = re.compile(rf"^{VERB}(?:вид|интерфейс|дизайн)\s+(?:док|dock)$|^(?:верни|включи|покажи|поставь|сделай)\s+(?:док|dock)$"
+                rf"|^{VERB}(?:новый\s+(?:вид|интерфейс|дизайн)|вид\s+будущего|дизайн\s+(?:9|девять))$")
+STARS = re.compile(rf"^{VERB}(?:вид\s+)?созвездие$")
+OLD = re.compile(rf"^{VERB}(?:старый|прежний|обычный)\s+(?:вид|интерфейс|дизайн)$|^(?:выключи|убери|отключи)\s+(?:новый\s+(?:вид|интерфейс|дизайн)|вид\s+будущего|(?:вид\s+)?док)$")
+
+
+def mix(a, b, part):
+    part = max(0.0, min(1.0, part))
+    return "#" + "".join(f"{round(int(a[i:i + 2], 16) + (int(b[i:i + 2], 16) - int(a[i:i + 2], 16)) * part):02x}" for i in (1, 3, 5))
+
+
+def rgb(colour, alpha=None):
+    value = tuple(int(colour[i:i + 2], 16) for i in (1, 3, 5))
+    return value if alpha is None else value + (alpha,)
+
+
+def plural(number, one, few, many):
+    tail, tens = number % 10, number % 100
+    return one if tail == 1 and tens != 11 else few if 2 <= tail <= 4 and not 12 <= tens <= 14 else many
+
+
+def human(size):
+    return f"{size / 1_048_576:.1f} МБ".replace(".", ",") if size >= 1_048_576 else f"{max(1, size // 1024)} КБ"
+
+
+# ---- выбор вида и места окон ----------------------------------------------------------------------------------
+
+def load():
+    """Сохранённый выбор, проверенный заново. По умолчанию вид включён, открыты чат, проект и студия."""
+    try:
+        data = json.loads(STORE.read_text("utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    opened = [key for key in data.get("open", ("chat", "project", "studio")) if key in WINDOWS] if isinstance(data.get("open", ()), (list, tuple)) else ["chat", "project", "studio"]
+    at = {}
+    for key, pair in (data.get("at") if isinstance(data.get("at"), dict) else {}).items():
+        try:
+            if key in WINDOWS and len(pair) == 2:
+                at[key] = [max(-4000, min(4000, int(pair[0]))), max(-4000, min(4000, int(pair[1])))]
+        except (TypeError, ValueError):
+            continue
+    return {"on": bool(data.get("on", True)), "open": opened, "at": at}
+
+
+def save(data):
+    try:
+        STORE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = STORE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+        temporary.replace(STORE)
+    except OSError:
+        pass
+
+
+def wanted():
+    return load()["on"] and PACK.is_file()
+
+
+# ---- кадры ядра -----------------------------------------------------------------------------------------------
+
+class Pack:
+    """Кадры 3D-ядра. В памяти лежат сжатыми: цвет (уже умноженный на прозрачность) и сама прозрачность.
+    Показываемый кадр кладётся на кусок фона, и на холст идёт готовая непрозрачная картинка — так втрое быстрее."""
+
+    def __init__(self, path=None):
+        with zipfile.ZipFile(path or PACK) as box:
+            info = json.loads(box.read("info.json"))
+            self.count, self.size, self.fps = int(info["count"]), int(info["size"]), float(info.get("fps", 15))
+            if not (1 <= self.count <= 600 and 64 <= self.size <= 1200 and 1 <= self.fps <= 30):
+                raise ValueError("непонятный набор кадров ядра")
+            self.colour, self.alpha, self.dark = [], [], {}
+            for number in range(self.count):
+                for store, name in ((self.colour, f"{number:03d}.jpg"), (self.alpha, f"{number:03d}a.jpg")):
+                    item = box.getinfo(name)
+                    if item.file_size > 2_000_000:
+                        raise ValueError("слишком большой кадр ядра")
+                    store.append(box.read(item))
+
+    def pair(self, number, size):
+        """Цвет и прозрачность кадра в нужном размере."""
+        from PIL import Image
+
+        out = []
+        for store, mode in ((self.colour, "RGB"), (self.alpha, "L")):
+            picture = Image.open(io.BytesIO(store[number % self.count]), formats=("JPEG",))
+            if size * 2 <= self.size:
+                picture.draft(mode, (size, size))  # маленькое ядро раскрывается сразу уменьшенным
+            picture.load()
+            if picture.mode != mode:
+                picture = picture.convert(mode)
+            if picture.size != (size, size):
+                picture = picture.resize((size, size), Image.Resampling.BILINEAR, reducing_gap=2.0 if size < picture.size[0] else None)
+            out.append(picture)
+        return out
+
+    def over(self, number, ground):
+        """Кадр ядра, положенный на квадратный кусок фона."""
+        from PIL import Image, ImageChops
+
+        size = ground.size[0]
+        colour, alpha = self.pair(number, size)
+        if size not in self.dark:
+            self.dark = {size: Image.new("RGB", (size, size), (0, 0, 0))}
+        return ImageChops.add(colour, Image.composite(self.dark[size], ground, alpha))
+
+
+# ---- разметка -------------------------------------------------------------------------------------------------
+
+class Lay:
+    """Где что стоит при данном размере холста (окна — на своих местах по умолчанию)."""
+
+    def __init__(self, w, h, native=560):
+        self.w, self.h = w, h
+        m = self.m = 16
+        top = self.top = 58
+        self.dock_w, self.dock_h = len(DOCK) * 58 + 26, 56
+        self.dock = ((w - self.dock_w) // 2, h - m - self.dock_h, self.dock_w, self.dock_h)
+        low = self.low = self.dock[1] - 12
+        chat = int(max(350, min(560, w * 0.34)))
+        side = int(max(280, min(440, w * 0.27)))
+        if w - chat - side - 2 * m < 300:
+            side = max(240, w - chat - 2 * m - 300)
+        tall = max(260, low - top)
+        first = int(tall * 0.57)
+        self.rects = {"chat": (m, top, chat, tall), "project": (w - m - side, top, side, first), "studio": (w - m - side, top + first + 12, side, tall - first - 12)}
+        left, right = m + chat, w - m - side
+        self.cx, self.cy = (left + right) / 2, (top + low) / 2 + 4
+        self.core = int(max(220, min(native if tall < native * 1.5 else native * 1.3, (right - left) * 1.22, tall)))  # крупнее своих кадров — только в очень большом окне
+        extra = int(max(300, min(440, right - left - 24)))
+        self.rects["growth"] = (int(self.cx - extra / 2), top, extra, 150)
+        self.rects["computer"] = (int(self.cx - extra / 2), low - 138, extra, 138)
+        self.status = min(self.cy + self.core * 0.5 + 2, low - 8)
+
+
+# ---- рисунки (Pillow) -----------------------------------------------------------------------------------------
+
+def face(size, weight=400):
+    """Шрифт Bahnschrift нужной толщины; нет его — Segoe UI."""
+    from PIL import ImageFont
+
+    try:
+        font = ImageFont.truetype(str(FONTS / "bahnschrift.ttf"), int(size))
+        try:
+            font.set_variation_by_axes([weight, 100])
+        except Exception:
+            pass
+        return font
+    except OSError:
+        return ImageFont.truetype(str(FONTS / ("segoeuib.ttf" if weight >= 600 else "segoeui.ttf")), int(size))
+
+
+def spaced(pen, x, y, text, font, fill, gap=0.0):
+    for char in text:
+        pen.text((x, y), char, font=font, fill=fill)
+        x += pen.textlength(char, font=font) + gap
+    return x
+
+
+def backdrop(source, lay, seed=9):
+    """Неподвижная часть вида: космос, тёплая дымка за ядром, звёзды, шапка."""
+    from PIL import Image, ImageDraw, ImageEnhance, ImageOps
+
+    w, h = lay.w, lay.h
+    if source is not None:
+        base = ImageOps.fit(source.convert("RGB"), (w, h), method=Image.Resampling.BICUBIC)
+        base = ImageEnhance.Brightness(base).enhance(0.55)
+        base = Image.blend(base, Image.new("RGB", (w, h), rgb(NIGHT)), 0.42)
+    else:
+        base = Image.new("RGB", (w, h), rgb(NIGHT))
+    radial = Image.radial_gradient("L")
+    side = int(lay.core * 2.5)  # тёплая дымка за ядром
+    spot = radial.resize((side, side)).point(lambda v: int((max(0, 179 - v) / 179) ** 1.8 * 62))
+    base.paste(Image.new("RGB", (side, side), (255, 128, 36)), (int(lay.cx - side / 2), int(lay.cy - side / 2)), spot)
+    base.paste(Image.new("RGB", (w, h), (2, 3, 5)), (0, 0), radial.resize((w, h)).point(lambda v: int((v / 255) ** 2.2 * 200)))
+    rng, pen = random.Random(seed), ImageDraw.Draw(base)
+    for _ in range(int(w * h / 5600)):
+        x, y, b = rng.randrange(w), rng.randrange(h), rng.randint(55, 180)
+        pen.point((x, y), fill=(b, int(b * 0.9), int(b * 0.74)))
+    glint = radial.resize((13, 13)).point(lambda v: int((max(0, 179 - v) / 179) ** 2 * 220))
+    for _ in range(int(w * h / 80000)):
+        x, y = rng.randrange(w - 13), rng.randrange(h - 13)
+        base.paste(Image.new("RGB", (13, 13), (255, 214, 150)), (x, y), glint)
+    k = 2
+    ink = Image.new("RGBA", (w * k, 60 * k), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(ink)
+    end = spaced(pen, (lay.m + 6) * k, 11 * k, "JARVIS", face(24 * k, 300), (255, 203, 130, 255), 11 * k)
+    spaced(pen, end + 10 * k, 22 * k, "ДОК", face(9 * k, 500), (170, 134, 86, 255), 3 * k)
+    pen.line([(lay.m * k, 48 * k), ((w - lay.m) * k, 48 * k)], fill=(62, 45, 25, 255), width=k)
+    pen.line([(lay.m * k, 48 * k), ((lay.m + 150) * k, 48 * k)], fill=(232, 139, 45, 235), width=k)
+    base.paste(ink.resize((w, 60), Image.LANCZOS), (0, 0), ink.resize((w, 60), Image.LANCZOS))
+    return base
+
+
+def plate(w, h, front=False):
+    """Стекло окна: тёмная полупрозрачная пластина со скруглёнными углами, светом сверху и тонкой кромкой."""
+    from PIL import Image, ImageDraw
+
+    k, r = 2, 16
+    big = (w * k, h * k)
+    mask = Image.new("L", big, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, big[0] - 1, big[1] - 1], radius=r * k, fill=255)
+    body = Image.new("RGBA", big, rgb(GLASS, 236))
+    sheen = Image.linear_gradient("L").resize(big).point(lambda v: max(0, 22 - v // 5))
+    body.paste(Image.new("RGBA", big, (255, 176, 92, 255)), (0, 0), sheen)
+    body.putalpha(mask.point(lambda v: v * 236 // 255))
+    pen = ImageDraw.Draw(body)
+    edge = (150, 100, 46, 255) if front else (96, 66, 32, 255)
+    pen.rounded_rectangle([0, 0, big[0] - 1, big[1] - 1], radius=r * k, outline=edge, width=k)
+    pen.arc([0, 0, r * 2 * k, r * 2 * k], 180, 270, fill=(255, 196, 110, 255), width=k + 1)
+    pen.line([(r * k, k // 2), (min(big[0] - r * k, (r + w * 0.24) * k), k // 2)], fill=(255, 196, 110, 255), width=k + 1)
+    pen.line([(12 * k, TH * k), (big[0] - 12 * k, TH * k)], fill=(58, 43, 24, 255), width=k)
+    return body.resize((w, h), Image.LANCZOS)
+
+
+def capsule(w, h, kind="plain", hot=False):
+    """Кнопка-капсула: plain — обычная, main — главная (тёплая), tile — плитка файла, ghost — пунктирная рамка."""
+    from PIL import Image, ImageDraw
+
+    k = 3
+    image = Image.new("RGBA", (w * k, h * k), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(image)
+    box = [0, 0, w * k - 1, h * k - 1]
+    if kind == "main":
+        pen.rounded_rectangle(box, radius=h * k // 2, fill=(255, 176, 84, 255) if hot else (232, 139, 45, 255))
+    elif kind == "tile":
+        pen.rounded_rectangle(box, radius=10 * k, fill=(34, 24, 12, 235) if hot else (17, 14, 10, 225), outline=(232, 139, 45, 255) if hot else (74, 52, 27, 255), width=k)
+    elif kind == "ghost":
+        pen.rounded_rectangle(box, radius=12 * k, outline=(96, 66, 32, 255), width=k)
+    else:
+        pen.rounded_rectangle(box, radius=h * k // 2, fill=(42, 28, 12, 255) if hot else (17, 13, 9, 255), outline=(255, 189, 96, 255) if hot else (107, 69, 32, 255), width=k)
+    return image.resize((w, h), Image.LANCZOS)
+
+
+def glyph(pen, kind, cx, cy, s, colour, k):
+    """Значок: линии одной толщины. s — половина стороны."""
+    wide = max(1, round(1.7 * k))
+    line = lambda points, closed=False: pen.line([(cx + x * s, cy + y * s) for x, y in points + (points[:1] if closed else [])], fill=colour, width=wide, joint="curve")
+    box = lambda x0, y0, x1, y1, r=0.18: pen.rounded_rectangle([cx + x0 * s, cy + y0 * s, cx + x1 * s, cy + y1 * s], radius=r * s, outline=colour, width=wide)
+    dot = lambda x, y, r: pen.ellipse([cx + (x - r) * s, cy + (y - r) * s, cx + (x + r) * s, cy + (y + r) * s], fill=colour)
+    page = lambda: line([(-0.6, -0.9), (0.2, -0.9), (0.65, -0.45), (0.65, 0.9), (-0.6, 0.9)], True) or line([(0.2, -0.9), (0.2, -0.45), (0.65, -0.45)])
+    if kind == "chat":
+        box(-0.9, -0.75, 0.9, 0.45, 0.3)
+        line([(-0.4, 0.45), (-0.55, 0.9), (0.0, 0.45)])
+    elif kind == "project":
+        line([(-0.9, -0.6), (-0.25, -0.6), (-0.05, -0.35), (0.9, -0.35), (0.9, 0.7), (-0.9, 0.7)], True)
+    elif kind == "studio":
+        box(-0.9, -0.75, 0.9, 0.75, 0.2)
+        dot(0.38, -0.25, 0.17)
+        line([(-0.9, 0.5), (-0.3, -0.05), (0.15, 0.4), (0.45, 0.15), (0.9, 0.55)])
+    elif kind == "growth":
+        line([(-0.9, 0.8), (0.9, 0.8)])
+        line([(-0.8, 0.45), (-0.3, -0.05), (0.1, 0.25), (0.8, -0.65)])
+        line([(0.35, -0.7), (0.82, -0.68), (0.8, -0.2)])
+    elif kind == "computer":
+        box(-0.95, -0.75, 0.95, 0.4, 0.14)
+        line([(0.0, 0.4), (0.0, 0.8)])
+        line([(-0.5, 0.82), (0.5, 0.82)])
+    elif kind == "plus":
+        box(-0.85, -0.85, 0.85, 0.85, 0.3)
+        line([(-0.42, 0.0), (0.42, 0.0)])
+        line([(0.0, -0.42), (0.0, 0.42)])
+    elif kind == "attach":
+        line([(-0.6, 0.0), (0.6, 0.0)])
+        line([(0.0, -0.6), (0.0, 0.6)])
+    elif kind == "send":
+        line([(0.0, 0.7), (0.0, -0.65)])
+        line([(-0.55, -0.1), (0.0, -0.68), (0.55, -0.1)])
+    elif kind == "hide":
+        line([(-0.6, 0.0), (0.6, 0.0)])
+    elif kind == "Word":
+        page()
+        for y in (-0.15, 0.2, 0.55):
+            line([(-0.3, y), (0.35, y)])
+    elif kind == "Excel":
+        page()
+        line([(-0.3, 0.0), (0.35, 0.0)])
+        line([(-0.3, 0.45), (0.35, 0.45)])
+        line([(0.02, -0.2), (0.02, 0.65)])
+    elif kind == "PowerPoint":
+        box(-0.9, -0.6, 0.9, 0.5, 0.12)
+        line([(0.0, 0.5), (0.0, 0.85)])
+        line([(-0.4, -0.15), (0.4, -0.15)])
+    elif kind == "картинка":
+        box(-0.85, -0.7, 0.85, 0.7, 0.18)
+        dot(0.35, -0.22, 0.15)
+        line([(-0.85, 0.45), (-0.3, -0.05), (0.15, 0.4), (0.4, 0.2), (0.85, 0.5)])
+    elif kind == "PDF":
+        page()
+        line([(-0.3, 0.55), (-0.3, 0.05), (0.05, 0.05), (0.05, 0.3), (-0.3, 0.3)])
+    elif kind == "звук":
+        for x, tall in ((-0.7, 0.3), (-0.35, 0.7), (0.0, 0.45), (0.35, 0.85), (0.7, 0.35)):
+            line([(x, -tall), (x, tall)])
+    elif kind == "видео":
+        box(-0.9, -0.65, 0.9, 0.65, 0.18)
+        line([(-0.22, -0.3), (0.35, 0.0), (-0.22, 0.3)], True)
+    else:  # текст и документы без своего значка
+        page()
+        for y in (0.0, 0.4):
+            line([(-0.3, y), (0.35, y)])
+
+
+def badge(kind, size, colour, back=None):
+    """Значок картинкой. back — кружок под значком."""
+    from PIL import Image, ImageDraw
+
+    k = 4
+    image = Image.new("RGBA", (size * k, size * k), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(image)
+    if back is not None:
+        pen.ellipse([0, 0, size * k - 1, size * k - 1], fill=back)
+    glyph(pen, kind, size * k / 2, size * k / 2, size * k * (0.24 if back is not None else 0.42), colour, k)
+    return image.resize((size, size), Image.LANCZOS)
+
+
+def dock_art(width, height, opened, hover, marks):
+    """Док: капсула со значками разделов. Возвращает картинку и места значков."""
+    from PIL import Image, ImageDraw
+
+    k = 3
+    image = Image.new("RGBA", (width * k, height * k), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(image)
+    pen.rounded_rectangle([0, 0, width * k - 1, height * k - 1], radius=height * k // 2, fill=rgb(GLASS, 238), outline=(112, 74, 34, 255), width=k)
+    pen.arc([0, 0, height * k, height * k - 1], 120, 250, fill=(255, 196, 110, 255), width=k + 1)
+    spots, step = [], 58
+    x = (width - step * len(DOCK)) / 2 + step / 2
+    for key in DOCK:
+        hot, lit = hover == key, key in opened
+        if key == "plus":  # отделён от разделов чертой
+            pen.line([((x - step / 2) * k, 15 * k), ((x - step / 2) * k, (height - 15) * k)], fill=(76, 55, 30, 255), width=k)
+        if hot:
+            pen.ellipse([(x - 21) * k, (height / 2 - 21) * k, (x + 21) * k, (height / 2 + 21) * k], fill=(52, 34, 14, 255))
+        colour = (255, 226, 162, 255) if hot else (255, 189, 96, 255) if lit else (163, 128, 80, 255)
+        glyph(pen, key, x * k, (height / 2 - 2) * k, 10.5 * k, colour, k)
+        if lit:
+            pen.ellipse([(x - 2.2) * k, (height - 9.5) * k, (x + 2.2) * k, (height - 5.1) * k], fill=(255, 189, 96, 255))
+        mark = marks.get(key)
+        if mark:
+            pen.ellipse([(x + 8) * k, 8 * k, (x + 20) * k, 20 * k], fill=(232, 139, 45, 255))
+            pen.text(((x + 14) * k, 14 * k), mark, font=face(9 * k, 700), fill=(23, 16, 10, 255), anchor="mm")
+        spots.append((x - step / 2 + 4, 4, x + step / 2 - 4, height - 4, key))
+        x += step
+    return image.resize((width, height), Image.LANCZOS), spots
+
+
+def pills_rows(width, pills):
+    """Сколько строк нужно переключателям под полем ввода."""
+    rows, x = 1, 10
+    for text, _ in pills:
+        wide = 20 + len(text) * 6.4
+        if x + wide > width - 8 and x > 10:
+            rows, x = rows + 1, 10
+        x += wide + 6
+    return rows if pills else 0
+
+
+def bar_art(width, height, box, pills, state, core=None):
+    """Строка ввода: капсула вокруг поля, «+», «отправить», маленькое ядро «говорить», переключатели под полем."""
+    from PIL import Image, ImageDraw
+
+    k = 2
+    image = Image.new("RGBA", (width * k, height * k), rgb(GLASS, 255))
+    pen = ImageDraw.Draw(image)
+    hover, spots = state.get("hover"), []
+    edge = (232, 139, 45, 255) if state.get("focus") else (96, 66, 32, 255)
+    pen.rounded_rectangle([2 * k, 2 * k, (width - 2) * k, (box - 2) * k], radius=min(20, box // 2 - 2) * k, fill=rgb(FIELD, 255), outline=edge, width=k)
+    middle = box / 2
+
+    def round_button(key, x, radius, fill, ink, kind):
+        hot = hover == key
+        pen.ellipse([(x - radius) * k, (middle - radius) * k, (x + radius) * k, (middle + radius) * k], fill=fill(hot))
+        glyph(pen, kind, x * k, middle * k, radius * 0.5 * k, ink(hot), k)
+        spots.append((x - radius - 3, middle - radius - 3, x + radius + 3, middle + radius + 3, key))
+
+    round_button("attach", 25, 14, lambda hot: (52, 34, 14, 255) if hot else (26, 20, 13, 255), lambda hot: (255, 226, 162, 255) if hot else (230, 186, 125, 255), "attach")
+    round_button("send", width - 66, 15, lambda hot: (255, 176, 84, 255) if hot else (232, 139, 45, 255), lambda hot: (23, 16, 10, 255), "send")
+    x, radius, mode = width - 27, 17, state.get("mode")
+    ring = (143, 208, 255, 255) if mode == "listening" else (255, 226, 162, 255) if hover == "mic" else (150, 100, 46, 255)
+    pen.ellipse([(x - radius) * k, (middle - radius) * k, (x + radius) * k, (middle + radius) * k], fill=(8, 9, 12, 255), outline=ring, width=k + (1 if mode == "listening" or hover == "mic" else 0))
+    if core is not None:
+        side = (radius * 2 - 2) * k
+        mask = Image.new("L", (side, side), 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, side - 1, side - 1], fill=255)
+        image.paste(core.resize((side, side), Image.LANCZOS), (int((x - radius + 1) * k), int((middle - radius + 1) * k)), mask)
+    else:
+        pen.ellipse([(x - 6) * k, (middle - 6) * k, (x + 6) * k, (middle + 6) * k], fill=(232, 139, 45, 255))
+    spots.append((x - radius - 3, middle - radius - 3, x + radius + 3, middle + radius + 3, "mic"))
+    font, px, py = face(10 * k, 500), 10, box + 8
+    for number, (text, kind) in enumerate(pills):
+        wide = pen.textlength(text, font=font) / k + 20
+        if px + wide > width - 8 and px > 10:
+            px, py = 10, py + 30
+        hot = hover == number
+        fill = (42, 28, 12, 255) if hot else (17, 13, 9, 255)
+        line = (255, 189, 96, 255) if hot else {"on": (140, 92, 40, 255), "off": (60, 46, 28, 255), "dead": (40, 32, 22, 255)}.get(kind, (96, 66, 32, 255))
+        ink = (255, 255, 255, 255) if hot else {"on": (255, 203, 130, 255), "off": (140, 116, 82, 255), "dead": (90, 76, 56, 255)}.get(kind, (230, 186, 125, 255))
+        pen.rounded_rectangle([px * k, py * k, (px + wide) * k, (py + 22) * k], radius=11 * k, fill=fill, outline=line, width=k)
+        pen.text(((px + wide / 2) * k, (py + 11) * k), text, font=font, fill=ink, anchor="mm")
+        spots.append((px, py, px + wide, py + 22, number))
+        px += wide + 6
+    return image.resize((width, height), Image.LANCZOS), spots
+
+
+def thumb(path, w, h):
+    """Миниатюра результата студии со скруглёнными углами; для видео — тёмная плитка с треугольником."""
+    from PIL import Image, ImageDraw, ImageOps
+
+    k = 2
+    if path.suffix.lower() in IMAGES:
+        with Image.open(path) as picture:
+            picture.draft("RGB", (w * 2, h * 2))
+            picture = ImageOps.fit(picture.convert("RGB"), (w, h), method=Image.Resampling.LANCZOS)
+    else:
+        picture = Image.new("RGB", (w, h), (16, 13, 10))
+        pen = ImageDraw.Draw(picture)
+        pen.polygon([(w / 2 - 9, h / 2 - 12), (w / 2 + 12, h / 2), (w / 2 - 9, h / 2 + 12)], fill=(232, 139, 45))
+    mask = Image.new("L", (w * k, h * k), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w * k - 1, h * k - 1], radius=9 * k, fill=255)
+    picture = picture.convert("RGBA")
+    picture.putalpha(mask.resize((w, h), Image.LANCZOS))
+    return picture
+
+
+# ---- сведения для окон ----------------------------------------------------------------------------------------
+
+def project_state():
+    """Открытый проект, его числа и файлы — то же, что отвечают команды «Проект» и «Файлы проекта»."""
+    try:
+        import jarvis_projects as projects
+
+        name = projects.active()
+        state = {"name": name, "names": projects.names()[:12], "goal": "", "settings": 0, "notes": 0, "files": None}
+        if name:
+            data = projects.load(name)
+            state.update(goal=data["goal"], settings=len(data["settings"]), notes=len(data["notes"]))
+    except Exception:
+        return None
+    try:
+        import jarvis_pfiles as files
+
+        state["files"] = [(item["name"], files.kind(item["name"]), item["size"], bool(item["chars"])) for item in files.entries(name)] if name else []
+    except Exception:
+        state["files"] = None
+    return state
+
+
+def studio_list(count):
+    """Последние картинки и видео папки «Студия»: (путь, время изменения, размер)."""
+    try:
+        found = []
+        for path in STUDIO.iterdir():
+            if path.suffix.lower() in IMAGES | FILM and path.is_file():
+                stat = path.stat()
+                found.append((path, stat.st_mtime, stat.st_size))
+    except OSError:
+        return []
+    return sorted(found, key=lambda item: item[1], reverse=True)[:count]
+
+
+# ---- вид ------------------------------------------------------------------------------------------------------
+
+class View:
+    def __init__(self, app, pack):
+        from tkinter import font as fonts
+
+        self.app, self.root, self.canvas, self.scene, self.panes, self.pack = app, app.root, app.canvas, app.scene, app.panes, pack
+        self.panel, self.field, self.row = app.history.frame.master, app.entry.frame, app.button.master
+        self.on, self.faults, self.round = False, 0, 0
+        self.size, self.lay, self.photo, self.photo_size, self.job, self.resized, self.failed = None, None, None, None, None, 0.0, 0
+        self.core_photo, self.index, self.core_size, self.power, self.small = None, -1, None, 0.2, None
+        self.back, self.ground, self.stale = None, None, False
+        saved = load()
+        self.open, self.offsets, self.order_z = list(saved["open"]), dict(saved["at"]), list(WINDOWS)
+        self.spots, self.dock_spots, self.sigs, self.dirty = {key: [] for key in WINDOWS}, [], {}, set(WINDOWS) | {"dock", "top"}
+        self.hover, self.drag, self.pressed, self.slow_at, self.note_text, self.note_until = None, None, None, 0.0, "", 0.0
+        self.tip, self.waiting, self.pointer = "", 0, (0, 0)
+        self.images, self.plates, self.thumbs, self.studio, self.studio_job, self.studio_at = {}, {}, {}, [], None, 0.0
+        self.state, self.state_at, self.meters = None, 0.0, {}
+        self.done, self.order, self.grown, self.previous = [], [], None, None
+        known = set(fonts.families(self.root))
+        pick = lambda *names: next((name for name in names if name in known), "Segoe UI")
+        light, text, bold = pick("Bahnschrift Light", "Segoe UI Light"), pick("Bahnschrift", "Segoe UI"), pick("Bahnschrift SemiBold", "Segoe UI Semibold")
+        make = lambda family, size: fonts.Font(root=self.root, family=family, size=-size)
+        self.f = {"title": make(bold, 12), "bold": make(bold, 12), "text": make(text, 12), "small": make(text, 11), "tiny": make(text, 10), "clock": make(light, 26),
+                  "big": make(light, 40), "status": make(bold, 11)}
+        self.bar = tk.Canvas(self.panel, bg=GLASS, highlightthickness=0, bd=0, cursor="arrow")
+        self.bar_photo, self.bar_spots, self.bar_key, self.bar_over, self.focus, self.rows = None, [], None, None, False, 1
+        self.bar.bind("<Motion>", lambda event: self.bar_hover(self.bar_at(event)))
+        self.bar.bind("<Leave>", lambda event: self.bar_hover(None))
+        self.bar.bind("<Button-1>", self.bar_press)
+        self.bar.bind("<Configure>", lambda event: self.bar_draw())
+        app.entry.bind("<FocusIn>", lambda event: self.focused(True), add="+")
+        app.entry.bind("<FocusOut>", lambda event: self.focused(False), add="+")
+        canvas = self.canvas
+        canvas.bind("<Motion>", self.motion, add="+")
+        canvas.bind("<Leave>", self.leave, add="+")
+        canvas.bind("<ButtonPress-1>", self.press, add="+")
+        canvas.bind("<B1-Motion>", self.pull, add="+")
+        canvas.bind("<ButtonRelease-1>", self.release, add="+")
+        self.buttons()
+
+    # ---- прежние кнопки ---------------------------------------------------------------------------------------
+
+    def buttons(self):
+        """Находит прежние кнопки нижней панели: новые значки нажимают именно их."""
+        second = getattr(self.app, "second_task", None)
+        self.plus = getattr(second, "plus", None)
+        named = lambda word: next((w for w in self.row.winfo_children() if isinstance(w, tk.Button) and str(w.cget("text")).strip().upper() == word), None)
+        self.send, self.attach = named("ОТПРАВИТЬ"), named("ФАЙЛ")
+        skip = {self.plus, self.send, self.attach, self.app.button}
+        self.toggles = [w for w in self.row.pack_slaves() if isinstance(w, tk.Button) and w not in skip]
+
+    def pills(self):
+        out = []
+        for button in self.toggles:
+            try:
+                text = " ".join(str(button.cget("text")).upper().replace(":", " ·").split())
+                dead = str(button.cget("state")) == "disabled"
+            except tk.TclError:
+                continue
+            out.append((text[:30], "dead" if dead else "on" if text.endswith(" ВКЛ") else "off" if text.endswith(" ВЫКЛ") else "plain"))
+        return out
+
+    def push(self, key):
+        """Нажимает прежнюю кнопку — со всеми её проверками."""
+        try:
+            if key == "plus" and self.plus is not None:
+                self.plus.invoke()
+            elif key == "mic":
+                self.app.button.invoke()
+            elif key == "attach" and self.attach is not None:
+                self.attach.invoke()
+            elif key == "send":
+                self.send.invoke() if self.send is not None else self.app.submit_text()
+            elif isinstance(key, int) and key < len(self.toggles):
+                self.toggles[key].invoke()
+        except Exception as error:
+            print("Dock:", type(error).__name__, error)
+        self.bar_draw()
+
+    def say(self, text, send=True):
+        """Команда владельца: вписывается в поле и уходит прежним путём. Набранный текст не стирается."""
+        entry = self.app.entry
+        try:
+            if entry.get("1.0", "end-1c").strip():
+                self.note("В ПОЛЕ УЖЕ ЕСТЬ ТЕКСТ — ОТПРАВЬТЕ ИЛИ СОТРИТЕ ЕГО")
+                entry.focus_set()
+                return
+            entry.delete("1.0", "end")
+            entry.insert("1.0", text)
+            entry.mark_set("insert", "end-1c")
+            if "chat" not in self.open:
+                self.toggle("chat")
+            if send:
+                self.app.submit_text()
+            else:
+                entry.focus_set()
+        except Exception as error:
+            print("Dock:", type(error).__name__, error)
+
+    def note(self, text, seconds=4.0):
+        self.note_text, self.note_until = text, time.monotonic() + seconds
+        self.dirty.add("top")
+
+    # ---- строка ввода -----------------------------------------------------------------------------------------
+
+    def bar_at(self, event):
+        return next((key for x0, y0, x1, y1, key in self.bar_spots if x0 <= event.x <= x1 and y0 <= event.y <= y1), None)
+
+    def bar_hover(self, key):
+        if key != self.bar_over:
+            self.bar_over = key
+            self.bar.configure(cursor="hand2" if key is not None else "arrow")
+            self.bar_draw()
+
+    def bar_press(self, event):
+        key = self.bar_at(event)
+        if key is not None:
+            self.push(key)
+        else:
+            self.app.entry.focus_set()
+
+    def focused(self, value):
+        self.focus = value
+        if self.on:
+            self.bar_draw()
+
+    def bar_place(self):
+        """Ставит полосу ввода вокруг поля: само поле остаётся в панели на прежнем месте (к нему привязаны вложения)."""
+        below = 10 + self.rows * 30
+        self.field.pack_configure(padx=(6 + PL, 6 + PR), pady=(PT + 2, below))
+        self.bar.place(in_=self.field, x=-PL, y=-PT, relwidth=1.0, width=PL + PR, relheight=1.0, height=PT + below - 2)
+        self.bar.tk.call("lower", self.bar._w, self.field._w)
+
+    def bar_draw(self):
+        if not self.on:
+            return
+        try:
+            from PIL import ImageTk
+
+            width, height = self.bar.winfo_width(), self.bar.winfo_height()
+            if width < 120 or height < 40:
+                return
+            pills = self.pills()
+            rows = pills_rows(width, pills)
+            if rows != self.rows:
+                self.rows = rows
+                self.bar_place()
+                return
+            box = self.field.winfo_height() + 2 * PT - 2
+            key = (width, height, box, tuple(pills), self.bar_over, self.focus, self.app.mode == "listening")
+            if key == self.bar_key:
+                return
+            if self.small is None:
+                from PIL import Image
+
+                self.small = self.pack.over(0, Image.new("RGB", (self.pack.size, self.pack.size), (8, 9, 12)))
+            image, self.bar_spots = bar_art(width, height, box, pills, {"hover": self.bar_over, "focus": self.focus, "mode": self.app.mode}, self.small)
+            self.bar_photo = ImageTk.PhotoImage(image, master=self.bar)
+            self.bar.delete("all")
+            self.bar.create_image(0, 0, image=self.bar_photo, anchor="nw")
+            self.bar_key = key
+        except Exception as error:
+            self.fault(error)
+
+    # ---- включение и возврат ----------------------------------------------------------------------------------
+
+    def set(self, widget, **options):
+        """Меняет настройки вида у прежней детали окна и запоминает прежние — для возврата."""
+        try:
+            old = {name: widget.cget(name) for name in options}
+            widget.configure(**options)
+            self.done.append((widget, old))
+        except tk.TclError:
+            pass
+
+    def apply(self, first=False):
+        if self.on:
+            return
+        app, root, canvas, panel = self.app, self.root, self.canvas, self.panel
+        other = getattr(app, "jarvis_future", None)
+        if other is not None and getattr(other, "on", False):  # два новых вида сразу не живут: «Созвездие» уступает
+            other.undo()
+        self.buttons()
+        self.previous = self.scene.draw
+        self.done, self.grown = [], None
+        if root.state() == "normal" or first:  # окну нужно место: окна и ядро стоят рядом
+            wide, tall = min(1500, root.winfo_screenwidth() - 120), min(900, root.winfo_screenheight() - 140)
+            if first or root.winfo_width() < wide or root.winfo_height() < tall:
+                self.grown = root.minsize()
+                root.minsize(min(1000, wide), min(660, tall))
+                root.geometry(f"{wide}x{tall}+{(root.winfo_screenwidth() - wide) // 2}+{max(0, (root.winfo_screenheight() - tall) // 2 - 24)}")
+        canvas.delete("hud", "hudback", "hudslow", "scene")  # прежний рисунок уступает место; при возврате он рисуется снова сам
+        self.order = [(widget, widget.pack_info()) for widget in panel.pack_slaves()]
+        self.panes.forget(panel)
+        canvas.create_window(0, 0, window=panel, anchor="nw", width=300, height=300, tags=("dpanel", "dw_chat"))
+        panel.lift()
+        for widget, _ in self.order:  # строка состояния и ряд прежних кнопок прячутся; сами кнопки живы
+            if widget is self.row or (isinstance(widget, tk.Label) and str(widget.cget("textvariable")) == str(app.status)):
+                widget.pack_forget()
+        self.set(panel, bg=GLASS, highlightthickness=0)
+        self.set(app.history, bg=GLASS, padx=12, pady=8, spacing1=1, spacing3=1)
+        self.set(app.history.frame, bg=GLASS)
+        for child in app.history.frame.winfo_children():
+            if isinstance(child, tk.Canvas):
+                self.set(child, bg=GLASS)
+        self.set(app.entry, bg=FIELD, height=2, padx=4, pady=3, highlightthickness=0, bd=0)
+        self.set(self.field, bg=FIELD)
+        try:
+            app.history.pack_configure(padx=4, pady=(2, 2))
+        except tk.TclError:
+            pass
+        app.history.see("end")
+        self.on, self.faults, self.size, self.photo_size, self.job, self.bar_key = True, 0, None, None, None, None
+        self.index, self.core_size, self.sigs, self.dirty = -1, None, {}, set(WINDOWS) | {"dock", "top"}
+        self.back = self.ground = None
+        self.bar_place()
+        self.scene.draw = self.draw
+        self.tick()
+
+    def undo(self):
+        """Возвращает прежний вид окна целиком."""
+        if not self.on:
+            return
+        self.on = False
+        app, canvas, panel = self.app, self.canvas, self.panel
+        if self.scene.draw == self.draw:
+            self.scene.draw = self.previous
+        self.scene.canvas = canvas
+        self.scene.background_size = None
+        try:
+            canvas.delete("dbg", "dcore", "dring", "dstat", "dtop", "ddock", "dtip", "dpanel", *(f"dw_{key}" for key in WINDOWS))
+            canvas.configure(cursor="")
+            self.bar.place_forget()
+            self.panes.add(panel, minsize=300, stretch="always")
+            for widget, _ in self.order:
+                widget.pack_forget()
+            for widget, info in self.order:
+                widget.pack(**info)
+            for widget, old in reversed(self.done):
+                try:
+                    widget.configure(**old)
+                except tk.TclError:
+                    pass
+            if self.grown is not None and self.root.state() == "normal":
+                self.root.minsize(*self.grown)
+                self.root.geometry(f"{min(1060, self.root.winfo_screenwidth() - 80)}x{min(820, self.root.winfo_screenheight() - 100)}")
+        except Exception as error:
+            print("Dock:", type(error).__name__, error)
+        self.photo = self.core_photo = self.back = self.ground = None
+        self.images.clear()
+        self.plates.clear()
+
+    def switch(self, on):
+        try:
+            self.apply() if on else self.undo()
+        except Exception as error:
+            print("Dock:", type(error).__name__, error)
+            self.on = True
+            self.undo()
+
+    def fault(self, error):
+        self.faults += 1
+        print("Dock:", type(error).__name__, error)
+        if self.faults > 5:
+            self.undo()
+
+    def tick(self, turn=None):
+        """Раз в пятую долю секунды: строка ввода и оформление новых деталей панели (строка вложений)."""
+        if turn is None:
+            turn = self.round = self.round + 1
+        if not self.on or turn != self.round or self.app.stop_event.is_set():
+            return
+        try:
+            self.bar_draw()
+            room = max(140, self.rect("chat")[2] - 190) if self.lay else 300
+            for child in self.panel.winfo_children():
+                if not isinstance(child, tk.Frame) or child in (self.field, self.row, self.app.history.frame):
+                    continue
+                parts = child.winfo_children()
+                if not getattr(child, "jarvis_dock", False):
+                    child.jarvis_dock = True
+                    self.set(child, bg=GLASS)
+                    for part in parts:
+                        if isinstance(part, tk.Label):
+                            self.set(part, bg=GLASS, wraplength=room, justify="left")
+                        elif isinstance(part, tk.Button):
+                            self.set(part, bg="#17120b", fg=WARM, activebackground="#2a1c0c", activeforeground="#ffffff")
+                            if parts and parts[0] is not part and parts[0].winfo_manager() == "pack":
+                                part.pack_configure(before=parts[0])
+                for part in parts:
+                    if isinstance(part, tk.Label) and str(part.cget("wraplength")) != str(room):
+                        part.configure(wraplength=room)
+            self.root.after(200, lambda: self.tick(turn))
+        except tk.TclError:
+            pass
+
+    # ---- окна -------------------------------------------------------------------------------------------------
+
+    def rect(self, key):
+        """Место окна сейчас: место по умолчанию плюс сдвиг владельца, но так, чтобы заголовок оставался в окне."""
+        x, y, w, h = self.lay.rects[key]
+        dx, dy = self.offsets.get(key, (0, 0))
+        x = max(60 - w, min(self.lay.w - 60, x + dx))
+        y = max(50, min(self.lay.low - h if key == "chat" else self.lay.h - 46, y + dy))  # чат не закрывает док
+        return int(x), int(y), int(w), int(h)
+
+    def remember(self):
+        save({"on": True, "open": [key for key in WINDOWS if key in self.open], "at": {key: list(pair) for key, pair in self.offsets.items() if tuple(pair) != (0, 0)}})
+
+    def toggle(self, key):
+        if key in self.open:
+            self.open.remove(key)
+        else:
+            self.open.append(key)
+            self.raise_(key)
+        self.dirty |= {key, "dock"}
+        self.remember()
+
+    def raise_(self, key):
+        if self.order_z[-1] != key:
+            self.order_z.remove(key)
+            self.order_z.append(key)
+            self.dirty |= set(self.order_z[-2:])
+
+    def stack(self):
+        """Окна снизу вверх. Чат всегда сверху: его переписка — настоящая деталь окна, она рисуется поверх холста."""
+        return [key for key in self.order_z if key != "chat"] + ["chat"]
+
+    def photo_of(self, name, build):
+        """Картинка для холста: строится один раз и хранится, пока вид включён."""
+        from PIL import ImageTk
+
+        if name not in self.images:
+            if len(self.images) > 260:
+                self.images.clear()
+                self.dirty |= set(WINDOWS)
+            self.images[name] = ImageTk.PhotoImage(build(), master=self.canvas)
+        return self.images[name]
+
+    def fit(self, text, font, room):
+        text = str(text)
+        if font.measure(text) <= room:
+            return text
+        while len(text) > 1 and font.measure(text + "…") > room:
+            text = text[:-1]
+        return text.rstrip() + "…"
+
+    def spot(self, key, x0, y0, x1, y1, name, action, tip=""):
+        self.spots[key].append((x0, y0, x1, y1, f"{key}:{name}", action, tip))
+        return self.hover == f"{key}:{name}"
+
+    def pill(self, key, x, y, text, action, kind="plain", tip=""):
+        """Кнопка в окне. Возвращает её ширину."""
+        c, tag, font = self.canvas, f"dw_{key}", self.f["status"]
+        w, h = font.measure(text) + 26, 28
+        hot = self.spot(key, x, y, x + w, y + h, text, action, tip)
+        c.create_image(x, y, image=self.photo_of(("pill", w, h, kind, hot), lambda: capsule(w, h, kind, hot)), anchor="nw", tags=tag)
+        c.create_text(x + w / 2, y + h / 2, text=text, fill="#17100a" if kind == "main" else "#ffffff" if hot else "#ecd3a4", font=font, tags=tag)
+        return w
+
+    def draw_window(self, key):
+        c, tag = self.canvas, f"dw_{key}"
+        for item in c.find_withtag(tag):
+            if c.type(item) != "window":
+                c.delete(item)
+        self.spots[key] = []
+        if key not in self.open:
+            if key == "chat":
+                c.itemconfigure("dpanel", state="hidden")
+            return
+        x, y, w, h = self.rect(key)
+        front = self.order_z[-1] == key
+        c.create_image(x, y, image=self.photo_of(("plate", w, h, front), lambda: plate(w, h, front)), anchor="nw", tags=tag)
+        c.create_text(x + 18, y + TH / 2 + 1, text=TITLES[key], anchor="w", fill="#ffcb82", font=self.f["title"], tags=tag)
+        hot = self.spot(key, x + w - 38, y + 6, x + w - 10, y + TH - 6, "hide", lambda: self.toggle(key), "СВЕРНУТЬ В ДОК")
+        c.create_image(x + w - 24, y + TH / 2, image=self.photo_of(("hide", hot), lambda: badge("hide", 18, rgb("#ffe2a2" if hot else "#a38050", 255))), tags=tag)
+        getattr(self, "fill_" + key)(x, y, w, h, tag)
+        if key == "chat":
+            c.itemconfigure("dpanel", state="normal", width=w - 12, height=h - TH - 8)
+            c.coords("dpanel", x + 6, y + TH + 2)
+
+    def fill_chat(self, x, y, w, h, tag):
+        c, state = self.canvas, self.state or {}
+        left = x + 18 + self.f["title"].measure(TITLES["chat"]) + 14
+        if state.get("name"):
+            c.create_text(left, y + TH / 2 + 1, text=self.fit("ПРОЕКТ · " + str(state["name"]).upper(), self.f["tiny"], w * 0.4), anchor="w", fill=SOFT, font=self.f["tiny"], tags=tag)
+        c.create_text(x + w - 46, y + TH / 2 + 1, text="", anchor="e", fill=SOFT, font=self.f["tiny"], tags=(tag, "dchat_status"))
+
+    def fill_project(self, x, y, w, h, tag):
+        c, state, f = self.canvas, self.state, self.f
+        left, right, top, low = x + 18, x + w - 18, y + TH + 14, y + h - 16
+        if state is None:
+            c.create_text(left, top + 8, text="Проекты сейчас недоступны.", anchor="w", fill=SOFT, font=f["text"], tags=tag)
+            return
+        name = state["name"]
+        if not name:
+            c.create_text(left, top + 6, text="Проект не открыт", anchor="w", fill=HOT, font=f["bold"], tags=tag)
+            c.create_text(left, top + 28, text=self.fit("Проект — дело со своими настройками, памятью и файлами.", f["small"], right - left), anchor="w", fill=SOFT, font=f["small"], tags=tag)
+            row = top + 52
+            for other in state["names"]:
+                if row + 36 > low - 40:
+                    break
+                hot = self.spot("project", left, row, right, row + 34, "open:" + other, lambda other=other: self.say(f"Открой проект {other}"), "ОТКРЫТЬ ПРОЕКТ")
+                wide = right - left
+                c.create_image(left, row, image=self.photo_of(("tile", wide, 34, hot), lambda: capsule(wide, 34, "tile", hot)), anchor="nw", tags=tag)
+                c.create_image(left + 20, row + 17, image=self.photo_of(("kind", "project", hot), lambda: badge("project", 18, rgb("#ffe2a2" if hot else "#e6ba7d", 255))), tags=tag)
+                c.create_text(left + 40, row + 17, text=self.fit(other, f["text"], wide - 56), anchor="w", fill="#ffffff" if hot else "#ecd3a4", font=f["text"], tags=tag)
+                row += 40
+            if not state["names"]:
+                c.create_text(left, row + 4, text="Проектов пока нет.", anchor="w", fill=SOFT, font=f["small"], tags=tag)
+            self.pill("project", left, low - 28, "НОВЫЙ ПРОЕКТ", lambda: self.say("Новый проект: ", send=False), "main", "ВПИШЕТ НАЧАЛО КОМАНДЫ — ДОПИШИТЕ НАЗВАНИЕ")
+            return
+        files = state["files"]
+        c.create_text(left, top + 6, text=self.fit(name, f["bold"], right - left - 86), anchor="w", fill=HOT, font=f["bold"], tags=tag)
+        hot = self.spot("project", right - 74, top - 6, right, top + 18, "close", lambda: self.say("Закрой проект"), "ВЫЙТИ ИЗ ПРОЕКТА")
+        c.create_text(right, top + 6, text="ЗАКРЫТЬ", anchor="e", fill="#ffffff" if hot else SOFT, font=f["tiny"], tags=tag)
+        c.create_text(left, top + 28, text=self.fit(state["goal"] or "Цель не задана — «Цель проекта: …»", f["small"], right - left), anchor="w", fill=WARM if state["goal"] else SOFT, font=f["small"], tags=tag)
+        count = len(files) if files is not None else 0
+        numbers = f"НАСТРОЕК {state['settings']}  ·  ЗАМЕТОК {state['notes']}" + (f"  ·  ФАЙЛОВ {count}" if files is not None else "")
+        hot = self.spot("project", left, top + 40, left + f["tiny"].measure(numbers), top + 58, "status", lambda: self.say("Проект"), "ЧТО В ПРОЕКТЕ")
+        c.create_text(left, top + 49, text=numbers, anchor="w", fill="#ffffff" if hot else SOFT, font=f["tiny"], tags=tag)
+        grid, floor = top + 68, low - 38
+        if files is None:
+            c.create_text(left, grid + 10, text="Файлы проекта недоступны.", anchor="w", fill=SOFT, font=f["small"], tags=tag)
+        elif not files:
+            tall = max(40, min(96, floor - grid - 6))
+            c.create_image(left, grid, image=self.photo_of(("ghost", right - left, tall), lambda: capsule(right - left, tall, "ghost")), anchor="nw", tags=tag)
+            c.create_text((left + right) / 2, grid + tall / 2 - 9, text="Файлов пока нет", fill=WARM, font=f["text"], tags=tag)
+            c.create_text((left + right) / 2, grid + tall / 2 + 10, text=self.fit("«Загрузить» — и я буду опираться на них", f["small"], right - left - 16), fill=SOFT, font=f["small"], tags=tag)
+        else:
+            columns = 2 if right - left >= 330 else 1
+            wide, tall, gap = int((right - left - 8 * (columns - 1)) / columns), 46, 8
+            rows = max(1, int((floor - grid + gap) // (tall + gap)))
+            room = rows * columns
+            shown = files if len(files) <= room else files[:room - 1]
+            for number, (title, kind, size, read) in enumerate(shown):
+                tx, ty = left + (number % columns) * (wide + 8), grid + (number // columns) * (tall + gap)
+                hot = self.spot("project", tx, ty, tx + wide, ty + tall, f"file:{number}", lambda number=number: self.say(f"Открой файл проекта {number + 1}"), "ОТКРЫТЬ ФАЙЛ")
+                c.create_image(tx, ty, image=self.photo_of(("tile", wide, tall, hot), lambda: capsule(wide, tall, "tile", hot)), anchor="nw", tags=tag)
+                c.create_image(tx + 22, ty + tall / 2, image=self.photo_of(("kind", kind, hot), lambda: badge(kind, 22, rgb("#ffe2a2" if hot else "#e6ba7d", 255))), tags=tag)
+                c.create_text(tx + 42, ty + 15, text=self.fit(title, f["text"], wide - 54), anchor="w", fill="#ffffff" if hot else "#ecd3a4", font=f["text"], tags=tag)
+                c.create_text(tx + 42, ty + 32, text=self.fit(f"{kind} · {human(size)}" if read else f"не прочитан · {human(size)}", f["tiny"], wide - 54), anchor="w", fill=SOFT if read else BRIGHT, font=f["tiny"], tags=tag)
+            if len(files) > len(shown):
+                number = len(shown)
+                tx, ty = left + (number % columns) * (wide + 8), grid + (number // columns) * (tall + gap)
+                hot = self.spot("project", tx, ty, tx + wide, ty + tall, "more", lambda: self.say("Файлы проекта"), "ВЕСЬ СПИСОК")
+                c.create_image(tx, ty, image=self.photo_of(("tile", wide, tall, hot), lambda: capsule(wide, tall, "tile", hot)), anchor="nw", tags=tag)
+                c.create_text(tx + wide / 2, ty + tall / 2, text=f"+ ЕЩЁ {len(files) - len(shown)}", fill="#ffffff" if hot else WARM, font=f["status"], tags=tag)
+        px, desk = left, getattr(self.app, "jarvis_pfiles", None)
+        if files is not None and desk is not None and self.waiting:
+            px += self.pill("project", px, low - 28, f"ВЛОЖЕНИЯ В ПРОЕКТ · {self.waiting}", lambda: self.say("В проект"), "main", "ПОЛОЖИТЬ ПРИКРЕПЛЁННЫЕ ФАЙЛЫ В ПРОЕКТ") + 8
+            px += self.pill("project", px, low - 28, "ЗАГРУЗИТЬ", lambda: self.upload(name), tip="ВЫБРАТЬ ФАЙЛЫ ДЛЯ ПРОЕКТА") + 8
+        elif files is not None and desk is not None:
+            px += self.pill("project", px, low - 28, "ЗАГРУЗИТЬ", lambda: self.upload(name), "main", "ВЫБРАТЬ ФАЙЛЫ ДЛЯ ПРОЕКТА") + 8
+        if files is not None and desk is not None:
+            unread = sum(1 for item in files if not item[3])
+            if unread and px + 110 < right:
+                px += self.pill("project", px, low - 28, f"ИЗУЧИТЬ {unread}", lambda: self.say("Изучи файлы проекта"), tip="ПРОЧИТАТЬ КАРТИНКИ И PDF — СПРОШУ РАЗРЕШЕНИЕ") + 8
+        if px + 100 < right:
+            self.pill("project", px, low - 28, "УЛУЧШИТЬ", lambda: self.say("Улучши проект"), tip="ПРЕДЛОЖУ НОВЫЕ НАСТРОЙКИ ПРОЕКТА")
+
+    def upload(self, name):
+        """Окно выбора файлов для проекта — то же, что по команде «Загрузи в проект»."""
+        desk = getattr(self.app, "jarvis_pfiles", None)
+        try:
+            if desk is not None and not desk.locked():
+                desk.choose(name)
+        except Exception as error:
+            print("Dock:", type(error).__name__, error)
+
+    def fill_studio(self, x, y, w, h, tag):
+        c, f = self.canvas, self.f
+        left, right, top, low = x + 18, x + w - 18, y + TH + 12, y + h - 16
+        columns, wide, tall, rows = self.studio_grid(w, h)
+        shown = self.studio[:rows * columns]
+        if not shown:
+            c.create_text(left, top + 10, text="Здесь появятся картинки и видео студии." if rows else "", anchor="w", fill=SOFT, font=f["small"], tags=tag)
+        for number, (path, moment, _) in enumerate(shown):
+            tx, ty = left + (number % columns) * (wide + 10), top + (number // columns) * (tall + 28)
+            hot = self.spot("studio", tx, ty, tx + wide, ty + tall + 20, f"open:{number}", lambda path=path: self.show(path), ("ОТКРЫТЬ · " + path.stem.upper())[:60])
+            picture = self.thumbs.get((str(path), moment, wide, tall))
+            if picture is not None:
+                c.create_image(tx, ty, image=picture, anchor="nw", tags=tag)
+            else:
+                c.create_image(tx, ty, image=self.photo_of(("tile", wide, tall, False), lambda: capsule(wide, tall, "tile")), anchor="nw", tags=tag)
+            if hot:
+                c.create_image(tx, ty, image=self.photo_of(("ring", wide, tall), lambda: capsule(wide, tall, "ghost")), anchor="nw", tags=tag)
+            stamp = datetime.datetime.fromtimestamp(moment).strftime("%d.%m %H:%M")
+            if wide >= 170:
+                c.create_text(tx + 2, ty + tall + 11, text=self.fit(path.stem, f["tiny"], wide - 78), anchor="w", fill="#ffffff" if hot else WARM, font=f["tiny"], tags=tag)
+                c.create_text(tx + wide - 2, ty + tall + 11, text=stamp, anchor="e", fill=SOFT, font=f["tiny"], tags=tag)
+            else:
+                word = "ВИДЕО" if path.suffix.lower() in FILM else "ФОТО"
+                c.create_text(tx + 2, ty + tall + 11, text=word, anchor="w", fill="#ffffff" if hot else WARM, font=f["tiny"], tags=tag)
+                c.create_text(tx + wide - 2, ty + tall + 11, text=stamp, anchor="e", fill=SOFT, font=f["tiny"], tags=tag)
+        px = left
+        for text, phrase in (("КАРТИНКА", "Нарисуй "), ("ВИДЕО", "Создай видео: "), ("КАРТОЧКА", "Сделай карточку: ")):
+            if px + f["status"].measure(text) + 26 > right:
+                break
+            px += self.pill("studio", px, low - 28, text, lambda phrase=phrase: self.say(phrase, send=False), tip="ВПИШЕТ НАЧАЛО КОМАНДЫ — ДОПИШИТЕ, ЧТО НУЖНО") + 8
+
+    def studio_grid(self, w, h):
+        """Столбцы, размер миниатюры и число строк в окне «Студия»: чтобы поместилось больше результатов, но не мельче 96 точек."""
+        room, tall_room, best = w - 36, h - TH - 12 - 16 - 38 + 10, None
+        for columns in (2, 3, 4, 1):
+            wide = int((room - 10 * (columns - 1)) / columns)
+            tall = int(wide * 9 / 16)
+            rows = max(0, int(tall_room // (tall + 28)))
+            fits = min(len(self.studio) or 6, rows * columns)
+            if wide >= 96 and (best is None or fits > best[0]):
+                best = (fits, columns, wide, tall, rows)
+        return best[1:] if best else (1, max(40, room), int(max(40, room) * 9 / 16), 0)
+
+    def show(self, path):
+        """Открывает результат студии: только картинку или видео и только из папки «Студия»."""
+        try:
+            path = Path(path)
+            if path.parent.resolve() == STUDIO.resolve() and path.suffix.lower() in IMAGES | FILM and path.is_file() and not path.is_symlink():
+                os.startfile(str(path))
+        except Exception as error:
+            print("Dock:", type(error).__name__, error)
+
+    def fill_growth(self, x, y, w, h, tag):
+        c, f, gauges = self.canvas, self.f, self.gauges()
+        left, right, top = x + 18, x + w - 18, y + TH + 12
+        if gauges is None:
+            c.create_text(left, top + 10, text="Числа развития сейчас недоступны.", anchor="w", fill=SOFT, font=f["small"], tags=tag)
+            return
+        growth = gauges.level
+        c.create_text(left, top + 6, text="УРОВЕНЬ", anchor="w", fill=WARM, font=f["status"], tags=tag)
+        c.create_text(left - 2, top + 44, text=str(growth.get("level", 1)), anchor="w", fill=HOT, font=f["big"], tags=tag)
+        part = float(growth.get("part", 0) or 0)
+        note = "ЕСТЬ ПРЕДЛОЖЕНИЯ" if growth.get("waiting") else f"ДО СЛЕДУЮЩЕГО · {round(100 * (1 - part))}%"
+        c.create_text(left, top + 78, text=note, anchor="w", fill=GLOW if growth.get("waiting") else SOFT, font=f["tiny"], tags=tag)
+        cells = 16
+        for cell in range(cells):
+            c.create_rectangle(left + cell * 7, top + 90, left + cell * 7 + 5, top + 93, fill=mix("#8a5320", GLOW, cell / cells) if cell < round(part * cells) else "#2a1e10", outline="", tags=tag)
+        rows = [(str(title), value) for title, value in growth.get("rows", [])][:4]
+        column = left + 150
+        for number, (title, value) in enumerate(rows):
+            ry = top + 8 + number * 20
+            c.create_text(column, ry, text=title, anchor="w", fill=SOFT, font=f["tiny"], tags=tag)
+            c.create_text(min(right - 104, column + 130), ry, text=str(value), anchor="e", fill=WARM, font=f["status"], tags=tag)
+        self.pill("growth", right - 96, y + h - 44, "УЛУЧШИСЬ", lambda: self.say("Улучшись", send=False), tip="ВПИШЕТ КОМАНДУ В ПОЛЕ")
+
+    def fill_computer(self, x, y, w, h, tag):
+        c, f, gauges = self.canvas, self.f, self.gauges()
+        left, right, top = x + 18, x + w - 18, y + TH + 12
+        if gauges is None:
+            c.create_text(left, top + 10, text="Показатели компьютера сейчас недоступны.", anchor="w", fill=SOFT, font=f["small"], tags=tag)
+            return
+        wide = (right - left - 22) / 2
+        for number, (title, value) in enumerate(list(gauges.values.items())[:4]):
+            gx, gy = left + (number % 2) * (wide + 22), top + (number // 2) * 38
+            goal = (value or 0) / 100
+            shown = self.meters[title] = self.meters.get(title, 0.0) + (goal - self.meters.get(title, 0.0)) * 0.5
+            hot = goal > 0.9
+            label = f"{title} · {gauges.heat}°C" if title == "ВИДЕОКАРТА" and gauges.heat else title
+            c.create_text(gx, gy + 6, text=label, anchor="w", fill=SOFT, font=f["tiny"], tags=tag)
+            c.create_text(gx + wide, gy + 6, text="—" if value is None else f"{round(shown * 100)} %", anchor="e", fill=RED if hot else WARM, font=f["status"], tags=tag)
+            cells = max(10, int(wide // 8))
+            step = wide / cells
+            for cell in range(cells):
+                lit = value is not None and cell < round(shown * cells)
+                c.create_rectangle(gx + cell * step, gy + 18, gx + (cell + 1) * step - 2, gy + 21, fill=mix("#8a5320", RED if hot else GLOW, cell / cells) if lit else "#241a0e", outline="", tags=tag)
+
+    def gauges(self):
+        return getattr(getattr(self.scene, "jarvis_hud", None), "gauges", None)
+
+    # ---- мышь -------------------------------------------------------------------------------------------------
+
+    def under(self, x, y):
+        """Что под мышью: ('spot', место), ('title', окно), ('body', окно), ('core', None) или None."""
+        dx, dy = self.lay.dock[0], self.lay.dock[1]
+        for x0, y0, x1, y1, key in self.dock_spots:
+            if x0 + dx <= x <= x1 + dx and y0 + dy <= y <= y1 + dy:
+                return "spot", (x0, y0, x1, y1, "dock:" + key, (lambda key=key: self.push("plus") if key == "plus" else self.toggle(key)), TIPS[key])
+        for key in self.stack()[::-1]:
+            if key not in self.open:
+                continue
+            wx, wy, ww, wh = self.rect(key)
+            if wx <= x <= wx + ww and wy <= y <= wy + wh:
+                for spot in self.spots[key]:
+                    if spot[0] <= x <= spot[2] and spot[1] <= y <= spot[3]:
+                        return "spot", spot
+                return ("title" if y <= wy + TH else "body"), key
+        if math.hypot(x - self.lay.cx, y - self.lay.cy) < self.lay.core * 0.29:
+            return "core", None
+        return None
+
+    def motion(self, event):
+        if not self.on or self.lay is None or self.drag:
+            return
+        self.pointer = (event.x, event.y)
+        found = self.under(event.x, event.y)
+        name = found[1][4] if found and found[0] == "spot" else "core" if found and found[0] == "core" else None
+        if name != self.hover:
+            for owner in (self.hover, name):
+                if owner:
+                    self.dirty.add(owner.split(":")[0] if ":" in owner else "top")
+            self.hover = name
+            self.tip = found[1][6] if found and found[0] == "spot" else "ГОВОРИТЬ · ПРОБЕЛ" if name == "core" else ""
+            self.dirty.add("top")
+            self.canvas.configure(cursor="hand2" if name else "fleur" if found and found[0] == "title" else "")
+        elif not name:
+            self.canvas.configure(cursor="fleur" if found and found[0] == "title" else "")
+
+    def leave(self, event):
+        if self.on and self.hover and not self.drag:
+            self.dirty.add(self.hover.split(":")[0] if ":" in self.hover else "top")
+            self.hover, self.tip = None, ""
+            self.dirty.add("top")
+
+    def press(self, event):
+        if not self.on or self.lay is None:
+            return
+        found = self.under(event.x, event.y)
+        self.pressed = self.drag = None
+        if not found:
+            return
+        if found[0] == "spot":
+            self.pressed = found[1]
+        elif found[0] == "core":
+            self.pressed = (0, 0, 0, 0, "core", lambda: self.push("mic"), "")
+        else:
+            self.raise_(found[1])
+            if found[0] == "title":
+                self.drag = [found[1], event.x, event.y, False]
+
+    def pull(self, event):
+        if not self.on or not self.drag:
+            return
+        key, x, y, _ = self.drag
+        dx, dy = event.x - x, event.y - y
+        if not dx and not dy:
+            return
+        before = self.rect(key)
+        pair = self.offsets.get(key, (0, 0))
+        self.offsets[key] = [pair[0] + dx, pair[1] + dy]
+        after = self.rect(key)
+        base = self.lay.rects[key]
+        self.offsets[key] = [after[0] - base[0], after[1] - base[1]]  # сдвиг — только на то, что окно прошло на самом деле
+        self.canvas.move(f"dw_{key}", after[0] - before[0], after[1] - before[1])
+        self.drag = [key, event.x, event.y, True]
+
+    def release(self, event):
+        if not self.on:
+            return
+        drag, pressed, self.drag, self.pressed = self.drag, self.pressed, None, None
+        if drag and drag[3]:
+            self.dirty.add(drag[0])
+            self.remember()
+        elif pressed:
+            found = self.under(event.x, event.y) if self.lay is not None else None
+            same = pressed[4] == "core" and found and found[0] == "core" or found and found[0] == "spot" and found[1][4] == pressed[4]
+            if same:
+                try:
+                    pressed[5]()
+                except Exception as error:
+                    print("Dock:", type(error).__name__, error)
+
+    # ---- рисование --------------------------------------------------------------------------------------------
+
+    def relayout(self, w, h):
+        c = self.canvas
+        self.size, self.lay = (w, h), Lay(w, h, self.pack.size)
+        self.resized, self.stale, self.ground, self.dirty = time.monotonic(), True, None, set(WINDOWS) | {"dock", "top"}
+        c.delete("dring")
+        cx, cy, core = self.lay.cx, self.lay.cy, self.lay.core
+        for number, part in enumerate((0.452, 0.452, 0.478)):
+            rr = core * part
+            c.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=number * 180, extent=38 if number < 2 else 24, style="arc", outline=FAINT, width=2 if number < 2 else 1, tags="dring")
+
+    def picture(self):
+        """Неподвижная картинка вида готовится в стороне от окна и ставится, когда готова."""
+        from PIL import ImageTk
+
+        job, lay, canvas = self.job, self.lay, self.canvas
+        size = (lay.w, lay.h)
+        if job is not None and job.get("done"):
+            self.job = None
+            if job.get("image") is None:
+                self.failed += 1
+                if self.failed > 2:
+                    raise RuntimeError("картинка вида не собралась")
+            elif job["size"] == size:
+                self.photo, self.photo_size = ImageTk.PhotoImage(job["image"], master=canvas), size
+                self.back, self.ground = job["image"], None
+                canvas.delete("dbg")
+                canvas.create_image(0, 0, image=self.photo, anchor="nw", tags="dbg")
+                canvas.tag_lower("dbg")
+        elif job is None and self.photo_size != size and (self.photo is None or time.monotonic() - self.resized > 0.25):
+            job = self.job = {"size": size, "done": False, "image": None}
+            source = getattr(self.scene, "background_source", None)
+
+            def work():
+                try:
+                    job["image"] = backdrop(source, lay)
+                except Exception as error:
+                    print("Dock:", type(error).__name__, error)
+                job["done"] = True
+
+            threading.Thread(target=work, daemon=True).start()
+
+    def cut(self):
+        """Кусок фона под ядром: на него кладутся кадры."""
+        from PIL import Image
+
+        lay = self.lay
+        x, y = int(lay.cx - lay.core / 2), int(lay.cy - lay.core / 2)
+        if self.back is not None:
+            return self.back.crop((x, y, x + lay.core, y + lay.core))
+        return Image.new("RGB", (lay.core, lay.core), rgb(NIGHT))
+
+    def draw(self, t, mode, enabled=True):
+        if not self.on:
+            return self.previous(t, mode, enabled)
+        try:
+            if self.canvas.winfo_viewable():  # окно спрятано — рисовать незачем
+                self.paint(t, mode, enabled)
+        except Exception as error:
+            self.fault(error)
+
+    def paint(self, t, mode, enabled):
+        from PIL import ImageTk
+
+        c = self.canvas
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 200 or h < 200:
+            return
+        if (w, h) != self.size:
+            self.relayout(w, h)
+        self.picture()
+        lay, now = self.lay, time.monotonic()
+        number = int(now * self.pack.fps) % self.pack.count
+        if number != self.index or self.ground is None:
+            if self.ground is None:
+                self.ground = self.cut()
+            photo = ImageTk.PhotoImage(self.pack.over(number, self.ground), master=c)
+            x, y = int(lay.cx - lay.core / 2), int(lay.cy - lay.core / 2)
+            if c.find_withtag("dcore"):
+                c.itemconfigure("dcore", image=photo)
+                c.coords("dcore", x, y)
+            else:
+                c.create_image(x, y, image=photo, anchor="nw", tags="dcore")
+                c.tag_lower("dcore")
+                c.tag_lower("dbg")
+                c.tag_raise("dring", "dcore")
+            self.core_photo, self.index, self.core_size = photo, number, lay.core
+        self.power += ({"idle": 0.15, "listening": 0.6, "thinking": 1.0, "speaking": 0.8}.get(mode, 0.15) - self.power) * 0.1
+        tint = COOL if mode == "listening" else GLOW
+        beat = 0.5 + 0.5 * math.sin(now * (6 if mode == "speaking" else 3))
+        rings = c.find_withtag("dring")
+        for index, item in enumerate(rings):
+            turn = (now * (14 + 70 * self.power) * (1 if index < 2 else -0.6) + index * 180) % 360
+            c.itemconfigure(item, start=turn, outline=mix("#2a1c0c", tint, 0.25 + 0.75 * self.power * (0.6 + 0.4 * beat)))
+        if self.dirty or now - self.slow_at > 0.25:
+            self.slow_at = now
+            self.slow(mode, enabled)
+
+    def slow(self, mode, enabled):
+        """Окна, надписи и док: перерисовывается только то, что изменилось."""
+        c, lay, f, app, now = self.canvas, self.lay, self.f, self.app, time.monotonic()
+        if self.stale:
+            if now - self.resized < 0.2:
+                return
+            self.stale, self.sigs, self.dirty = False, {}, set(WINDOWS) | {"dock", "top"}
+            self.images.clear()  # картинки прежнего размера больше не нужны
+        if now - self.state_at > 1.0:
+            self.state_at = now
+            self.state = project_state()
+        if now - self.studio_at > 3.0:
+            self.studio_at = now
+            self.studio = studio_list(6)
+        self.thumbs_job()
+        gauges = self.gauges()
+        if gauges is not None and ("growth" in self.open or "computer" in self.open):
+            gauges.seen = now  # показатели снимаются, только пока на них смотрят
+        desk = getattr(app, "jarvis_pfiles", None)
+        self.waiting = len(getattr(desk, "chosen", None) or ())  # прикреплённые файлы, ждущие отправки
+        hover = lambda key: self.hover if self.hover and self.hover.startswith(key + ":") else None
+        front = self.order_z[-1]
+        sigs = {"chat": ((self.state or {}).get("name"), hover("chat"), front == "chat"),
+                "project": (json.dumps(self.state, ensure_ascii=False, default=str), hover("project"), desk is not None, self.waiting, front == "project"),
+                "studio": (tuple((str(path), moment) for path, moment, _ in self.studio), hover("studio"), len(self.thumbs), front == "studio"),
+                "growth": (json.dumps(gauges.level, ensure_ascii=False, default=str) if gauges is not None else None, hover("growth"), front == "growth"),
+                "computer": (tuple(gauges.values.items()) + (gauges.heat,) if gauges is not None else None, hover("computer"), front == "computer")}
+        drawn = False
+        for key in WINDOWS:
+            sig = (key in self.open, self.rect(key)) + sigs[key]
+            if key in self.dirty or self.sigs.get(key) != sig:
+                self.sigs[key] = sig
+                self.draw_window(key)
+                drawn = True
+        words = " ".join(str(app.status.get()).upper().split())
+        colour = {"listening": COOL, "thinking": GLOW, "speaking": GLOW}.get(mode, SOFT)
+        if "chat" in self.open:
+            room = max(40, self.rect("chat")[2] * 0.42)
+            c.itemconfigure("dchat_status", text=self.fit(words, f["tiny"], room), fill=colour)
+        marks = {}
+        try:
+            sign = str(self.plus.cget("text")).strip() if self.plus is not None else "+"
+            if sign and sign != "+":
+                marks["plus"] = sign[:1]
+        except tk.TclError:
+            pass
+        dock_hover = self.hover[5:] if self.hover and self.hover.startswith("dock:") else None
+        sig = (tuple(self.open), dock_hover, tuple(marks.items()), lay.dock)
+        if "dock" in self.dirty or self.sigs.get("dock") != sig:
+            self.sigs["dock"] = sig
+            image, self.dock_spots = dock_art(lay.dock_w, lay.dock_h, set(self.open), dock_hover, marks)
+            self.images[("dock",)] = __import__("PIL.ImageTk", fromlist=["PhotoImage"]).PhotoImage(image, master=c)
+            c.delete("ddock")
+            c.create_image(lay.dock[0], lay.dock[1], image=self.images[("dock",)], anchor="nw", tags="ddock")
+            drawn = True
+        moment = datetime.datetime.now()
+        note = self.note_text if now < self.note_until else ""
+        tip = self.tip
+        state = self.state or {}
+        sig = (moment.strftime("%H:%M"), words, mode, enabled, note, tip, self.hover, state.get("name"), lay.w, lay.h, int(now * 2) % 2 if mode != "idle" else 0)
+        if "top" in self.dirty or self.sigs.get("top") != sig:
+            self.sigs["top"] = sig
+            c.delete("dtop", "dtip", "dstat")
+            c.create_text(lay.w - lay.m - 2, 7, text=moment.strftime("%H:%M"), anchor="ne", fill="#ffcc85", font=f["clock"], tags="dtop")
+            date = f"{DAYS[moment.weekday()]}, {moment.day} {MONTHS[moment.month - 1]}".upper()
+            c.create_text(lay.w - lay.m - 84, 27, text=date, anchor="e", fill="#b99565", font=f["tiny"], tags="dtop")
+            if note:
+                c.create_text(lay.w / 2, 27, text=self.fit(note, f["tiny"], lay.w * 0.4), fill=GLOW, font=f["tiny"], tags="dtop")
+            item = c.create_text(lay.cx + 7, lay.status, text=self.fit(words, f["status"], max(120, lay.core * 0.9)), fill=colour, font=f["status"], tags="dstat")
+            box = c.bbox(item)  # состояние под ядром; окна, если стоят здесь, его закрывают
+            beat = 0.5 + 0.5 * math.sin(now * (2 if mode == "idle" else 6))
+            c.create_oval(box[0] - 13, lay.status - 3, box[0] - 7, lay.status + 3, fill=mix("#3a2813", colour, 0.35 + 0.65 * beat), outline="", tags="dstat")
+            if tip:
+                px, py = self.pointer
+                dock = self.hover and self.hover.startswith("dock:")
+                tx, ty = (px, lay.dock[1] - 16) if dock else (px, py - 22)
+                wide = f["tiny"].measure(tip) + 20
+                tx = max(wide / 2 + 6, min(lay.w - wide / 2 - 6, tx))
+                ty = max(64, ty)
+                c.create_image(tx, ty, image=self.photo_of(("tip", wide), lambda: capsule(int(wide), 22, "plain", True)), tags="dtip")
+                c.create_text(tx, ty, text=tip, fill="#ffe2a2", font=f["tiny"], tags="dtip")
+            drawn = True
+        if drawn:  # порядок слоёв: окна по очереди, сверху шапка, док и подсказка
+            c.tag_raise("dstat")
+            for key in self.stack():
+                c.tag_raise(f"dw_{key}")
+            c.tag_raise("dtop")
+            c.tag_raise("ddock")
+            c.tag_raise("dtip")
+        self.dirty = set()
+
+    def thumbs_job(self):
+        """Миниатюры студии собираются в стороне; готовые становятся картинками холста здесь."""
+        from PIL import ImageTk
+
+        if "studio" not in self.open or self.lay is None:
+            return
+        x, y, w, h = self.rect("studio")
+        columns, wide, tall, rows = self.studio_grid(w, h)
+        job = self.studio_job
+        if job is not None and job.get("done"):
+            self.studio_job = None
+            for name, picture in job["made"].items():
+                self.thumbs[name] = ImageTk.PhotoImage(picture, master=self.canvas) if picture is not None else self.photo_of(("tile", wide, tall, False), lambda: capsule(wide, tall, "tile"))
+            if len(self.thumbs) > 40:
+                keep = {(str(path), moment, wide, tall) for path, moment, _ in self.studio}
+                self.thumbs = {name: picture for name, picture in self.thumbs.items() if name in keep}
+            return
+        missing = [(path, moment) for path, moment, _ in self.studio if (str(path), moment, wide, tall) not in self.thumbs]
+        if job is None and missing and wide > 40:
+            job = self.studio_job = {"done": False, "made": {}}
+
+            def work():
+                for path, moment in missing:
+                    try:
+                        job["made"][(str(path), moment, wide, tall)] = thumb(path, wide, tall)
+                    except Exception:
+                        job["made"][(str(path), moment, wide, tall)] = None
+                job["done"] = True
+
+            threading.Thread(target=work, daemon=True).start()
+
+
+# ---- подключение ----------------------------------------------------------------------------------------------
+
+def install(app=None, auto=None):
+    """Ставит вид «Док» и команды «Вид Док» / «Созвездие» / «Старый вид». При ошибке остаётся прежний вид окна."""
+    if app is None or getattr(app, "jarvis_dock", None) is not None:
+        return None
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    import PIL.Image  # noqa: F401 — без библиотеки картинок и кадров ядра вид не включается, окно остаётся прежним
+
+    view = app.jarvis_dock = View(app, Pack())
+    if auto is not None and not getattr(auto.handle, "jarvis_dock", False):
+        original = auto.handle
+
+        def handle(text, files=()):
+            clean = " ".join(NAME.sub("", str(text or "").strip()).strip(" \t.!?…").casefold().replace("ё", "е").split()) if isinstance(text, str) else ""
+            if files or not clean:
+                return original(text, files)
+            if ON.match(clean):
+                if view.on:
+                    return "Вид «Док» уже включён. «Созвездие» — прежний новый вид, «Старый вид» — самый первый."
+                state = load()
+                state["on"] = True
+                save(state)
+                app.ui_queue.put(lambda: view.switch(True))
+                return "Включаю вид «Док». Вернуть другой — словами «Созвездие» или «Старый вид»."
+            if view.on and (STARS.match(clean) or OLD.match(clean)):
+                state = load()
+                state["on"] = False
+                save(state)
+                app.ui_queue.put(lambda: view.switch(False))
+                if STARS.match(clean):
+                    return original(text, files)  # дальше вид «Созвездие» включает его собственный модуль
+                try:  # «Старый вид»: чтобы и после перезапуска окно открылось прежним
+                    import jarvis_future
+
+                    jarvis_future.remember(False)
+                except Exception:
+                    pass
+                return "Возвращаю прежний вид окна. Новый — словами «Вид Док», с созвездием — «Созвездие»."
+            return original(text, files)
+
+        handle.__dict__.update(getattr(original, "__dict__", {}))
+        handle.jarvis_dock = True
+        auto.handle = handle
+    if wanted():
+        try:
+            view.apply(first=True)
+        except Exception as error:
+            print("Dock:", type(error).__name__, error)
+            view.on = True  # чтобы возврат прошёл целиком
+            view.undo()
+    return view
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    state = load()
+    print("Вид «Док»:", "включён" if state["on"] else "выключен", "| кадры ядра:", "есть" if PACK.is_file() else "нет — вид не включится", "| выбор хранится в", STORE)
+    print("Открытые окна:", ", ".join(TITLES[key] for key in state["open"]) or "нет")
+    print("Команды владельца в окне JARVIS: «Вид Док», «Созвездие», «Старый вид».")

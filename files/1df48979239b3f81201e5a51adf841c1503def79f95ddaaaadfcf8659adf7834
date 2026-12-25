@@ -1,0 +1,737 @@
+"""Пилот JARVIS: управление компьютером без сбоев и без режима поручения.
+
+Что было не так. 23.12.2026 владелец попросил «попользуйся моим компом 10 секунд, хочу узнать, как это выглядит» и получил
+«Ошибка обработки ответа OpenAI: TimeoutExpired». Причина: старый инструмент «мозга» «список окон» (jarvis_desktop.py) завис
+дольше 12 секунд, и необработанная ошибка оборвала весь ответ. Простых действий «расставь окна», «что грузит компьютер»,
+«не засыпай», «яркость» не было вовсе — только через поручение мышью.
+
+Что добавляет этот модуль (отвечает сама программа, модель не вызывается):
+  показ мыши  — «Попользуйся моим компом 10 секунд», «Покажи, как ты управляешь мышью»: указатель плавно рисует фигуру;
+  окна        — «Хром влево», «Блокнот вправо», «Хром в левую треть», «Блокнот по центру», «Раздели экран: хром и блокнот»;
+  состояние   — «Состояние компьютера», «Что грузит компьютер», «Сколько места на диске», «Сколько работает компьютер»;
+  не спать    — «Не засыпай 2 часа», «Можно спать»;
+  яркость     — «Яркость 60», «Ярче», «Темнее», «Какая яркость» (если монитор принимает команды);
+  цепочка     — «Сверни всё и выключи звук», «Громкость 30, потом пауза» — несколько готовых действий одной фразой;
+  подсказка   — «Пилот».
+«Мозгу» и поручениям дан инструмент pc_more с теми же действиями. Зависший «список окон» больше не обрывает ответ:
+вместо ошибки «мозг» получает список окон другим, быстрым способом.
+
+Безопасность (не ослаблять):
+- только готовые действия из списка ACTIONS: никаких произвольных команд, терминала, реестра, запуска программ;
+- показ мыши только двигает указатель: ни одного нажатия кнопок и клавиш; не дольше 20 секунд; владелец тронул мышь,
+  нажал Pause или Esc — управление сразу отпускается;
+- окна только передвигаются и меняют размер: ничего не закрывается и не завершается;
+- «не засыпай» действует не дольше 8 часов и только пока открыт JARVIS; настройки питания Windows не меняются;
+- яркость меняется только у монитора (команда DDC/CI), в пределах, которые называет сам монитор;
+- в цепочку не попадают действия, о которых JARVIS обязан спросить (выключение, закрытие программ, корзина);
+- состояние компьютера — числа и названия программ; заголовки окон, файлы и содержимое не читаются;
+- в сеть модуль не ходит, на диск ничего не пишет; под замком охраны команды не выполняются (охрана снаружи).
+Подключается из jarvis_attach.install(). Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_pilot.py say "<фраза>"   (как понята; ничего не делает)     py -3 jarvis_pilot.py status
+"""
+import ctypes
+import math
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+HOME = Path.home()
+BRAIN = Path(__file__).resolve().parent
+DEMO_DEFAULT, DEMO_MOST = 10, 20          # секунды показа мыши
+AWAKE_DEFAULT, AWAKE_MOST = 60, 480       # минуты «не засыпай»
+ACTIONS = ["window_place", "windows_split", "status", "keep_awake", "allow_sleep", "brightness_set", "brightness_get", "mouse_demo"]
+PLACES = {"left": (0, 0, 1 / 2, 1), "right": (1 / 2, 0, 1 / 2, 1), "third_left": (0, 0, 1 / 3, 1), "third_center": (1 / 3, 0, 1 / 3, 1),
+          "third_right": (2 / 3, 0, 1 / 3, 1), "center": (0.2, 0.1, 0.6, 0.8), "top": (0, 0, 1, 1 / 2), "bottom": (0, 1 / 2, 1, 1 / 2)}
+PLACE_NAMES = {"left": "в левую половину", "right": "в правую половину", "third_left": "в левую треть", "third_center": "в среднюю треть",
+               "third_right": "в правую треть", "center": "по центру", "top": "в верхнюю половину", "bottom": "в нижнюю половину"}
+WHERE = [("third_left", r"(?:в |на )?левую треть|(?:в |на )?левой трети"),
+         ("third_center", r"(?:в |на )?(?:центральную|среднюю) треть|(?:в |на )?(?:центральной|средней) трети"),
+         ("third_right", r"(?:в |на )?правую треть|(?:в |на )?правой трети"),
+         ("left", r"влево|налево|слева|(?:в |на )?левую (?:половину|сторону|часть)|к левому краю"),
+         ("right", r"вправо|направо|справа|(?:в |на )?правую (?:половину|сторону|часть)|к правому краю"),
+         ("top", r"вверх|наверх|сверху|(?:в |на )?верхнюю (?:половину|часть)"),
+         ("bottom", r"вниз|снизу|(?:в |на )?нижнюю (?:половину|часть)"),
+         ("center", r"по центру|в центр|на середину|посередине|по середине")]
+MOVE = r"(?:(?:поставь|передвинь|перемести|сдвинь|прижми|размести|положи) )?(?:окно )?"
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+HELP = ("Пилот — управление компьютером одной фразой.\n"
+        "— Окна: «Хром влево», «Блокнот вправо», «Хром в левую треть», «Блокнот по центру», «Раздели экран: хром и блокнот».\n"
+        "— Состояние: «Состояние компьютера», «Что грузит компьютер», «Сколько места на диске».\n"
+        "— Сон: «Не засыпай 2 часа», «Можно спать».\n"
+        "— Яркость: «Яркость 60», «Ярче», «Темнее».\n"
+        "— Несколько действий сразу: «Сверни всё и выключи звук», «Громкость 30, потом пауза».\n"
+        "— Показ: «Попользуйся моим компом 10 секунд» — двигаю только указатель, ничего не нажимаю.\n"
+        "— Как раньше: «громче», «тише», «пауза», «сверни всё», «закрой хром», «сделай скриншот», «заблокируй компьютер», "
+        "«выключи компьютер через час». Сложное — «Поручение: …» (мышь и клавиатура с вашим «да»).")
+RULE = """
+
+Пилот. Инструмент pc_more — готовые действия без снимков экрана: window_place (target — окно или программа, where — куда: left, right,
+third_left, third_center, third_right, center, top, bottom), windows_split (target — два или три названия через запятую: окна встанут
+рядом), status (нагрузка процессора, память, диски, самые тяжёлые программы), keep_awake (value — минуты) и allow_sleep, brightness_set
+(value — проценты) и brightness_get, mouse_demo (value — секунды: показать владельцу, как ты двигаешь указатель; ничего не нажимается).
+Просьбу «покажи, как ты управляешь компьютером» выполняй mouse_demo, а не снимками экрана. Если инструмент окон ответил ошибкой или
+note — не повторяй его: бери pc и pc_more. Не говори «сделал», пока инструмент не вернул done.
+"""
+
+u = ctypes.WinDLL("user32", use_last_error=True)
+k = ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
+
+
+class FILETIME(ctypes.Structure):
+    _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
+
+    def value(self):
+        return (self.high << 32) | self.low
+
+
+class MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD), ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+
+class MEMCOUNTERS(ctypes.Structure):
+    _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [(name, ctypes.c_size_t) for name in (
+        "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+        "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+
+
+class PHYSICAL_MONITOR(ctypes.Structure):
+    _fields_ = [("handle", wintypes.HANDLE), ("description", wintypes.WCHAR * 128)]
+
+
+u.MonitorFromWindow.restype = wintypes.HANDLE
+u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+u.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+u.IsIconic.argtypes = u.IsZoomed.argtypes = [wintypes.HWND]
+u.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+u.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+u.GetDesktopWindow.restype = wintypes.HWND
+k.OpenProcess.restype = wintypes.HANDLE
+k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+k.CloseHandle.argtypes = [wintypes.HANDLE]
+k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(FILETIME)] * 4
+k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+k.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(MEMCOUNTERS), wintypes.DWORD]
+k.K32EnumProcesses.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+k.GetSystemTimes.argtypes = [ctypes.POINTER(FILETIME)] * 3
+k.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+k.GetTickCount64.restype = ctypes.c_ulonglong
+k.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+k.SetThreadExecutionState.restype = wintypes.DWORD
+k.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+
+
+def system():
+    """Прежний модуль готовых действий (окна, звук, питание) — его функции используются, сам он не меняется."""
+    import jarvis_system
+    return jarvis_system
+
+
+def clean(text):
+    line = " ".join(NAME.sub("", str(text or "").strip()).casefold().replace("ё", "е").split()).strip(" .!?")
+    return re.sub(r"^(?:пожалуйста,? )|(?:,? пожалуйста)$", "", line)
+
+
+def number(text, default=0):
+    found = re.search(r"\d+", text)
+    return int(found.group()) if found else default
+
+
+def gb(size):
+    return f"{size / 1024 ** 3:.1f}".replace(".", ",")
+
+
+# ---------------------------------------------------------------------------------------------------- окна
+
+def work_area(hwnd):
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    if not u.GetMonitorInfoW(u.MonitorFromWindow(hwnd, 2), ctypes.byref(info)):
+        raise OSError("Windows не сообщила размер экрана.")
+    return info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom
+
+
+def box(area, share):
+    left, top, right, bottom = area
+    width, height = right - left, bottom - top
+    x, y = left + round(width * share[0]), top + round(height * share[1])
+    return x, y, left + round(width * (share[0] + share[2])) - x, top + round(height * (share[1] + share[3])) - y
+
+
+def move(hwnd, share):
+    """Ставит окно в долю рабочей области экрана (без панели задач). True — Windows приняла."""
+    if u.IsIconic(hwnd) or u.IsZoomed(hwnd):
+        u.ShowWindow(hwnd, 9)
+        time.sleep(0.2)
+    x, y, width, height = box(work_area(hwnd), share)
+    rect, frame = RECT(), RECT()
+    u.GetWindowRect(hwnd, ctypes.byref(rect))
+    margins = [0, 0, 0, 0]
+    try:  # у окон Windows 10/11 невидимая рамка: без поправки между окнами остаются щели
+        if ctypes.windll.dwmapi.DwmGetWindowAttribute(wintypes.HWND(hwnd), 9, ctypes.byref(frame), ctypes.sizeof(frame)) == 0:
+            margins = [frame.left - rect.left, frame.top - rect.top, rect.right - frame.right, rect.bottom - frame.bottom]
+            if any(not 0 <= m <= 16 for m in margins):
+                margins = [0, 0, 0, 0]
+    except Exception:
+        pass
+    return bool(u.SetWindowPos(hwnd, 0, x - margins[0], y - margins[1], width + margins[0] + margins[2], height + margins[1] + margins[3], 0x0010))
+
+
+def find(target):
+    found = system().match(target)
+    return found[0] if found else None
+
+
+def place(target, where):
+    if where not in PLACES:
+        return {"error": "Такого места нет. Есть: " + ", ".join(PLACES)}
+    window = find(target)
+    if not window:
+        return {"error": f"Окна или программы «{str(target)[:60]}» не нашёл."}
+    if not move(window["hwnd"], PLACES[where]):
+        return {"error": "Windows не дала передвинуть это окно (оно запущено от администратора или не меняет размер)."}
+    return {"done": f"Поставил {PLACE_NAMES[where]}: {window['title'][:60]} ({window['program']})."}
+
+
+def split(targets):
+    names = [part.strip() for part in targets if part and part.strip()]
+    if len(names) not in (2, 3):
+        return {"error": "Назовите два или три окна: «Раздели экран: хром и блокнот»."}
+    found = [find(name) for name in names]
+    missing = [name for name, window in zip(names, found) if not window]
+    if missing:
+        return {"error": "Не нашёл окно: " + ", ".join(missing) + "."}
+    if len({window["hwnd"] for window in found}) < len(found):
+        return {"error": "Это одно и то же окно — назовите разные."}
+    spots = ["left", "right"] if len(found) == 2 else ["third_left", "third_center", "third_right"]
+    failed = [window["program"] for window, spot in zip(found, spots) if not move(window["hwnd"], PLACES[spot])]
+    if failed:
+        return {"error": "Windows не дала передвинуть: " + ", ".join(failed) + "."}
+    return {"done": "Расставил рядом: " + ", ".join(f"{window['title'][:30]} — {PLACE_NAMES[spot]}" for window, spot in zip(found, spots)) + "."}
+
+
+# ---------------------------------------------------------------------------------------------------- состояние
+
+def cpu_times():
+    idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
+    k.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
+    return idle.value(), kernel.value() + user.value()
+
+
+def processes():
+    """{pid: (имя, время процессора, память)} — только то, что Windows отдаёт без прав администратора."""
+    ids, needed = (wintypes.DWORD * 4096)(), wintypes.DWORD()
+    if not k.K32EnumProcesses(ids, ctypes.sizeof(ids), ctypes.byref(needed)):
+        return {}
+    result = {}
+    for pid in ids[:needed.value // ctypes.sizeof(wintypes.DWORD)]:
+        handle = k.OpenProcess(0x1000, False, pid) if pid else None
+        if not handle:
+            continue
+        try:
+            name, size = ctypes.create_unicode_buffer(520), wintypes.DWORD(520)
+            if not k.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
+                continue
+            times = [FILETIME() for _ in range(4)]
+            k.GetProcessTimes(handle, *[ctypes.byref(t) for t in times])
+            memory = MEMCOUNTERS(cb=ctypes.sizeof(MEMCOUNTERS))
+            k.K32GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.cb)
+            result[pid] = (Path(name.value).name.lower().replace(".exe", ""), times[2].value() + times[3].value(), memory.WorkingSetSize)
+        finally:
+            k.CloseHandle(handle)
+    return result
+
+
+def status(pause=0.6):
+    idle1, busy1 = cpu_times()
+    before = processes()
+    time.sleep(pause)
+    idle2, busy2 = cpu_times()
+    after = processes()
+    total = max(1, busy2 - busy1)
+    load = max(0, min(100, round(100 * (total - (idle2 - idle1)) / total)))
+    by_cpu, by_memory = {}, {}
+    for pid, (name, spent, memory) in after.items():
+        by_memory[name] = by_memory.get(name, 0) + memory
+        if pid in before and before[pid][0] == name:
+            by_cpu[name] = by_cpu.get(name, 0) + max(0, spent - before[pid][1])
+    memory = MEMORYSTATUSEX(dwLength=ctypes.sizeof(MEMORYSTATUSEX))
+    k.GlobalMemoryStatusEx(ctypes.byref(memory))
+    drives = []
+    mask = k.GetLogicalDrives()
+    for index in range(26):
+        root = f"{chr(65 + index)}:\\"
+        if mask >> index & 1 and k.GetDriveTypeW(root) == 3:
+            try:
+                usage = shutil.disk_usage(root)
+                drives.append({"drive": root[:2], "free_gb": round(usage.free / 1024 ** 3, 1), "total_gb": round(usage.total / 1024 ** 3, 1)})
+            except OSError:
+                pass
+    return {"status": {
+        "cpu_percent": load, "memory_percent": int(memory.dwMemoryLoad),
+        "memory_used_gb": round((memory.ullTotalPhys - memory.ullAvailPhys) / 1024 ** 3, 1), "memory_total_gb": round(memory.ullTotalPhys / 1024 ** 3, 1),
+        "drives": drives, "uptime_hours": round(k.GetTickCount64() / 3600000, 1),
+        "top_cpu": [{"program": name, "percent": round(100 * spent / total)} for name, spent in sorted(by_cpu.items(), key=lambda item: -item[1])[:4]
+                    if round(100 * spent / total) >= 2],
+        "top_memory": [{"program": name, "gb": round(size / 1024 ** 3, 1)} for name, size in sorted(by_memory.items(), key=lambda item: -item[1])[:4]]}}
+
+
+def tell_status(data):
+    s = data["status"]
+    hours = s["uptime_hours"]
+    lines = [f"Процессор загружен на {s['cpu_percent']}%, память — на {s['memory_percent']}% "
+             f"({str(s['memory_used_gb']).replace('.', ',')} из {str(s['memory_total_gb']).replace('.', ',')} ГБ)."]
+    if s["top_cpu"]:
+        lines.append("Процессор сейчас грузят: " + ", ".join(f"{item['program']} — {item['percent']}%" for item in s["top_cpu"]) + ".")
+    else:
+        lines.append("Тяжёлых программ сейчас нет — процессор почти свободен.")
+    lines.append("Больше всего памяти занимают: " + ", ".join(f"{item['program']} — {str(item['gb']).replace('.', ',')} ГБ" for item in s["top_memory"]) + ".")
+    lines.append("Диски: " + ", ".join(f"{d['drive']} свободно {str(d['free_gb']).replace('.', ',')} из {str(d['total_gb']).replace('.', ',')} ГБ" for d in s["drives"]) + ".")
+    lines.append(f"Компьютер работает без перезагрузки {int(hours // 24)} дн. {int(hours % 24)} ч." if hours >= 24 else f"Компьютер работает {str(hours).replace('.', ',')} ч.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------------------------------- не засыпать
+
+AWAKE = {"until": 0.0, "thread": None}
+AWAKE_LOCK = threading.Lock()
+
+
+def awake_loop():
+    while True:
+        with AWAKE_LOCK:
+            if time.monotonic() >= AWAKE["until"]:
+                AWAKE["thread"] = None
+                return
+        k.SetThreadExecutionState(0x00000001 | 0x00000002)  # система и экран «заняты» — разовый сброс таймера сна
+        time.sleep(20)
+
+
+def keep_awake(minutes):
+    minutes = max(1, min(AWAKE_MOST, int(minutes or AWAKE_DEFAULT)))
+    with AWAKE_LOCK:
+        AWAKE["until"] = time.monotonic() + minutes * 60
+        if AWAKE["thread"] is None:
+            AWAKE["thread"] = threading.Thread(target=awake_loop, daemon=True)
+            AWAKE["thread"].start()
+    span = f"{minutes // 60} ч {minutes % 60} мин" if minutes >= 60 and minutes % 60 else f"{minutes // 60} ч" if minutes >= 60 else f"{minutes} мин"
+    return {"done": f"Не дам компьютеру и экрану заснуть {span} — пока я открыт. Отменить: «Можно спать»."}
+
+
+def allow_sleep():
+    with AWAKE_LOCK:
+        active = time.monotonic() < AWAKE["until"]
+        AWAKE["until"] = 0.0
+    return {"done": "Компьютер снова засыпает по своим настройкам." if active else "Я и не мешал компьютеру засыпать."}
+
+
+# ---------------------------------------------------------------------------------------------------- яркость
+
+def monitors():
+    dxva2 = ctypes.WinDLL("dxva2")
+    dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    dxva2.GetPhysicalMonitorsFromHMONITOR.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(PHYSICAL_MONITOR)]
+    dxva2.GetMonitorBrightness.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.DWORD)] * 3
+    dxva2.SetMonitorBrightness.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    dxva2.DestroyPhysicalMonitors.argtypes = [wintypes.DWORD, ctypes.POINTER(PHYSICAL_MONITOR)]
+    count = wintypes.DWORD()
+    handle = u.MonitorFromWindow(u.GetDesktopWindow(), 1)
+    if not dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR(handle, ctypes.byref(count)) or not count.value:
+        return dxva2, None, 0
+    items = (PHYSICAL_MONITOR * count.value)()
+    if not dxva2.GetPhysicalMonitorsFromHMONITOR(handle, count.value, items):
+        return dxva2, None, 0
+    return dxva2, items, count.value
+
+
+def brightness(change=None, value=0):
+    """change: None — узнать; "set" — точно в процентах; "up" / "down" — на value процентов."""
+    refuse = {"error": "Монитор не принимает команду яркости (в его меню выключен DDC/CI или он её не поддерживает). Яркость — кнопками монитора."}
+    try:
+        dxva2, items, count = monitors()
+    except OSError:
+        return refuse
+    if not items:
+        return refuse
+    try:
+        low, now, high = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+        if not dxva2.GetMonitorBrightness(items[0].handle, ctypes.byref(low), ctypes.byref(now), ctypes.byref(high)) or high.value <= low.value:
+            return refuse
+        span = high.value - low.value
+        percent = round(100 * (now.value - low.value) / span)
+        if change is None:
+            return {"done": f"Яркость монитора {percent}%."}
+        wanted = value if change == "set" else percent + (value or 10) * (1 if change == "up" else -1)
+        wanted = max(0, min(100, int(wanted)))
+        if not dxva2.SetMonitorBrightness(items[0].handle, low.value + round(span * wanted / 100)):
+            return refuse
+        return {"done": f"Яркость монитора {wanted}%."}
+    finally:
+        dxva2.DestroyPhysicalMonitors(count, items)
+
+
+# ---------------------------------------------------------------------------------------------------- показ мыши
+
+DEMO = {"running": False, "ended": ""}
+DEMO_LOCK = threading.Lock()
+
+
+def cursor():
+    point = wintypes.POINT()
+    u.GetCursorPos(ctypes.byref(point))
+    return point.x, point.y
+
+
+def put(x, y):
+    u.SetCursorPos(int(x), int(y))
+
+
+def pressed():
+    return bool(u.GetAsyncKeyState(0x13) & 0x8000 or u.GetAsyncKeyState(0x1B) & 0x8000)  # Pause или Esc
+
+
+def screen():
+    return u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+
+
+def fly(seconds, step=1 / 90, sleep=time.sleep, clock=time.monotonic):
+    """Плавно ведёт указатель: к центру, фигура-восьмёрка, обратно на место. Только движение. Возвращает причину конца."""
+    width, height = screen()
+    start = last = cursor()
+    cx, cy, radius = width / 2, height / 2, min(width, height) * 0.24
+
+    def figure(moment):
+        angle = moment * 1.9
+        return cx + 1.7 * radius * math.sin(angle), cy + 0.75 * radius * math.sin(2 * angle)
+
+    def path(moment):
+        if moment < 0.9:  # разгон: от места указателя к началу фигуры
+            part = moment / 0.9
+            part = part * part * (3 - 2 * part)
+            goal = figure(0)
+            return start[0] + (goal[0] - start[0]) * part, start[1] + (goal[1] - start[1]) * part
+        if moment > seconds - 0.9:  # возврат на прежнее место
+            part = (moment - (seconds - 0.9)) / 0.9
+            part = part * part * (3 - 2 * part)
+            origin = figure(seconds - 1.8)
+            return origin[0] + (start[0] - origin[0]) * part, origin[1] + (start[1] - origin[1]) * part
+        return figure(moment - 0.9)
+
+    began = clock()
+    while True:
+        moment = clock() - began
+        if pressed():
+            return "клавиша"
+        now = cursor()
+        if abs(now[0] - last[0]) > 8 or abs(now[1] - last[1]) > 8:
+            return "владелец"  # указатель не там, куда его поставили, — мышь тронули
+        if moment >= seconds:
+            put(*start)
+            return "конец"
+        x, y = path(moment)
+        put(max(0, min(width - 1, x)), max(0, min(height - 1, y)))
+        last = cursor()
+        sleep(step)
+
+
+def demo(seconds, wait=1.2, done=None):
+    seconds = max(4, min(DEMO_MOST, int(seconds or DEMO_DEFAULT)))
+    with DEMO_LOCK:
+        if DEMO["running"]:
+            return {"error": "Я уже показываю — подождите несколько секунд."}
+        DEMO.update(running=True, ended="")
+
+    def run():
+        ended = "сбой"
+        try:
+            time.sleep(wait)
+            ended = fly(seconds)
+        except Exception as error:
+            print("Pilot (demo):", type(error).__name__, str(error)[:160])
+        finally:
+            with DEMO_LOCK:
+                DEMO.update(running=False, ended=ended)
+            if done:
+                try:
+                    done(ended)
+                except Exception:
+                    pass
+
+    threading.Thread(target=run, daemon=True).start()
+    return {"done": f"Беру указатель на {seconds} сек.: только двигаю, ничего не нажимаю. Тронете мышь или нажмёте Pause — сразу отпущу. "
+                    "Настоящую работу мышью и клавиатурой делаю в поручении — с вашим «да» на каждое нажатие."}
+
+
+# ---------------------------------------------------------------------------------------------------- разбор фраз
+
+def minutes(text):
+    amount = number(text, 0)
+    if re.search(r"\bчас", text):
+        return (amount or 1) * 60
+    return amount or AWAKE_DEFAULT
+
+
+def single(line):
+    """Одна фраза пилота → (действие, цель, где, число) или None."""
+    if re.fullmatch(r"пилот|команды пилота|что ты умеешь с компьютером", line):
+        return "help", "", "", 0
+    if re.match(r"(?:попользуйся|поуправляй|порули|поработай)\b.{0,20}\b(?:комп\w*|пк|мыш\w+)", line) or \
+            re.match(r"(?:подвигай|пошевели|покрути) (?:мыш\w+|курсор\w*|указател\w+)", line) or \
+            re.match(r"покажи,? как ты (?:управляешь|пользуешься|двигаешь|работаешь)\b.{0,30}\b(?:комп\w*|пк|мыш\w+|курсор\w*)", line):
+        return "mouse_demo", "", "", number(line, DEMO_DEFAULT)
+    if re.fullmatch(r"(?:состояние|нагрузка) (?:компьютера|компа|пк)|нагрузка|как (?:там )?(?:мой )?(?:компьютер|комп|пк)|"
+                    r"что (?:сейчас )?(?:грузит|тормозит|нагружает|ест) (?:компьютер|комп|пк|систему|процессор|память)|"
+                    r"сколько (?:свободного |свободно )?места(?: на диск\w*(?: [a-z])?)?|сколько (?:свободно )?(?:оперативной памяти|оперативки)(?: свободно| занято)?|"
+                    r"сколько (?:уже )?работает (?:компьютер|комп|пк)|почему (?:компьютер|комп|пк) (?:тормозит|лагает|шумит)", line):
+        return "status", "", "", 0
+    if re.fullmatch(r"(?:не засыпай|не спи|не давай (?:компьютеру|компу|пк|экрану) (?:заснуть|спать|уснуть|гаснуть|погаснуть)|не (?:гаси|выключай) экран|"
+                    r"режим бодрствования)(?: (?:на )?(?:\d+ )?(?:минут\w*|мин|час\w*))?", line):
+        return "keep_awake", "", "", minutes(line)
+    if re.fullmatch(r"можно спать|(?:можешь|разрешаю) (?:спать|засыпать)|отмени (?:режим )?бодрствовани\w+|разреши (?:компьютеру |компу )?(?:сон|спать|засыпать)", line):
+        return "allow_sleep", "", "", 0
+    if re.fullmatch(r"(?:сделай |поставь |установи )?яркость(?: на| экрана| монитора)* \d+(?: ?%| процент\w*)?", line):
+        return "brightness_set", "", "", number(line)
+    if re.fullmatch(r"(?:сделай )?(?:экран |монитор )?(?:по)?ярче|(?:прибавь|увеличь|добавь) яркост\w+", line):
+        return "brightness_up", "", "", 0
+    if re.fullmatch(r"(?:сделай )?(?:экран |монитор )?(?:по)?темнее|(?:убавь|уменьши|убери) яркост\w+", line):
+        return "brightness_down", "", "", 0
+    if re.fullmatch(r"какая (?:сейчас )?яркость(?: экрана| монитора)?", line):
+        return "brightness_get", "", "", 0
+    found = re.fullmatch(r"(?:раздели|подели|разбей) экран(?: между| на|:)? (.+)|(?:расставь|поставь) (?:окна )?рядом:? (.+)|(?:расставь|поставь) рядом (.+)", line)
+    if found:
+        names = [part.strip() for part in re.split(r"\s*,\s*|\s+и\s+", next(group for group in found.groups() if group)) if part.strip()]
+        if len(names) in (2, 3) and all(len(name.split()) <= 3 and find(name) for name in names):
+            return "windows_split", ", ".join(names), "", 0
+        return None
+    for where, words in WHERE:
+        found = re.fullmatch(MOVE + r"(.+?) (?:" + words + ")", line)
+        if found:
+            target = found.group(1).strip()
+            if len(target.split()) <= 3 and find(target):
+                return "window_place", target, where, 0
+            return None
+    return None
+
+
+def understand(text):
+    """Фраза → список действий [(вид, …)] или None. Цепочка — только если понятна каждая часть и ни одна не требует вопроса."""
+    line = clean(text)
+    if not line or len(line) > 200:
+        return None
+    one = single(line)
+    if one:
+        return [one]
+    parts = [part.strip() for part in re.split(r"\s*,\s*(?:а\s+)?(?:потом|затем|после этого)\s+|\s+(?:а\s+)?(?:потом|затем)\s+|\s+и\s+(?:потом\s+|затем\s+|ещ[её]\s+)?|\s*,\s*", line) if part.strip()]
+    if not 2 <= len(parts) <= 4:
+        return None
+    steps = []
+    for part in parts:
+        mine = single(part)
+        if mine and mine[0] not in ("help", "mouse_demo"):
+            steps.append(mine)
+            continue
+        try:
+            theirs = system().understand(part)
+        except Exception:
+            theirs = None
+        if not theirs or theirs[0] in system().ASK:
+            return None
+        steps.append(("pc",) + tuple(theirs))
+    return steps
+
+
+def perform(action, target="", where="", value=0, announce=None):
+    """Одно действие пилота → ответ инструмента ({done} | {error} | {status})."""
+    try:
+        value = int(value or 0)
+    except (TypeError, ValueError):
+        value = 0
+    try:
+        if action == "window_place":
+            return place(target, where)
+        if action == "windows_split":
+            return split(re.split(r"\s*[,;]\s*|\s+и\s+", str(target)))
+        if action == "status":
+            return status()
+        if action == "keep_awake":
+            return keep_awake(value)
+        if action == "allow_sleep":
+            return allow_sleep()
+        if action == "brightness_get":
+            return brightness()
+        if action in ("brightness_set", "brightness_up", "brightness_down"):
+            return brightness({"brightness_set": "set", "brightness_up": "up", "brightness_down": "down"}[action], value)
+        if action == "mouse_demo":
+            return demo(value, done=announce)
+        return {"error": "Такого действия нет. Есть: " + ", ".join(ACTIONS)}
+    except Exception as error:
+        return {"error": f"Не получилось: {type(error).__name__}: {str(error)[:200]}"}
+
+
+def speak(result):
+    if "status" in result:
+        return tell_status(result)
+    if "done" in result:
+        return result["done"]
+    return result.get("error") or "Не получилось."
+
+
+def execute(steps, announce=None):
+    replies = []
+    for step in steps:
+        if step[0] == "help":
+            replies.append(HELP)
+        elif step[0] == "pc":
+            replies.append(re.sub(r"^Готово, сэр\. ", "", system().speak(system().do(*step[1:]))))
+        else:
+            replies.append(speak(perform(step[0], step[1], step[2], step[3], announce)))
+    return "\n".join(replies) if len(replies) > 1 else replies[0]
+
+
+def handle(text, announce=None):
+    steps = understand(text)
+    return execute(steps, announce) if steps else None
+
+
+# ---------------------------------------------------------------------------------------------------- подключение
+
+def safe_desktop(original):
+    """Старый инструмент окон «мозга» больше не обрывает ответ: при зависании список окон берётся быстрым способом."""
+
+    def desktop(self, args):
+        try:
+            return original(self, args)
+        except (subprocess.TimeoutExpired, ValueError, OSError) as error:
+            print("Pilot (desktop):", type(error).__name__)
+            if isinstance(args, dict) and args.get("action") == "windows":
+                try:
+                    sys.path.insert(0, str(BRAIN)) if str(BRAIN) not in sys.path else None
+                    import jarvis_desktop
+                    blocked = jarvis_desktop.BLOCKED
+                except Exception:
+                    blocked = ("powershell", "command prompt", "terminal", "безопасность windows", "windows security")
+                return {"windows": [{"window": int(w["hwnd"]), "title": w["title"][:200], "available": not any(word in w["title"].casefold() for word in blocked)}
+                                    for w in system().windows()][:150],
+                        "note": "Подробный список окон не ответил вовремя — это краткий. Для действий с окнами используй pc и pc_more."}
+            return {"error": "Окно не ответило вовремя. Не повторяй этот инструмент: простые действия — pc и pc_more, мышь и клавиатура — в поручении."}
+
+    desktop.jarvis_pilot = True
+    return desktop
+
+
+def install(core=None, app=None, auto=None):
+    """Подключает пилота. Прежние файлы не меняются — дополнения только в памяти."""
+    import jarvis_agent
+
+    try:
+        import jarvis_extended
+        if not getattr(jarvis_extended.Extended.desktop, "jarvis_pilot", False):
+            jarvis_extended.Extended.desktop = safe_desktop(jarvis_extended.Extended.desktop)
+    except Exception as error:
+        print("Pilot (desktop wrap):", type(error).__name__, str(error)[:160])
+
+    def announce(ended):
+        words = {"конец": "Показ окончен — указатель на прежнем месте.", "владелец": "Вы взяли мышь — отпускаю.",
+                 "клавиша": "Остановлено клавишей — отпускаю.", "сбой": "Показ не получился."}.get(ended, "")
+        if app is not None and words:
+            try:
+                app.root.after(0, lambda: app.append_message("JARVIS", words))
+            except Exception:
+                pass
+
+    if auto is not None and not getattr(auto.handle, "jarvis_pilot", False):
+        original = auto.handle
+
+        def handle_pilot(text, files=()):
+            if not files:
+                try:
+                    reply = handle(text, announce)
+                except Exception as error:
+                    print("Pilot:", type(error).__name__, str(error)[:200])
+                    reply = None
+                if reply is not None:
+                    return reply
+            return original(text, files)
+
+        handle_pilot.__dict__.update(getattr(original, "__dict__", {}))
+        handle_pilot.jarvis_pilot = True
+        auto.handle = handle_pilot
+
+    description = ("Готовое действие пилота на компьютере владельца: поставить окно в часть экрана, расставить окна рядом, состояние компьютера, "
+                   "не давать заснуть, яркость монитора, показать движение указателя. target — окно или программа (для windows_split — названия "
+                   "через запятую); where — место окна или пустая строка; value — число (минуты, проценты, секунды) или 0.")
+    fields = {"action": {"type": "string", "enum": ACTIONS}, "target": {"type": "string"},
+              "where": {"type": "string", "enum": list(PLACES) + [""]}, "value": {"type": "integer"}}
+    if not any(isinstance(item, dict) and item.get("name") == "pc_more" for item in jarvis_agent.TOOLS):
+        jarvis_agent.TOOLS.insert(len(jarvis_agent.TOOLS) - 1, jarvis_agent.schema("pc_more", description, fields))
+    brain = jarvis_agent.Assistant
+    if not getattr(brain._raw_dispatch, "jarvis_pilot", False):
+        dispatch = brain._raw_dispatch
+
+        def pilot_dispatch(self, name, args):
+            if name == "pc_more":
+                args = args or {}
+                return perform(args.get("action", ""), args.get("target", ""), args.get("where", ""), args.get("value", 0), announce)
+            return dispatch(self, name, args)
+
+        pilot_dispatch.__dict__.update(getattr(dispatch, "__dict__", {}))
+        pilot_dispatch.jarvis_pilot = True
+        brain._raw_dispatch = pilot_dispatch
+
+    if core is not None and not getattr(core.current_instructions, "jarvis_pilot", False):
+        earlier = core.current_instructions
+
+        def instructions():
+            return earlier() + RULE
+
+        instructions.__dict__.update(earlier.__dict__)
+        instructions.jarvis_pilot = True
+        core.current_instructions = instructions
+
+    try:
+        import jarvis_auto
+
+        if "pc_more" not in jarvis_auto.LABELS:
+            jarvis_auto.OWN_TOOLS.append(jarvis_auto.schema("pc_more", description, fields))
+            jarvis_auto.LABELS["pc_more"] = "управляю компьютером"
+            jarvis_auto.ACTING.add("pc_more")
+            mission_tool = jarvis_auto.Autopilot.tool
+
+            def tool_with_pilot(self, name, args):
+                if name == "pc_more":
+                    args = args or {}
+                    return perform(args.get("action", ""), args.get("target", ""), args.get("where", ""), args.get("value", 0)), None
+                return mission_tool(self, name, args)
+
+            jarvis_auto.Autopilot.tool = tool_with_pilot
+    except Exception as error:
+        print("Pilot (missions):", type(error).__name__, str(error)[:160])
+    return True
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.path[:0] = [str(BRAIN)]
+    if sys.argv[1:2] == ["say"]:
+        for phrase in sys.argv[2:]:
+            print(f"{phrase} → {understand(phrase) or 'не команда пилота — пойдёт прежним путём'}")
+    elif sys.argv[1:2] == ["status"]:
+        print(tell_status(status()))
+    else:
+        print(HELP)

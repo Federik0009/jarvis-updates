@@ -1,0 +1,206 @@
+"""Версия JARVIS: номер, оценки по направлениям, что нового и история — чтобы видеть рост от обновления к обновлению.
+
+Номер версии = общая оценка JARVIS по десятибалльной шкале (среднее по направлениям, один знак после запятой).
+10.0 — цель владельца. Оценку ставит разбор при обновлении, а не сам JARVIS.
+
+Команды (в любом чате; отвечает сама программа, модель не нужна):
+  «Версия» / «Какая у тебя версия» — номер, дата, общая оценка, сильные и слабые стороны.
+  «Оценка JARVIS» — оценки по направлениям и что нужно для следующего балла.
+  «Что нового в версии» — что добавлено в этой версии.
+  «История версий» — прежние номера и оценки.
+
+Данные — файл jarvis_version.json рядом с модулями (вне рабочей зоны поручений). Его пишет обновление, не JARVIS.
+
+Безопасность (не ослаблять)
+- Только чтение: JARVIS не может сам поднять себе номер или оценку — ни командой, ни через «мозг», ни поручением.
+- Файл данных читается с проверкой: длины обрезаются, числа — только от 0 до 10, лишние поля отбрасываются; строки, похожие на
+  секреты, не показываются. В сеть модуль не ходит и ничего не запускает.
+
+Подключается из jarvis_attach.install() перед охраной. Отключить: переименовать этот файл.
+Проверка без окна: `py -3 jarvis_version.py` (печатает версию и оценки).
+"""
+import json
+import re
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+STORE = Path(__file__).resolve().parent / "jarvis_version.json"
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+SPACE = re.compile(r"\s+")
+WHO = r"(?:jarvis|джарвис\w*|тебя|твоя|твою|тво[ёе]|себя)"
+SHOW = re.compile(rf"^(?:(?:какая|какой)\s+)?(?:(?:у\s+тебя|твоя|сейчас)\s+)?верси[яюи](?:\s+{WHO})?(?:\s+сейчас)?$|^(?:какая|какой)\s+(?:у\s+тебя\s+)?(?:номер\s+)?верси\w+(?:\s+{WHO})?$|^{WHO}\s+верси[яю]$", re.I)
+SCORES = re.compile(rf"^(?:оценк[аи]|оценочный\s+лист|уровень)\s+{WHO}$|^(?:покажи\s+)?(?:свои|твои)\s+оценки$|^оценки\s+по\s+направлениям$", re.I)
+NEWS = re.compile(rf"^что\s+нового\s+(?:в\s+(?:этой\s+)?версии|в\s+тебе|у\s+тебя|в\s+{WHO})$|^что\s+(?:изменилось|добавилось)\s+в\s+(?:этой\s+)?версии$", re.I)
+HISTORY = re.compile(r"^истори[яю]\s+верси\w+$|^прежние\s+версии$", re.I)
+
+
+def tidy(text, limit=240):
+    text = SPACE.sub(" ", str(text or "")).strip()[:limit]
+    try:
+        import jarvis_projects
+
+        if jarvis_projects.SECRET.search(text):
+            return ""
+    except Exception:
+        pass
+    return text
+
+
+def number(raw):
+    try:
+        figure = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return round(figure, 1) if 0 <= figure <= 10 else None
+
+
+def load():
+    """Данные о версии, проверенные заново."""
+    try:
+        data = json.loads(STORE.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or number(data.get("version")) is None:
+        return {}
+    areas = []
+    for item in data.get("areas") if isinstance(data.get("areas"), list) else []:
+        if isinstance(item, dict) and tidy(item.get("name"), 60) and number(item.get("score")) is not None:
+            areas.append({"name": tidy(item["name"], 60), "score": number(item["score"]), "next": tidy(item.get("next"), 200)})
+    history = []
+    for item in data.get("history") if isinstance(data.get("history"), list) else []:
+        if isinstance(item, dict) and number(item.get("version")) is not None:
+            history.append({"version": number(item["version"]), "date": tidy(item.get("date"), 10), "note": tidy(item.get("note"), 200)})
+    return {"version": number(data["version"]), "date": tidy(data.get("date"), 10), "title": tidy(data.get("title"), 80), "areas": areas[:20],
+            "new": [tidy(line, 200) for line in (data.get("new") if isinstance(data.get("new"), list) else []) if tidy(line, 200)][:14], "history": history[-30:],
+            "rivals": tidy(data.get("rivals"), 160)}
+
+
+def figure(value):
+    return f"{value:.1f}".replace(".", ",")
+
+
+def day(text):
+    found = re.match(r"(\d{4})-(\d{2})-(\d{2})$", text or "")
+    return f"{found[3]}.{found[2]}.{found[1]}" if found else (text or "")
+
+
+def label(data=None):
+    data = load() if data is None else data
+    return f"JARVIS {data['version']:.1f}" if data else "JARVIS"
+
+
+def summary():
+    data = load()
+    if not data:
+        return "Номер версии пока не записан."
+    lines = [f"Я — {label(data)}" + (f" от {day(data['date'])}" if data["date"] else "") + (f", «{data['title']}»" if data["title"] else "") + "."]
+    if data["areas"]:
+        average = sum(item["score"] for item in data["areas"]) / len(data["areas"])
+        best = sorted(data["areas"], key=lambda item: -item["score"])[:3]
+        weak = sorted(data["areas"], key=lambda item: item["score"])[:2]
+        lines.append(f"Номер — это общая оценка: {figure(average)} из 10 по {len(data['areas'])} направлениям; цель — 10.")
+        lines.append("Сильнее всего: " + ", ".join(f"{item['name'].lower()} ({figure(item['score'])})" for item in best) + ".")
+        lines.append("Слабее всего: " + ", ".join(f"{item['name'].lower()} ({figure(item['score'])})" for item in weak) + ".")
+    lines.append("Подробнее: «Оценка JARVIS», «Что нового в версии», «История версий».")
+    return "\n".join(lines)
+
+
+def scores():
+    data = load()
+    if not data or not data["areas"]:
+        return "Оценки по направлениям пока не записаны."
+    lines = [f"{label(data)} — оценки по направлениям (из 10):"]
+    for item in data["areas"]:
+        lines.append(f"— {item['name']}: {figure(item['score'])}" + (f". До следующего балла: {item['next']}" if item["next"] else ""))
+    if data["rivals"]:
+        lines.append("Для сравнения: " + data["rivals"])
+    lines.append("Оценки ставит разбор при обновлении, а не я сам.")
+    return "\n".join(lines)
+
+
+def news():
+    data = load()
+    if not data or not data["new"]:
+        return "Список нового для этой версии не записан."
+    return "\n".join([f"Что нового в {label(data)}" + (f" ({day(data['date'])})" if data["date"] else "") + ":"] + ["— " + line for line in data["new"]])
+
+
+def history():
+    data = load()
+    if not data:
+        return "История версий пока не записана."
+    rows = data["history"] + [{"version": data["version"], "date": data["date"], "note": data["title"]}]
+    lines = ["История версий JARVIS (номер = общая оценка из 10):"]
+    for item in rows:
+        lines.append(f"— {item['version']:.1f}" + (f" · {day(item['date'])}" if item["date"] else "") + (f" · {item['note']}" if item["note"] else ""))
+    return "\n".join(lines)
+
+
+def handle(text):
+    """Ответ на команду о версии или None, если фраза не про неё."""
+    if not isinstance(text, str):
+        return None
+    text = SPACE.sub(" ", NAME.sub("", text.strip())).strip().rstrip(" .!?…").strip()
+    if not text or len(text) > 80:
+        return None
+    if SHOW.match(text):
+        return summary()
+    if SCORES.match(text):
+        return scores()
+    if NEWS.match(text):
+        return news()
+    if HISTORY.match(text):
+        return history()
+    return None
+
+
+def context():
+    data = load()
+    if not data:
+        return ""
+    return (f"\n\nТвоя версия — {label(data)}" + (f" от {day(data['date'])}" if data["date"] else "") + ": номер равен общей оценке из 10, её ставит разбор при обновлении. "
+            "О версии и оценках владелец спрашивает командами «Версия», «Оценка JARVIS», «Что нового в версии»; сам себе номер ты не меняешь.")
+
+
+def install(core=None, app=None, auto=None):
+    """Подключает команды о версии и строку о версии в подсказку «мозгу». Прежние файлы не меняются — дополнения только в памяти."""
+    if auto is not None and not getattr(auto.handle, "jarvis_version", False):
+        original = auto.handle
+
+        def handle_version(text, files=()):
+            if not files:
+                try:
+                    reply = handle(text)
+                except Exception as error:
+                    print("Version:", type(error).__name__, str(error)[:200])
+                    reply = None
+                if reply is not None:
+                    return reply
+            return original(text, files)
+
+        handle_version.__dict__.update(getattr(original, "__dict__", {}))
+        handle_version.jarvis_version = True
+        auto.handle = handle_version
+
+    if core is not None and not getattr(core.current_instructions, "jarvis_version", False):
+        earlier = core.current_instructions
+
+        def instructions():
+            try:
+                return earlier() + context()
+            except Exception:
+                return earlier()
+
+        instructions.__dict__.update(earlier.__dict__)
+        instructions.jarvis_version = True
+        core.current_instructions = instructions
+    return True
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    print(summary())
+    print()
+    print(scores())

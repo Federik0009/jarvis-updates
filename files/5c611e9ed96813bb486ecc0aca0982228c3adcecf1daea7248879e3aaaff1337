@@ -1,0 +1,313 @@
+"""Самоконтроль JARVIS: журнал сбоев и команда «Проверка систем».
+
+Зачем. Окно JARVIS работает без консоли (pythonw), поэтому раньше любая ошибка при запуске или в фоне пропадала
+бесследно: модуль мог не подключиться, а узнать об этом было неоткуда. Теперь:
+  1. Ошибки и сообщения «модуль не подключился» пишутся в Documents\\JARVIS\\errors.log (обычные реплики туда не попадают).
+  2. Если при запуске что-то не подключилось, JARVIS сам скажет об этом через полминуты после старта.
+  3. Команда владельца «Проверка систем» (или «Состояние систем», «Проверь системы») — короткий отчёт:
+     модули, связь с OpenAI, голос, ошибки за сутки, расписание, прерванное поручение, навыки, диск и память.
+Всё только читает: ничего не чинит, не меняет и не удаляет; ключи и тексты разговоров не читает и не пишет.
+Подключается из jarvis_attach.install() двумя блоками: early() в самом начале, install() в конце.
+Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_health.py            (отчёт о файлах и журналах; связь с OpenAI не проверяется)
+"""
+import ctypes
+import io
+import json
+import re
+import shutil
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+HOME = Path.home()
+FOLDER = HOME / "Documents" / "JARVIS"
+ERRORS = FOLDER / "errors.log"
+MAX_LOG = 512 * 1024
+MODEL = "gpt-5.6-luna"
+# приставка сообщения о сбое в jarvis_attach.install() → модуль → как назвать владельцу
+MODULES = [("Speech", "jarvis_speech", "быстрая озвучка"), ("Studio", "jarvis_neon", "студия"), ("Takeover", "jarvis_takeover", "заставка управления"),
+           ("Auto", "jarvis_auto", "поручения"), ("Schedule", "jarvis_schedule", "расписание"), ("Docs", "jarvis_docs", "Word и Excel"),
+           ("Hands", "jarvis_hands", "мышь и клавиатура"), ("Resume", "jarvis_resume", "продолжение поручений"),
+           ("Expert", "jarvis_expert", "вдумчивые ответы"), ("Skills", "jarvis_skills", "навыки"), ("Memory", "jarvis_memory", "долгая память"), ("Knowledge", "jarvis_knowledge", "базы знаний"), ("System", "jarvis_system", "управление компьютером"), ("Style", "jarvis_style", "оформление второй задачи"), ("Guard", "jarvis_guard", "охрана и кодовое слово"), ("Links", "jarvis_links", "нажимаемые ссылки"), ("Create", "jarvis_create", "видео и картинки"), ("Growth", "jarvis_growth", "самоанализ"), ("Intro", "jarvis_intro", "полёт ядра"), ("Arrive", "jarvis_arrive", "прилёт ядра"), ("Evolve", "jarvis_evolve", "развитие"), ("Hud", "jarvis_hud", "пульт вокруг ядра"), ("Smart", "jarvis_smart", "умный режим"), ("Work", "jarvis_work", "мастерская: код и длинная работа"), ("Icon", "jarvis_icon", "значок-ядро на панели задач"), ("Wit", "jarvis_wit", "характер и обращение"), ("Slides", "jarvis_slides", "презентации и PDF"), ("Lint", "jarvis_lint", "строгая проверка кода"), ("Big", "jarvis_big", "большая работа сама"), ("Brief", "jarvis_brief", "говорит главное"), ("Queue", "jarvis_queue", "сообщения подряд"), ("Peak", "jarvis_peak", "пик формы"), ("Verify", "jarvis_verify", "перепроверка"), ("Rate", "jarvis_rate", "оценки ответов"),
+           ("Tests", "jarvis_tests", "проверка программ"), ("Styles", "jarvis_styles", "стили студии"), ("Watch", "jarvis_watch", "сторож входов"), ("Projects", "jarvis_projects", "проекты"), ("Files", "jarvis_pfiles", "файлы проекта"), ("Future", "jarvis_future", "вид «Созвездие»"), ("Dock", "jarvis_dock", "вид «Док»"), ("Sense", "jarvis_sense", "понимание просьб и карточки"), ("Kit", "jarvis_pkit", "редактор проекта"), ("Icons", "jarvis_picons", "значки проектов"), ("Plugins", "jarvis_plugins", "плагины проектов"), ("Chat", "jarvis_pchat", "чат проекта"), ("Fin", "jarvis_fin", "финансовый стол"), ("Version", "jarvis_version", "версия и оценка"), ("Pilot", "jarvis_pilot", "пилот: управление компьютером"), ("Pen", "jarvis_pen", "слог владельца"), ("Retouch", "jarvis_retouch", "правка фото"), ("Dub", "jarvis_dub", "речь и надписи в видео"), ("Digest", "jarvis_digest", "сводка из источников"), ("Doubt", "jarvis_doubt", "сомнения при неверном пароле"), ("Health", "jarvis_health", "самоконтроль")]
+KEPT = re.compile(r"^(?:" + "|".join(prefix for prefix, _, _ in MODULES) + r"|Drag and drop|(?:Skills|Memory|Knowledge|System) \(missions\))\s*:")
+COMMANDS = {"проверка систем", "проверь системы", "состояние систем", "статус систем", "отчет о системах", "отчёт о системах",
+            "все системы в норме", "проверка всех систем", "диагностика систем"}
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+FAILED, LOCK, STARTED = [], threading.Lock(), time.time()
+
+
+def record(text):
+    """Строка в журнал сбоев; журнал не растёт больше полумегабайта."""
+    try:
+        FOLDER.mkdir(parents=True, exist_ok=True)
+        with LOCK:
+            if ERRORS.exists() and ERRORS.stat().st_size > MAX_LOG:
+                ERRORS.replace(ERRORS.with_suffix(".old.log"))
+            with ERRORS.open("a", encoding="utf-8") as file:
+                file.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {text.rstrip()}\n")
+    except OSError:
+        pass
+
+
+class Catcher(io.TextIOBase):
+    """Заменяет отсутствующий вывод (pythonw). Ошибки — в журнал целиком; из обычного вывода — только сообщения о сбое модулей."""
+
+    encoding = "utf-8"
+
+    def __init__(self, everything):
+        super().__init__()
+        self.everything, self.rest = everything, ""
+
+    def writable(self):
+        return True
+
+    def isatty(self):
+        return False
+
+    def reconfigure(self, **options):
+        return None
+
+    def write(self, text):
+        try:
+            self.rest += str(text)
+            *lines, self.rest = self.rest.split("\n")
+            self.rest = self.rest[-4000:]
+            for line in lines:
+                if not line.strip():
+                    continue
+                if self.everything:
+                    record("ошибка: " + line[:1000])
+                elif KEPT.match(line):
+                    FAILED.append(line.strip()[:300])
+                    record("не подключилось: " + line[:1000])
+        except Exception:
+            pass
+        return len(str(text))
+
+    def flush(self):
+        return None
+
+
+def early():
+    """Самое начало запуска: если вывода нет (окно без консоли), ловим сбои в журнал. Консольный запуск не трогаем."""
+    if sys.stdout is None:
+        sys.stdout = Catcher(False)
+    if sys.stderr is None:
+        sys.stderr = Catcher(True)
+
+
+def age(moment):
+    seconds = max(0, (datetime.now() - moment).total_seconds())
+    if seconds < 90:
+        return "только что"
+    if seconds < 5400:
+        return f"{round(seconds / 60)} мин назад"
+    if seconds < 172800:
+        return f"{round(seconds / 3600)} ч назад"
+    return f"{round(seconds / 86400)} дн назад"
+
+
+def stamp(line):
+    try:
+        return datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def tail(path, count=400):
+    try:
+        with path.open("rb") as file:
+            file.seek(0, 2)
+            file.seek(max(0, file.tell() - 200000))
+            return file.read().decode("utf-8", "replace").splitlines()[-count:]
+    except OSError:
+        return []
+
+
+def modules():
+    """(сколько подключено, сколько всего, [что не подключилось])."""
+    bad = []
+    for prefix, module, title in MODULES:
+        reason = next((line.partition(":")[2].strip() for line in FAILED if line.startswith(prefix)), None)
+        if reason is not None:
+            bad.append(f"{title} ({reason[:120]})")
+        elif module not in sys.modules:
+            bad.append(f"{title} (не загружен)")
+    return len(MODULES) - len(bad), len(MODULES), bad
+
+
+def openai_state(core):
+    """Связь с OpenAI без траты на ответ: запрос сведений о модели."""
+    if core is None:
+        return None, "не проверялась"
+    began = time.monotonic()
+    try:
+        core.client.with_options(timeout=15, max_retries=0).models.retrieve(MODEL)
+        return True, f"есть, отклик {time.monotonic() - began:.1f} с"
+    except Exception as error:
+        status, kind = getattr(error, "status_code", None), type(error).__name__
+        reason = {401: "ключ отклонён", 403: "доступ запрещён", 404: "модель недоступна", 429: "лимит запросов или баланс"}.get(status)
+        if not reason:
+            reason = "не ответил за 15 секунд" if "Timeout" in kind else "нет соединения — проверьте интернет" if "Connection" in kind else kind
+        return False, reason
+
+
+def voice_state():
+    lines = [line for line in tail(FOLDER / "speech.log") if stamp(line)]
+    if not lines:
+        return None, "замеров пока нет"
+    recent = lines[-20:]
+    good = sum("сказано полностью" in line for line in recent)
+    last = stamp(lines[-1])
+    if good == len(recent):
+        return True, f"в норме, последняя речь {age(last)}"
+    return good >= len(recent) * 0.8, f"из последних {len(recent)} ответов полностью сказано {good}, последняя речь {age(last)}"
+
+
+def answers_state():
+    lines = [line for line in tail(FOLDER / "answers.log") if stamp(line)][-30:]
+    times = [float(found[1]) for found in (re.search(r", ([\d.]+) с,", line) for line in lines) if found]
+    failures = sum("сбой" in line for line in lines)
+    if not times:
+        return None
+    return f"вдумчивых ответов в журнале {len(times)}, в среднем {sum(times) / len(times):.0f} с" + (f", со сбоем {failures}" if failures else "")
+
+
+def errors_state():
+    day = datetime.now() - timedelta(days=1)
+    lines = [line for line in tail(ERRORS, 2000) if (stamp(line) or datetime.min) >= day]
+    starts = sum("Traceback" in line or "не подключилось" in line for line in lines)
+    return len(lines), starts
+
+
+def count_json(path):
+    try:
+        data = json.loads(path.read_text("utf-8"))
+        return len(data) if isinstance(data, list) else None
+    except (OSError, ValueError):
+        return None
+
+
+def memory_free():
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(name, ctypes.c_ulonglong) for name in
+                    ("total", "available", "page_total", "page_free", "virtual_total", "virtual_free", "extended")]
+    status = Status()
+    status.length = ctypes.sizeof(Status)
+    try:
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+        return status.available / 2 ** 30, status.total / 2 ** 30
+    except Exception:
+        return None
+
+
+def report(core=None, brain=None):
+    """Отчёт о состоянии: (текст, всё ли в норме)."""
+    notes, problems = [], []
+    loaded, total, bad = modules()
+    if bad:
+        problems.append("Не подключилось: " + "; ".join(bad) + ".")
+    notes.append(f"Модули: {loaded} из {total}.")
+
+    reachable, detail = openai_state(core)
+    (problems if reachable is False else notes).append(f"Связь с OpenAI: {detail}.")
+
+    spoken, detail = voice_state()
+    (problems if spoken is False else notes).append(f"Голос: {detail}.")
+    if (FOLDER / "voice.log").exists():
+        last = next((line for line in reversed(tail(FOLDER / "voice.log")) if stamp(line)), None)
+        if last and datetime.now() - stamp(last) < timedelta(days=1):
+            problems.append(f"В журнале голоса есть запись о сбое ({age(stamp(last))}).")
+
+    lines, starts = errors_state()
+    if starts:
+        problems.append(f"В журнале сбоев за сутки ошибок: около {starts}. Файл: {ERRORS}.")
+    elif lines:
+        notes.append(f"Ошибок за сутки нет, предупреждений в журнале: {lines}.")
+    else:
+        notes.append("Ошибок за сутки нет.")
+
+    state = getattr(brain, "state", None)
+    try:
+        failure = json.loads((Path(state) / "last-api-error.json").read_text("utf-8")) if state else None
+        moment = datetime.fromisoformat(failure["time"]).replace(tzinfo=None)
+        if datetime.now() - moment < timedelta(hours=6):
+            problems.append(f"Последний сбой ответа OpenAI: {failure.get('type')}, {age(moment)}.")
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+    timing = answers_state()
+    if timing:
+        notes.append(timing[0].upper() + timing[1:] + ".")
+    scheduled = count_json(HOME / "Documents" / "JARVIS-Расписание" / "расписание.json")
+    if scheduled:
+        notes.append(f"В расписании поручений: {scheduled}.")
+    if (HOME / "Documents" / "JARVIS-Продолжение" / "прервано.json").exists():
+        problems.append("Есть прерванное поручение — скажите «Продолжи поручение» или «Забудь поручение».")
+    try:
+        import jarvis_skills
+        notes.append(f"Навыков: {len(jarvis_skills.library())}.")
+    except Exception:
+        pass
+    try:
+        free = shutil.disk_usage(HOME.anchor).free / 2 ** 30
+        (problems if free < 10 else notes).append(f"Свободно на диске {HOME.anchor[:2]} {free:.0f} ГБ" + (" — мало." if free < 10 else "."))
+    except OSError:
+        pass
+    ram = memory_free()
+    if ram:
+        (problems if ram[0] < 1.5 else notes).append(f"Свободной памяти {ram[0]:.0f} из {ram[1]:.0f} ГБ" + (" — мало." if ram[0] < 1.5 else "."))
+    notes.append(f"Работаю без перезапуска {age(datetime.fromtimestamp(STARTED)).replace(' назад', '')}." if time.time() - STARTED > 90 else "Запущен только что.")
+
+    if problems:
+        return "Сэр, есть замечания. " + " ".join(problems) + "\nОстальное: " + " ".join(notes), False
+    return "Сэр, все системы в норме. " + " ".join(notes), True
+
+
+def install(core=None, app=None, announce=None):
+    """Команда «Проверка систем» и сообщение о сбоях запуска. Прежние файлы не меняются."""
+    import jarvis_agent
+
+    brain = jarvis_agent.Assistant
+    if not getattr(brain.ask, "jarvis_health", False):
+        ask = brain.ask
+
+        def checked_ask(self, question):
+            clean = " ".join(NAME.sub("", str(question).strip()).casefold().split()).strip(" .!?")
+            if clean in COMMANDS:
+                try:
+                    if app is not None:
+                        app.set_mode("thinking", "ПРОВЕРЯЮ СИСТЕМЫ")
+                except Exception:
+                    pass
+                return report(core, self)[0]
+            return ask(self, question)
+
+        checked_ask.jarvis_health = True
+        brain.ask = checked_ask
+
+    def startup():
+        time.sleep(35)
+        _, _, bad = modules()
+        if bad and announce is not None:
+            try:
+                announce("Сэр, при запуске не подключилось: " + "; ".join(bad) + ". Остальное работает. Подробности — команда «Проверка систем».")
+            except Exception as error:
+                record(f"ошибка: сообщение о запуске не сказано ({type(error).__name__})")
+
+    threading.Thread(target=startup, daemon=True).start()
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    for prefix, module, _ in MODULES:  # без окна модули не загружены — считаем загруженными те, чьи файлы на месте и собираются
+        try:
+            compile((HOME / f"{module}.py").read_text("utf-8"), module, "exec")
+            sys.modules.setdefault(module, sys.modules[__name__])
+        except (OSError, SyntaxError) as error:
+            FAILED.append(f"{prefix}: {type(error).__name__}")
+    print(report()[0])

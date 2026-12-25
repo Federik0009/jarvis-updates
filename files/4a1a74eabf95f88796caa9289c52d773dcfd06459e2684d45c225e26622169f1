@@ -1,0 +1,215 @@
+"""«Мозг» JARVIS: свой ключ OpenAI владельца или бесплатная локальная модель (Ollama).
+
+Оригинальный JARVIS думает моделями OpenAI через платный API. В этой сборке чужого ключа нет, поэтому владелец выбирает сам:
+
+  «openai» — свой ключ OpenAI (хранится в Windows, см. jarvis_secrets.py). Все возможности работают так же, как в оригинале.
+  «local»  — локальная модель через Ollama на этом же компьютере (http://127.0.0.1:11434). Бесплатно и без интернета, но честно:
+             ответы слабее, нет поиска в интернете, нет разбора картинок у текстовых моделей, нет платного «умного режима»,
+             длинные правила и большие поручения маленькой модели даются хуже. Обычный разговор и простые команды работают.
+
+LocalClient повторяет ту часть клиента OpenAI, которой пользуется JARVIS: client.responses.create(...), .with_options(...).
+Инструменты-функции передаются локальной модели, встроенный веб-поиск пропускается. Речь и расшифровка у локального режима
+отсутствуют — JARVIS сам переходит на запасной голос Windows.
+
+Переключение: окно «Настройки» (команда «Настройки») либо команды «Мозг: локальный» / «Мозг: OpenAI».
+Проверка без окна:  python jarvis_local.py "Привет, кто ты?"
+"""
+import json
+import os
+import re
+import sys
+import uuid
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+OLLAMA = "http://127.0.0.1:11434"
+DEFAULT_MODEL = "qwen3:4b"
+NO_KEY = ("Ключ OpenAI не задан, поэтому думать мне пока нечем. Напечатайте «Настройки» и вставьте свой ключ — "
+          "либо выберите там бесплатную локальную модель.")
+NO_OLLAMA = ("Локальная модель не отвечает. Установите и запустите Ollama (ollama.com), затем скачайте модель командой "
+             "«ollama pull {model}». Либо в окне «Настройки» подключите свой ключ OpenAI.")
+THINK = re.compile(r"<think>.*?</think>", re.S)
+
+
+def settings():
+    try:
+        import jarvis_profile
+        return jarvis_profile.load() or {}
+    except Exception:
+        return {}
+
+
+def mode():
+    return "local" if settings().get("brain") == "local" else "openai"
+
+
+def model():
+    return str(settings().get("local_model") or DEFAULT_MODEL)
+
+
+def missing_key():
+    """Подсказка вместо ответа, если выбран OpenAI, а ключа нет. Иначе None."""
+    if mode() == "openai" and not os.environ.get("OPENAI_API_KEY"):
+        return NO_KEY
+    return None
+
+
+def make_client(OpenAI):
+    if mode() == "local":
+        return LocalClient()
+    return OpenAI(api_key=os.environ.get("OPENAI_API_KEY") or "not-set")
+
+
+class _Zero:
+    """Счётчик расхода локальной модели: всё бесплатно, любое поле равно нулю."""
+
+    def __getattr__(self, name):
+        return 0
+
+
+class _Part:
+    type = "output_text"
+
+    def __init__(self, text):
+        self.text, self.annotations = text, []
+
+
+class _Message:
+    type, role, status = "message", "assistant", "completed"
+
+    def __init__(self, text):
+        self.id, self.content = "msg_" + uuid.uuid4().hex, [_Part(text)]
+
+
+class _Call:
+    type, status = "function_call", "completed"
+
+    def __init__(self, name, arguments):
+        self.id = self.call_id = "call_" + uuid.uuid4().hex
+        self.name, self.arguments = name, arguments
+
+
+class _Response:
+    def __init__(self, output, used):
+        self.id, self.output, self.model, self.usage, self.status = "resp_" + uuid.uuid4().hex, output, used, _Zero(), "completed"
+
+    @property
+    def output_text(self):
+        return "".join(part.text for item in self.output if item.type == "message" for part in item.content)
+
+
+def _content(value):
+    """Текст и картинки из содержимого сообщения в формате Responses API."""
+    if isinstance(value, str):
+        return value, []
+    texts, images = [], []
+    for part in value or []:
+        kind = part.get("type") if isinstance(part, dict) else getattr(part, "type", "")
+        get = part.get if isinstance(part, dict) else (lambda key, default=None, p=part: getattr(p, key, default))
+        if kind in ("input_text", "output_text", "text"):
+            texts.append(str(get("text") or ""))
+        elif kind == "input_image":
+            url = str(get("image_url") or "")
+            if url.startswith("data:") and "," in url:
+                images.append(url.split(",", 1)[1])
+    return "\n".join(texts), images
+
+
+def _messages(instructions, items):
+    messages = [{"role": "system", "content": str(instructions)}] if instructions else []
+    if isinstance(items, str):
+        return messages + [{"role": "user", "content": items}]
+    names = {}
+    for item in items or []:
+        kind = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+        get = item.get if isinstance(item, dict) else (lambda key, default=None, i=item: getattr(i, key, default))
+        if kind == "function_call":
+            try:
+                arguments = json.loads(get("arguments") or "{}")
+            except ValueError:
+                arguments = {}
+            names[get("call_id")] = get("name")
+            messages.append({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": get("name"), "arguments": arguments}}]})
+        elif kind == "function_call_output":
+            messages.append({"role": "tool", "content": str(get("output") or ""), "tool_name": names.get(get("call_id"), "")})
+        elif kind in (None, "message") and get("role"):
+            text, images = _content(get("content"))
+            role = get("role") if get("role") in ("user", "assistant", "system") else "user"
+            message = {"role": role, "content": text}
+            if images:
+                message["images"] = images
+            messages.append(message)
+    return messages
+
+
+def _tools(tools):
+    result = []
+    for tool in tools or []:
+        if isinstance(tool, dict) and tool.get("type") == "function" and tool.get("name"):
+            result.append({"type": "function", "function": {"name": tool["name"], "description": tool.get("description", ""),
+                                                             "parameters": tool.get("parameters") or {"type": "object", "properties": {}}}})
+    return result
+
+
+class _Responses:
+    def __init__(self, owner):
+        self.owner = owner
+
+    def create(self, model=None, instructions=None, input=None, tools=None, max_output_tokens=None, **ignored):
+        used = globals()["model"]()
+        body = {"model": used, "messages": _messages(instructions, input), "stream": False,  # рассуждения модели приходят отдельным полем и в ответ не попадают
+               
+                "options": {"num_ctx": int(settings().get("local_context") or 16384)}}
+        if max_output_tokens:
+            body["options"]["num_predict"] = int(max_output_tokens)
+        local_tools = _tools(tools)
+        if local_tools:
+            body["tools"] = local_tools
+        try:
+            request = Request(OLLAMA + "/api/chat", data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+            with urlopen(request, timeout=self.owner.timeout) as reply:
+                data = json.loads(reply.read().decode("utf-8"))
+        except HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")[:300]
+            if error.code == 400 and local_tools and "tools" in detail:   # модель не умеет инструменты — отвечает без них
+                return self.create(model, instructions, input, None, max_output_tokens)
+            return _Response([_Message(NO_OLLAMA.format(model=used) if error.code == 404 else f"Локальная модель вернула ошибку {error.code}.")], used)
+        except (URLError, OSError, ValueError):
+            return _Response([_Message(NO_OLLAMA.format(model=used))], used)
+        message = data.get("message") or {}
+        calls = [call.get("function") or {} for call in message.get("tool_calls") or []]
+        output = [_Call(str(call.get("name") or ""), json.dumps(call.get("arguments") or {}, ensure_ascii=False)) for call in calls if call.get("name")]
+        if not output:
+            output = [_Message(THINK.sub("", str(message.get("content") or "")).strip())]
+        return _Response(output, used)
+
+
+class LocalClient:
+    """Замена клиента OpenAI для локального режима."""
+    local = True
+
+    def __init__(self, timeout=300):
+        self.timeout = timeout
+        self.responses = _Responses(self)
+
+    def with_options(self, timeout=None, **ignored):
+        return LocalClient(max(float(timeout or 0), 300))  # маленькому компьютеру нужно больше времени, чем облаку
+
+    def __getattr__(self, name):  # audio, images и прочее: у локального режима этого нет — вызывающий код уходит на запасной путь
+        raise AttributeError(f"локальный режим не умеет «{name}»")
+
+
+def alive():
+    """Отвечает ли Ollama и какие модели скачаны: (True, [имена]) или (False, [])."""
+    try:
+        with urlopen(OLLAMA + "/api/tags", timeout=3) as reply:
+            return True, [item.get("name", "") for item in json.loads(reply.read().decode("utf-8")).get("models", [])]
+    except (URLError, OSError, ValueError):
+        return False, []
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    print(alive())
+    if len(sys.argv) > 1:
+        print(LocalClient().responses.create(instructions="Ты — JARVIS. Отвечай по-русски, коротко.", input=sys.argv[1]).output_text)

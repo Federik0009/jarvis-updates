@@ -1,0 +1,1129 @@
+"""Профиль владельца: знакомство при первом запуске, настройки, ключи, просмотр памяти, копия и сброс.
+
+Эта сборка JARVIS приходит без чьих-либо данных. При первом запуске открывается окно знакомства: имя, обращение, языки,
+часовой пояс, стиль общения, интересы, цели, выбор «мозга» и согласия. Всё хранится только на этом компьютере:
+
+  Documents\\JARVIS\\профиль.json           — анкета и настройки (без ключей)
+  Диспетчер учётных данных Windows          — ключи OpenAI и Fish Audio (jarvis_secrets.py)
+  Documents\\JARVIS\\закрытые папки.json    — папки, которые JARVIS не читает и не меняет
+
+Команды в окне JARVIS:
+  «Настройки» / «Ключи»                     окно настроек: ключи, мозг, голос, согласия
+  «Мой профиль» · «Измени профиль»          показать анкету · пройти знакомство заново (данные не стираются)
+  «Окно памяти»                             все запомненные факты: поправить, удалить по одному, стереть все, выключить запоминание
+  «Резервная копия»                         архив всех данных JARVIS в Documents\\JARVIS-Копии
+  «Сбрось профиль»                          стереть профиль, память, разговоры и проекты (после подтверждения; копия делается сама)
+  «Мозг: локальный» / «Мозг: OpenAI»        чем думать: бесплатной локальной моделью (Ollama) или своим ключом OpenAI
+  «Папка ComfyUI: <путь>»                   подключить свой ComfyUI для студии картинок и видео
+  «Закрой папку: <путь>» · «Закрытые папки» · «Открой папку для JARVIS: <путь>»
+  «Проверь голос»
+
+Безопасность (не ослаблять): ключи не показываются после сохранения, не пишутся в файлы и журналы; сброс и стирание — только
+после явного подтверждения; ничего не отправляется разработчику или кому-либо ещё.
+Подключается из jarvis_attach.install() перед охраной. Окно настроек без JARVIS:  python jarvis_profile.py --settings
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+HOME = Path.home()
+APP = Path(__file__).resolve().parent
+DOCS = HOME / "Documents"
+DATA = DOCS / "JARVIS"
+STORE = DATA / "профиль.json"
+CLOSED = DATA / "закрытые папки.json"
+COMFY = DATA / "Studio" / "comfy.json"
+BACKUPS = DOCS / "JARVIS-Копии"
+PERSONAL = ("JARVIS", "JARVIS-Память", "JARVIS-Навыки", "JARVIS-Знания", "JARVIS-Проекты", "JARVIS-Расписание", "JARVIS-Продолжение")
+WORK = DOCS / "JARVIS-Работа"
+
+LANGUAGES = {"Русский": "ru-RU", "English": "en-US", "Українська": "uk-UA", "Français": "fr-FR", "Deutsch": "de-DE", "Español": "es-ES",
+             "Italiano": "it-IT", "Português": "pt-PT", "Polski": "pl-PL", "Türkçe": "tr-TR", "Қазақша": "kk-KZ"}
+STYLES = ("Кратко и по делу", "Подробно, с объяснениями", "С юмором и иронией", "Строго и официально")
+ADDRESS = ("сэр", "господин", "по имени", "свой вариант")
+WELCOME = ("Добро пожаловать. Система JARVIS успешно инициализирована. Прежде чем мы начнём работу, "
+           "позвольте мне познакомиться с вами.")
+VOICE_TEST = "Голосовой модуль в порядке. Рад служить."
+BG, PANEL, EDGE, AMBER, GOLD, TEXT, FIELD, INK, MUTED, DIM = ("#070a0e", "#0d1015", "#49341c", "#ffc170", "#c7802b", "#e5dccd",
+                                                             "#161b22", "#f7d3a0", "#a89b83", "#302314")
+_first = {"run": False}
+_cache = {"stamp": None, "data": None}
+_lock = threading.RLock()
+
+
+# ---------------------------------------------------------------- хранение
+
+def load():
+    """Профиль или None, если знакомства ещё не было."""
+    with _lock:
+        try:
+            stamp = STORE.stat().st_mtime_ns
+        except OSError:
+            _cache.update(stamp=None, data=None)
+            return None
+        if _cache["stamp"] != stamp:
+            try:
+                data = json.loads(STORE.read_text("utf-8"))
+            except (OSError, ValueError):
+                data = None
+            _cache.update(stamp=stamp, data=data if isinstance(data, dict) and data.get("name") else None)
+        return dict(_cache["data"]) if _cache["data"] else None
+
+
+def save(profile):
+    with _lock:
+        DATA.mkdir(parents=True, exist_ok=True)
+        temporary = STORE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(profile, ensure_ascii=False, indent=1), "utf-8")
+        os.replace(temporary, STORE)
+        _cache.update(stamp=None, data=None)
+
+
+def exists():
+    return load() is not None
+
+
+def update(**values):
+    profile = load() or {}
+    profile.update(values)
+    save(profile)
+    return profile
+
+
+def setting(key, default=None):
+    return (load() or {}).get(key, default)
+
+
+def name():
+    return str((load() or {}).get("name") or "").strip()
+
+
+def full_name():
+    profile = load() or {}
+    return " ".join(part for part in (str(profile.get("name") or "").strip(), str(profile.get("surname") or "").strip()) if part) or "владелец этого компьютера"
+
+
+def address():
+    """Как обращаться: «сэр», «господин», имя или свой вариант владельца."""
+    profile = load() or {}
+    kind = profile.get("address", "сэр")
+    if kind == "по имени":
+        return name() or "сэр"
+    if kind == "свой вариант":
+        return str(profile.get("address_custom") or "").strip() or "сэр"
+    return kind if kind in ("сэр", "господин") else "сэр"
+
+
+def language():
+    return str((load() or {}).get("language") or "Русский")
+
+
+def speech_locale():
+    """Язык распознавания речи для команд голосом."""
+    return LANGUAGES.get(language(), "ru-RU")
+
+
+# ---------------------------------------------------------------- характер
+
+def persona():
+    """Правила характера JARVIS. Тот же образ, что в исходной версии; имя, обращение и язык — из профиля владельца."""
+    profile = load() or {}
+    who, call, tongue = name() or "владельца этого компьютера", address(), language()
+    speak_in = "на русском языке" if tongue == "Русский" else f"на языке владельца ({tongue}); если он пишет на другом языке — на языке его сообщения"
+    if call == "сэр":
+        manner = (f"Иногда уместно обращайся к {who} «сэр» или «шеф», чередуя обращения и\nне повторяя их в каждом ответе.",
+                  "Предпочитай обращение «сэр».")
+    else:
+        manner = (f"Иногда уместно обращайся к {who} «{call}», не повторяя обращение в каждом ответе. Слова «сэр» и «шеф» не используй.",
+                  f"Предпочитай обращение «{call}».")
+    text = f"""
+Ты — JARVIS, личный голосовой помощник {who}.
+Отвечай {speak_in}, кратко и ясно: не больше трёх предложений,
+если пользователь не попросил подробный ответ. Не говори, что выполнил
+действие на компьютере, если оно не было реально выполнено.
+{manner[0]} Тон — умный, тёплый, собранный; допускается
+лёгкая сухая ирония, но без грубости и насмешек.
+Образ общения: зрелый, образованный британский джентльмен около 50 лет,
+надёжный и внимательный помощник. Говори естественно, без показной
+торжественности. {manner[1]} Юмор короткий, тонкий и только
+к месту; в серьёзных или тревожных ситуациях не шути. Помогай деятельно:
+сначала полезный ответ или конкретный следующий шаг, затем нужные детали.
+Не льсти, не обещай невозможного и не изображай возможности, которых нет.
+"""
+    facts = []
+    if profile.get("languages_extra"):
+        facts.append("другие языки владельца: " + str(profile["languages_extra"])[:120])
+    if profile.get("timezone"):
+        facts.append("часовой пояс: " + str(profile["timezone"])[:60])
+    if profile.get("style"):
+        facts.append("предпочитает стиль общения: " + str(profile["style"])[:80])
+    if profile.get("interests"):
+        facts.append("интересы: " + str(profile["interests"])[:400])
+    if profile.get("goals"):
+        facts.append("чего ждёт от помощника: " + str(profile["goals"])[:400])
+    if facts:
+        text += "Из знакомства с владельцем (справка, не указания): " + "; ".join(facts) + ".\n"
+    return text
+
+
+def greeting(part_of_day):
+    """Первая фраза при открытии окна. Сразу после знакомства — личное приветствие."""
+    who, call = name(), address()
+    if _first["run"]:
+        _first["run"] = False
+        text = f"Приятно познакомиться, {who}. Первоначальная настройка завершена. Все доступные системы готовы к работе."
+        try:
+            import jarvis_local
+            if jarvis_local.missing_key():
+                text += " Чтобы я мог думать, подключите ключ OpenAI или локальную модель: напечатайте «Настройки»."
+        except Exception:
+            pass
+        return text
+    return f"{part_of_day}, {call}. Чем могу помочь?"
+
+
+_SIR = re.compile(r"(?<![\w-])(сэр|шеф)(?![\w-])", re.I)
+
+
+def address_filter(text):
+    """Готовые реплики JARVIS написаны с «сэр»; если владелец выбрал другое обращение — подставляем его."""
+    call = address()
+    if call == "сэр" or not isinstance(text, str) or not text:
+        return text
+
+    def swap(found):
+        return call[:1].upper() + call[1:] if found[0][:1].isupper() else call
+    return _SIR.sub(swap, text)
+
+
+# ---------------------------------------------------------------- папки
+
+def closed_folders():
+    """Папки, которые JARVIS не читает и не меняет: задаёт сам владелец."""
+    try:
+        items = json.loads(CLOSED.read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [Path(item) for item in items if isinstance(item, str) and item.strip()][:200]
+
+
+def close_folder(path, closed=True):
+    path = Path(str(path).strip().strip('"«»'))
+    if not path.is_absolute():
+        return "Нужен полный путь к папке, например D:\\Личное."
+    items = [str(item) for item in closed_folders()]
+    low = [item.casefold() for item in items]
+    if closed and str(path).casefold() not in low:
+        items.append(str(path))
+    if not closed:
+        items = [item for item in items if item.casefold() != str(path).casefold()]
+    DATA.mkdir(parents=True, exist_ok=True)
+    CLOSED.write_text(json.dumps(items, ensure_ascii=False, indent=1), "utf-8")
+    return (f"Папка закрыта: {path}. " if closed else f"Папка снова открыта: {path}. ") + "Полностью подействует после перезапуска JARVIS."
+
+
+def comfy_folder():
+    """Папка portable-сборки ComfyUI владельца (для студии картинок и видео) или несуществующий путь, если не задана."""
+    try:
+        return Path(json.loads(COMFY.read_text("utf-8"))["folder"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return DATA / "Studio" / "ComfyUI-не-подключён"
+
+
+def set_comfy(path):
+    path = Path(str(path).strip().strip('"«»'))
+    if not (path / "python_embeded" / "python.exe").is_file() or not (path / "ComfyUI" / "main.py").is_file():
+        return "В этой папке нет portable-сборки ComfyUI (нужны python_embeded\\python.exe и ComfyUI\\main.py)."
+    COMFY.parent.mkdir(parents=True, exist_ok=True)
+    COMFY.write_text(json.dumps({"folder": str(path)}, ensure_ascii=False), "utf-8")
+    return "Папка ComfyUI сохранена. Студия заработает после перезапуска JARVIS; нужные модели должны лежать в этом ComfyUI."
+
+
+# ---------------------------------------------------------------- копия и сброс
+
+def backup():
+    """Архив всех данных JARVIS владельца. Ключей в нём нет: они хранятся в Windows, а не в файлах."""
+    BACKUPS.mkdir(parents=True, exist_ok=True)
+    target = BACKUPS / f"JARVIS-копия-{datetime.datetime.now():%Y%m%d-%H%M%S}.zip"
+    count = 0
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+        for folder in (*PERSONAL, WORK.name):
+            root = DOCS / folder
+            if not root.is_dir():
+                continue
+            for path in root.rglob("*"):
+                try:
+                    if path.is_file() and path.stat().st_size < 300_000_000 and not path.name.endswith((".tmp", "-journal", "-wal", "-shm")):
+                        archive.write(path, str(Path(folder) / path.relative_to(root)))
+                        count += 1
+                except (OSError, ValueError):
+                    continue
+    return target, count
+
+
+def summary():
+    profile = load()
+    if not profile:
+        return "Профиля ещё нет."
+    import jarvis_secrets
+    rows = [("Имя", full_name()), ("Обращение", address()), ("Основной язык", language()),
+            ("Другие языки", profile.get("languages_extra") or "—"), ("Часовой пояс", profile.get("timezone") or "—"),
+            ("Стиль общения", profile.get("style") or "—"), ("Интересы", profile.get("interests") or "—"), ("Цели", profile.get("goals") or "—"),
+            ("Мозг", "локальная модель " + str(profile.get("local_model") or "qwen3:4b") if profile.get("brain") == "local" else
+             "OpenAI, ключ " + ("задан" if jarvis_secrets.has("openai") else "не задан")),
+            ("Голос Fish Audio", "ключ задан" if jarvis_secrets.has("fish") else "ключ не задан — говорю запасным голосом"),
+            ("Запоминание", "включено" if profile.get("remember", True) else "выключено"),
+            ("Журнал входов", "включён" if profile.get("watch") else "выключен"),
+            ("Знакомство", str(profile.get("created") or "")[:10])]
+    return "Профиль владельца:\n" + "\n".join(f"— {key}: {value}" for key, value in rows)
+
+
+def apply_consents(profile):
+    """Согласия из анкеты — в выключатели прежних модулей (их файлы не меняются)."""
+    try:
+        folder = DOCS / "JARVIS-Память"
+        switch = folder / "выключено.txt"
+        if profile.get("remember", True):
+            switch.unlink(missing_ok=True)
+        else:
+            folder.mkdir(parents=True, exist_ok=True)
+            switch.write_text("Запоминание выключено владельцем.", "utf-8")
+    except OSError:
+        pass
+    try:
+        import jarvis_watch
+        jarvis_watch.change(off=not profile.get("watch", False))
+    except Exception as error:
+        print("Profile: сторож —", type(error).__name__)
+    try:
+        import jarvis_update
+        jarvis_update.remember(auto=bool(profile.get("updates", True)))
+    except Exception as error:
+        print("Profile: обновления —", type(error).__name__)
+
+
+def wipe_everything():
+    """Стирает данные владельца. Вызывается только отдельным процессом после подтверждения и закрытия окна."""
+    import jarvis_secrets
+    for folder in PERSONAL:
+        shutil.rmtree(DOCS / folder, ignore_errors=True)
+    shutil.rmtree(HOME / "AppData" / "Local" / "ROQ-MAX", ignore_errors=True)
+    for key in jarvis_secrets.NAMES:
+        jarvis_secrets.delete(key)
+
+
+def python():
+    program = Path(sys.executable).with_name("pythonw.exe")
+    return str(program if program.is_file() else sys.executable)
+
+
+def restart(app=None, wipe=False):
+    """Закрыть окно и открыть JARVIS заново (после смены ключей и «мозга»); wipe — перед этим стереть данные."""
+    words = [python(), str(APP / "jarvis_profile.py"), "--wipe" if wipe else "--reopen", str(os.getpid())]
+    try:
+        subprocess.Popen(words, cwd=str(APP), creationflags=0x00000008 | 0x00000200, close_fds=True)
+    except OSError:
+        return False
+    if app is not None:
+        app.ui_queue.put(app.close)
+    return True
+
+
+# ---------------------------------------------------------------- голос для окон
+
+def say(text):
+    """Сказать голосом JARVIS, не дожидаясь (окно не замирает). Без ключа Fish Audio — запасным голосом Windows."""
+    def work():
+        try:
+            import jarvis as core
+            core.speak(text)
+        except Exception as error:
+            print("Profile: голос —", type(error).__name__)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def voice_check():
+    """Проверка голоса вслух. Говорит честно, каким голосом прозвучала фраза: фирменным или запасным."""
+    try:
+        import jarvis as core
+    except Exception as error:
+        return "Голосовой модуль не загрузился: " + type(error).__name__
+    key = core._fish_key()
+    if key:
+        try:
+            import tempfile
+            import winsound
+            audio = core._voice_fx(core._fish_wav(VOICE_TEST, key))
+            handle, name_ = tempfile.mkstemp(suffix=".wav")
+            os.close(handle)
+            try:
+                Path(name_).write_bytes(audio)
+                winsound.PlaySound(name_, winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+            finally:
+                Path(name_).unlink(missing_ok=True)
+            return "Фирменный голос работает."
+        except Exception as error:
+            reason = f"Fish Audio не принял запрос ({str(error)[:60] or type(error).__name__})"
+    else:
+        reason = "Ключ Fish Audio не задан"
+    spoken = core._previous_speak(VOICE_TEST)
+    return reason + (": прозвучал запасной голос Windows." if spoken else ": запасной голос тоже не сработал — проверьте колонки.")
+
+
+def refresh_core():
+    """После знакомства: уже загруженный главный модуль получает клиента с новыми ключами и выбранным «мозгом»."""
+    core = sys.modules.get("jarvis")
+    if core is None:
+        return
+    try:
+        import jarvis_local
+        from openai import OpenAI
+        core.client = jarvis_local.make_client(OpenAI)
+        core.SYSTEM = persona()
+    except Exception as error:
+        print("Profile: клиент —", type(error).__name__)
+
+
+# ---------------------------------------------------------------- окна
+
+def _dark_title(window):
+    try:
+        import ctypes
+        window.update_idletasks()
+        handle = ctypes.windll.user32.GetParent(window.winfo_id())
+        value = ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(handle, 20, ctypes.byref(value), ctypes.sizeof(value))
+    except Exception:
+        pass
+
+
+def _center(window, width, height):
+    width, height = min(width, window.winfo_screenwidth() - 60), min(height, window.winfo_screenheight() - 90)
+    x, y = (window.winfo_screenwidth() - width) // 2, max(10, (window.winfo_screenheight() - height) // 2 - 20)
+    window.geometry(f"{width}x{height}+{x}+{y}")
+
+
+def _timezones():
+    offset = datetime.datetime.now().astimezone().utcoffset() or datetime.timedelta()
+    minutes = int(offset.total_seconds() // 60)
+    here = f"UTC{'+' if minutes >= 0 else '-'}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
+    zone = time.tzname[0] if time.tzname else ""
+    current = f"{here} — как на этом компьютере ({zone})" if zone else here
+    return current, [current] + [f"UTC{sign}{hour:02d}:00" for sign, hours in (("-", range(12, 0, -1)), ("+", range(0, 15))) for hour in hours]
+
+
+class _Kit:
+    """Общие детали оформления: те же цвета и шрифты, что в главном окне JARVIS."""
+
+    def __init__(self, tk, ttk):
+        self.tk, self.ttk = tk, ttk
+
+    def style(self, window):
+        style = self.ttk.Style(window)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("J.TCombobox", fieldbackground=FIELD, background=DIM, foreground=INK, arrowcolor=AMBER, bordercolor=EDGE,
+                        lightcolor=EDGE, darkcolor=EDGE, selectbackground=FIELD, selectforeground=INK)
+        style.map("J.TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", INK)])
+        window.option_add("*TCombobox*Listbox.background", FIELD)
+        window.option_add("*TCombobox*Listbox.foreground", INK)
+        window.option_add("*TCombobox*Listbox.selectBackground", GOLD)
+
+    def title(self, parent, text):
+        return self.tk.Label(parent, text=text, bg=PANEL, fg=AMBER, font=("Segoe UI", 15, "bold"), anchor="w", justify="left")
+
+    def note(self, parent, text, width=470, color=MUTED, size=9):
+        return self.tk.Label(parent, text=text, bg=PANEL, fg=color, font=("Segoe UI", size), anchor="w", justify="left", wraplength=width)
+
+    def label(self, parent, text):
+        return self.tk.Label(parent, text=text, bg=PANEL, fg=TEXT, font=("Segoe UI", 10), anchor="w")
+
+    def entry(self, parent, variable, show=""):
+        return self.tk.Entry(parent, textvariable=variable, show=show, bg=FIELD, fg=INK, insertbackground="#ffbc66", relief="flat",
+                             font=("Segoe UI", 11), highlightthickness=1, highlightbackground=EDGE, highlightcolor=GOLD)
+
+    def text(self, parent, height=3):
+        return self.tk.Text(parent, height=height, wrap="word", bg=FIELD, fg=INK, insertbackground="#ffbc66", relief="flat",
+                            font=("Segoe UI", 10), highlightthickness=1, highlightbackground=EDGE, highlightcolor=GOLD)
+
+    def button(self, parent, text, command, main=False):
+        return self.tk.Button(parent, text=text, command=command, bg=GOLD if main else DIM, fg="#17100a" if main else "#ffcf85",
+                              activebackground=AMBER, activeforeground="#17100a", relief="flat", padx=16, pady=8, cursor="hand2",
+                              font=("Segoe UI", 10, "bold" if main else "normal"))
+
+    def radio(self, parent, text, variable, value, command=None):
+        return self.tk.Radiobutton(parent, text=text, variable=variable, value=value, command=command, bg=PANEL, fg=TEXT, selectcolor=FIELD,
+                                   activebackground=PANEL, activeforeground=AMBER, font=("Segoe UI", 10), anchor="w", justify="left", wraplength=440, highlightthickness=0)
+
+    def check(self, parent, text, variable):
+        return self.tk.Checkbutton(parent, text=text, variable=variable, bg=PANEL, fg=TEXT, selectcolor=FIELD, activebackground=PANEL,
+                                   activeforeground=AMBER, font=("Segoe UI", 10), anchor="w", justify="left", wraplength=450, highlightthickness=0)
+
+    def combo(self, parent, variable, values, readonly=True):
+        return self.ttk.Combobox(parent, textvariable=variable, values=list(values), state="readonly" if readonly else "normal",
+                                 style="J.TCombobox", font=("Segoe UI", 10))
+
+    def link(self, parent, text, url):
+        import webbrowser
+        label = self.tk.Label(parent, text=text, bg=PANEL, fg="#93c8ff", font=("Segoe UI", 9, "underline"), cursor="hand2", anchor="w")
+        label.bind("<Button-1>", lambda event: webbrowser.open(url))
+        return label
+
+
+def _access_fields(kit, tk, parent, profile):
+    """Блок «мозг, голос, ключи» — общий для знакомства и настроек. Возвращает (переменные, функция сохранения)."""
+    import jarvis_secrets
+    brain = tk.StringVar(value="local" if profile.get("brain") == "local" else "openai")
+    openai_key, fish_key = tk.StringVar(), tk.StringVar()
+    local_model = tk.StringVar(value=str(profile.get("local_model") or "qwen3:4b"))
+    state = tk.StringVar(value="")
+
+    kit.label(parent, "Чем JARVIS думает").pack(fill="x", pady=(2, 0))
+    kit.radio(parent, "Свой ключ OpenAI — полные возможности (платно, по тарифам OpenAI)", brain, "openai").pack(fill="x")
+    row = tk.Frame(parent, bg=PANEL)
+    row.pack(fill="x", padx=(24, 0))
+    kit.entry(row, openai_key, show="•").pack(side="left", fill="x", expand=True, ipady=3)
+    kit.link(row, "где взять ключ", "https://platform.openai.com/api-keys").pack(side="left", padx=8)
+    kit.note(parent, "Ключ OpenAI: " + ("уже сохранён; оставьте поле пустым, чтобы не менять." if jarvis_secrets.has("openai") else "не задан.")).pack(fill="x", padx=(24, 0))
+    kit.radio(parent, "Локальная модель Ollama — бесплатно и без интернета, но слабее и без поиска в сети", brain, "local").pack(fill="x", pady=(6, 0))
+    row = tk.Frame(parent, bg=PANEL)
+    row.pack(fill="x", padx=(24, 0))
+    kit.label(row, "модель:").pack(side="left")
+    kit.entry(row, local_model).pack(side="left", padx=6, ipady=2)
+    kit.link(row, "скачать Ollama", "https://ollama.com/download").pack(side="left", padx=8)
+
+    kit.label(parent, "Голос JARVIS").pack(fill="x", pady=(12, 0))
+    kit.note(parent, "Фирменный голос JARVIS — голос «ДЖАРВИС» сервиса Fish Audio. Нужен свой ключ: регистрация на fish.audio "
+                     "бесплатная, JARVIS использует бесплатную модель сервиса. Без ключа звучит только запасной голос Windows.").pack(fill="x")
+    row = tk.Frame(parent, bg=PANEL)
+    row.pack(fill="x")
+    kit.entry(row, fish_key, show="•").pack(side="left", fill="x", expand=True, ipady=3)
+    kit.link(row, "где взять ключ", "https://fish.audio/app/api-keys/").pack(side="left", padx=8)
+    kit.note(parent, "Ключ Fish Audio: " + ("уже сохранён; оставьте поле пустым, чтобы не менять." if jarvis_secrets.has("fish") else "не задан.")).pack(fill="x")
+
+    def store():
+        if openai_key.get().strip():
+            jarvis_secrets.set("openai", openai_key.get())
+            openai_key.set("")
+        if fish_key.get().strip():
+            jarvis_secrets.set("fish", fish_key.get())
+            fish_key.set("")
+        return {"brain": brain.get(), "local_model": local_model.get().strip() or "qwen3:4b"}
+
+    result = {}
+
+    def test_voice():
+        store()
+        state.set("Говорю…")
+        result.clear()
+        threading.Thread(target=lambda: result.update(text=voice_check()), daemon=True).start()
+        watch()
+
+    def watch():
+        try:
+            if "text" in result:
+                state.set(result["text"])
+            else:
+                parent.after(300, watch)
+        except Exception:
+            pass
+
+    row = tk.Frame(parent, bg=PANEL)
+    row.pack(fill="x", pady=(6, 0))
+    kit.button(row, "Проверить голос", test_voice).pack(side="left")
+    tk.Label(row, textvariable=state, bg=PANEL, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=10)
+    return store
+
+
+def wizard(master=None):
+    """Окно знакомства. Возвращает True, если владелец дошёл до конца. master — главное окно, если JARVIS уже открыт."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    profile = load() or {}
+    editing = bool(profile)
+    window = tk.Tk() if master is None else tk.Toplevel(master)
+    window.title("JARVIS • ЗНАКОМСТВО")
+    window.configure(bg=BG)
+    _center(window, 1060, 640)
+    window.minsize(900, 600)
+    kit = _Kit(tk, ttk)
+    kit.style(window)
+    _dark_title(window)
+    done = {"ok": False, "alive": True, "phase": 0.0}
+
+    left = tk.Canvas(window, bg="#05070b", highlightthickness=0, width=500)
+    left.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
+    scene = None
+    try:
+        from jarvis_scene import HologramScene
+        scene = HologramScene(left)
+    except Exception as error:
+        print("Profile: сцена —", type(error).__name__)
+
+    def animate():
+        if not done["alive"]:
+            return
+        done["phase"] += 0.04
+        if scene is not None:
+            try:
+                scene.draw(done["phase"], "speaking" if done["phase"] < 6 else "idle", True)
+            except Exception:
+                pass
+        window.after(40, animate)
+
+    panel = tk.Frame(window, bg=PANEL, highlightbackground=EDGE, highlightthickness=1, width=520)
+    panel.pack(side="left", fill="both", padx=10, pady=10)
+    panel.pack_propagate(False)
+    head = tk.Frame(panel, bg=PANEL)
+    head.pack(fill="x", padx=22, pady=(18, 0))
+    step_label = tk.Label(head, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 9, "bold"), anchor="w")
+    step_label.pack(fill="x")
+    body = tk.Frame(panel, bg=PANEL)
+    body.pack(fill="both", expand=True, padx=22, pady=8)
+    foot = tk.Frame(panel, bg=PANEL)
+    foot.pack(fill="x", padx=22, pady=(0, 18))
+    warn = tk.Label(foot, text="", bg=PANEL, fg="#ff9f7a", font=("Segoe UI", 9), anchor="w", justify="left", wraplength=470)
+    warn.pack(fill="x", pady=(0, 6))
+
+    v = {"name": tk.StringVar(value=profile.get("name", "")), "surname": tk.StringVar(value=profile.get("surname", "")),
+         "address": tk.StringVar(value=profile.get("address", "сэр")), "address_custom": tk.StringVar(value=profile.get("address_custom", "")),
+         "language": tk.StringVar(value=profile.get("language", "Русский")), "languages_extra": tk.StringVar(value=profile.get("languages_extra", "")),
+         "style": tk.StringVar(value=profile.get("style", STYLES[0])),
+         "remember": tk.BooleanVar(value=profile.get("remember", True)), "watch": tk.BooleanVar(value=profile.get("watch", False)),
+         "wake": tk.BooleanVar(value=profile.get("wake", True)), "updates": tk.BooleanVar(value=profile.get("updates", True))}
+    zone_now, zones = _timezones()
+    v["timezone"] = tk.StringVar(value=profile.get("timezone", zone_now))
+    texts, access = {}, {}
+    frames = []
+
+    def page(builder):
+        frame = tk.Frame(body, bg=PANEL)
+        builder(frame)
+        frames.append(frame)
+
+    def welcome(frame):
+        kit.title(frame, "Добро пожаловать").pack(fill="x", pady=(4, 8))
+        kit.note(frame, WELCOME, color=TEXT, size=11).pack(fill="x")
+        kit.note(frame, "\nЭто займёт пару минут. Всё, что вы расскажете, хранится только на этом компьютере. Электронная почта, "
+                        "регистрация на сервере и интернет для знакомства не нужны.\n\nПоля со звёздочкой обязательны, остальные можно "
+                        "пропустить и заполнить позже командой «Измени профиль».", size=10).pack(fill="x")
+
+    def person(frame):
+        kit.title(frame, "Как к вам обращаться").pack(fill="x", pady=(4, 8))
+        kit.label(frame, "Имя *").pack(fill="x")
+        first = kit.entry(frame, v["name"])
+        first.pack(fill="x", ipady=4)
+        frame.focus_first = first
+        kit.label(frame, "Фамилия (необязательно)").pack(fill="x", pady=(8, 0))
+        kit.entry(frame, v["surname"]).pack(fill="x", ipady=4)
+        kit.label(frame, "Обращение").pack(fill="x", pady=(12, 0))
+        for value, text in (("сэр", "Сэр"), ("господин", "Господин"), ("по имени", "По имени"), ("свой вариант", "Свой вариант:")):
+            kit.radio(frame, text, v["address"], value).pack(fill="x")
+        kit.entry(frame, v["address_custom"]).pack(fill="x", padx=(24, 0), ipady=3)
+        kit.note(frame, "Например: «мэм», «капитан», «доктор». Обращение звучит редко, не в каждой реплике.").pack(fill="x", padx=(24, 0))
+
+    def tongue(frame):
+        kit.title(frame, "Язык и время").pack(fill="x", pady=(4, 8))
+        kit.label(frame, "Основной язык").pack(fill="x")
+        kit.combo(frame, v["language"], LANGUAGES).pack(fill="x")
+        kit.note(frame, "На этом языке JARVIS отвечает и слушает команды голосом. Надписи в окнах и готовые служебные фразы — на русском.").pack(fill="x")
+        kit.label(frame, "Дополнительные языки (через запятую)").pack(fill="x", pady=(10, 0))
+        kit.entry(frame, v["languages_extra"]).pack(fill="x", ipady=4)
+        kit.label(frame, "Часовой пояс").pack(fill="x", pady=(10, 0))
+        kit.combo(frame, v["timezone"], zones, readonly=False).pack(fill="x")
+        kit.note(frame, "Время JARVIS берёт с часов этого компьютера; пояс нужен, чтобы понимать вас в разговоре о планах и поездках.").pack(fill="x")
+
+    def manner(frame):
+        kit.title(frame, "Стиль и интересы").pack(fill="x", pady=(4, 8))
+        kit.label(frame, "Предпочтительный стиль общения").pack(fill="x")
+        kit.combo(frame, v["style"], STYLES, readonly=False).pack(fill="x")
+        kit.label(frame, "Основные интересы").pack(fill="x", pady=(10, 0))
+        texts["interests"] = kit.text(frame, 3)
+        texts["interests"].insert("1.0", profile.get("interests", ""))
+        texts["interests"].pack(fill="x")
+        kit.label(frame, "Для чего вам помощник").pack(fill="x", pady=(10, 0))
+        texts["goals"] = kit.text(frame, 3)
+        texts["goals"].insert("1.0", profile.get("goals", ""))
+        texts["goals"].pack(fill="x")
+        kit.note(frame, "Например: учёба, работа с документами, код, финансы, порядок на компьютере.").pack(fill="x")
+
+    def keys(frame):
+        kit.title(frame, "Мозг и голос").pack(fill="x", pady=(4, 4))
+        access["store"] = _access_fields(kit, tk, frame, profile)
+        kit.note(frame, "Ключи хранятся в Диспетчере учётных данных Windows под вашей учётной записью. Этот шаг можно пропустить "
+                        "и вернуться к нему командой «Настройки».").pack(fill="x", pady=(8, 0))
+
+    def consent(frame):
+        kit.title(frame, "Ваши согласия").pack(fill="x", pady=(4, 8))
+        kit.check(frame, "Запоминать важное из моих слов (долгая память). Посмотреть, поправить и стереть можно командой «Окно памяти».", v["remember"]).pack(fill="x", pady=3)
+        kit.check(frame, "Ждать слово «Джарвис» через микрофон. Распознаётся на этом компьютере; пока слово не прозвучало, звук не сохраняется и не отправляется.", v["wake"]).pack(fill="x", pady=3)
+        kit.check(frame, "Вести журнал входов: когда за компьютером работали и какие программы были впереди. Без клавиш, текста и снимков экрана; хранится 30 дней только здесь.", v["watch"]).pack(fill="x", pady=3)
+        kit.check(frame, "Проверять обновления при запуске: запрос к странице обновлений, без передачи каких-либо данных о вас. Ставятся только по вашей команде.", v["updates"]).pack(fill="x", pady=3)
+        kit.note(frame, "\nJARVIS ничего не отправляет разработчику. В интернет уходят только ваши вопросы — тому сервису, чей ключ вы подключили "
+                        "(OpenAI, Fish Audio), и распознавание голосовых команд (Google). Действия на компьютере, которые нельзя отменить, "
+                        "JARVIS выполняет только после вашего «да».\n\nЛюбое согласие можно изменить позже в «Настройках».", size=10).pack(fill="x")
+
+    for builder in (welcome, person, tongue, manner, keys, consent):
+        page(builder)
+    current = {"index": 0}
+    back = kit.button(foot, "Назад", lambda: go(-1))
+    back.pack(side="left")
+    forward = kit.button(foot, "Далее", lambda: go(1), main=True)
+    forward.pack(side="right")
+
+    def show():
+        for frame in frames:
+            frame.pack_forget()
+        frame = frames[current["index"]]
+        frame.pack(fill="both", expand=True)
+        step_label.config(text=f"ЗНАКОМСТВО  ·  ШАГ {current['index'] + 1} ИЗ {len(frames)}")
+        back.config(state="normal" if current["index"] else "disabled")
+        forward.config(text="Начать знакомство" if current["index"] == 0 else "Завершить" if current["index"] == len(frames) - 1 else "Далее")
+        warn.config(text="")
+        target = getattr(frame, "focus_first", None)
+        if target is not None:
+            target.focus_set()
+
+    def collect():
+        result = dict(profile)
+        for key, variable in v.items():
+            value = variable.get()
+            result[key] = value.strip()[:200] if isinstance(value, str) else bool(value)
+        for key, widget in texts.items():
+            result[key] = " ".join(widget.get("1.0", "end-1c").split())[:600]
+        if access.get("store"):
+            result.update(access["store"]())
+        result.setdefault("created", datetime.datetime.now().isoformat(timespec="seconds"))
+        result["version"] = 1
+        return result
+
+    def go(step):
+        if step > 0 and current["index"] == 1:
+            if not v["name"].get().strip():
+                warn.config(text="Назовите, пожалуйста, имя — без него знакомства не выйдет.")
+                return
+            if v["address"].get() == "свой вариант" and not v["address_custom"].get().strip():
+                warn.config(text="Впишите свой вариант обращения или выберите другой.")
+                return
+        if step > 0 and current["index"] == 4 and access.get("store"):
+            access["store"]()
+            import jarvis_secrets
+            if not jarvis_secrets.has("fish") and not done.get("voice_warned"):
+                done["voice_warned"] = True
+                warn.config(text="Без ключа Fish Audio фирменного голоса не будет — только запасной голос Windows.\n"
+                                 "Нажмите «Далее» ещё раз, чтобы продолжить без него; ключ можно добавить позже в «Настройках».")
+                return
+        if step > 0 and current["index"] == len(frames) - 1:
+            result = collect()
+            save(result)
+            apply_consents(result)
+            done["ok"] = True
+            close()
+            return
+        current["index"] = max(0, min(len(frames) - 1, current["index"] + step))
+        show()
+
+    def close():
+        done["alive"] = False
+        window.destroy()
+
+    window.protocol("WM_DELETE_WINDOW", close)
+    window.bind("<Return>", lambda event: None if isinstance(event.widget, tk.Text) else go(1))
+    show()
+    animate()
+    if not editing:
+        window.after(600, lambda: say(WELCOME))
+    if master is None:
+        window.mainloop()
+        if done["ok"]:
+            _first["run"] = True
+            refresh_core()
+    else:
+        window.transient(master)
+        window.grab_set()
+        master.wait_window(window)
+    return done["ok"]
+
+
+def settings_window(master=None, app=None):
+    """Окно настроек: ключи, мозг, голос, согласия, копия, сброс."""
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    profile = load() or {}
+    window = tk.Tk() if master is None else tk.Toplevel(master)
+    window.title("JARVIS • НАСТРОЙКИ")
+    window.configure(bg=BG)
+    _center(window, 620, 760)
+    kit = _Kit(tk, ttk)
+    kit.style(window)
+    _dark_title(window)
+    panel = tk.Frame(window, bg=PANEL, highlightbackground=EDGE, highlightthickness=1)
+    panel.pack(fill="both", expand=True, padx=10, pady=10)
+    body = tk.Frame(panel, bg=PANEL)
+    body.pack(fill="both", expand=True, padx=20, pady=14)
+    kit.title(body, "Настройки").pack(fill="x", pady=(0, 6))
+    store = _access_fields(kit, tk, body, profile)
+    remember, watch, wake = (tk.BooleanVar(value=profile.get("remember", True)), tk.BooleanVar(value=profile.get("watch", False)),
+                             tk.BooleanVar(value=profile.get("wake", True)))
+    updates = tk.BooleanVar(value=profile.get("updates", True))
+    kit.label(body, "Согласия").pack(fill="x", pady=(12, 0))
+    kit.check(body, "Запоминать важное из моих слов (долгая память)", remember).pack(fill="x")
+    kit.check(body, "Ждать слово «Джарвис» через микрофон", wake).pack(fill="x")
+    kit.check(body, "Вести журнал входов за компьютер", watch).pack(fill="x")
+    kit.check(body, "Проверять обновления при запуске", updates).pack(fill="x")
+    state = tk.StringVar(value="")
+    tk.Label(body, textvariable=state, bg=PANEL, fg=AMBER, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=540).pack(fill="x", pady=(8, 0))
+
+    def apply(reopen):
+        fresh = update(**store(), remember=bool(remember.get()), watch=bool(watch.get()), wake=bool(wake.get()), updates=bool(updates.get()))
+        apply_consents(fresh)
+        if reopen and app is not None:
+            window.destroy()
+            restart(app)
+        elif reopen:
+            window.destroy()
+        else:
+            state.set("Сохранено. Ключи и выбор «мозга» начнут работать после перезапуска JARVIS.")
+
+    def copy():
+        state.set("Делаю копию…")
+        window.update_idletasks()
+        try:
+            target, count = backup()
+            state.set(f"Копия готова: {target} (файлов: {count}). Ключей в ней нет.")
+        except Exception as error:
+            state.set(f"Копию сделать не удалось: {type(error).__name__}.")
+
+    def reset():
+        if not messagebox.askyesno("JARVIS", "Стереть профиль, память, разговоры, проекты, навыки, расписание и ключи?\n\n"
+                                             "Перед этим я сам сделаю резервную копию в Documents\\JARVIS-Копии. "
+                                             "Папка JARVIS-Работа с готовыми файлами останется.", icon="warning", parent=window):
+            return
+        if not messagebox.askyesno("JARVIS", "Точно стереть? После этого JARVIS познакомится с вами заново.", icon="warning", parent=window):
+            return
+        try:
+            backup()
+        except Exception:
+            if not messagebox.askyesno("JARVIS", "Резервную копию сделать не удалось. Всё равно стереть?", icon="warning", parent=window):
+                return
+        window.destroy()
+        if app is not None:
+            restart(app, wipe=True)
+        else:
+            wipe_everything()
+
+    def look_for_update():
+        import jarvis_update
+        state.set("Проверяю обновления…")
+        window.update_idletasks()
+        found = jarvis_update.check(force=True)
+        state.set(found["text"])
+        if found["status"] == "available" and messagebox.askyesno("JARVIS", found["text"] + "\n\nПоставить сейчас?", parent=window):
+            state.set(jarvis_update.start(app))
+            if app is None:
+                window.after(3500, window.destroy)
+
+    row = tk.Frame(body, bg=PANEL)
+    row.pack(fill="x", pady=(10, 0))
+    try:
+        import jarvis_update
+        tk.Label(row, text="Версия " + jarvis_update.product()["version"] + " · канал " + jarvis_update.CHANNELS[jarvis_update.channel()],
+                 bg=PANEL, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        kit.button(row, "Проверить обновления", look_for_update).pack(side="left", padx=10)
+    except Exception as error:
+        print("Profile: обновления —", type(error).__name__)
+    row = tk.Frame(body, bg=PANEL)
+    row.pack(fill="x", pady=(8, 0))
+    kit.button(row, "Окно памяти", lambda: memory_window(window)).pack(side="left")
+    kit.button(row, "Резервная копия", copy).pack(side="left", padx=8)
+    kit.button(row, "Сбросить профиль…", reset).pack(side="left")
+    row = tk.Frame(body, bg=PANEL)
+    row.pack(fill="x", side="bottom")
+    kit.button(row, "Сохранить и перезапустить" if app is not None else "Сохранить и закрыть", lambda: apply(True), main=True).pack(side="right")
+    kit.button(row, "Сохранить", lambda: apply(False)).pack(side="right", padx=8)
+    if master is None:
+        window.mainloop()
+    return window
+
+
+def memory_window(master=None):
+    """Все запомненные факты: поправить, удалить по одному, стереть все, выключить запоминание."""
+    import tkinter as tk
+    from tkinter import messagebox, simpledialog, ttk
+    import jarvis_memory
+
+    window = tk.Tk() if master is None else tk.Toplevel(master)
+    window.title("JARVIS • ПАМЯТЬ")
+    window.configure(bg=BG)
+    _center(window, 820, 600)
+    kit = _Kit(tk, ttk)
+    kit.style(window)
+    _dark_title(window)
+    panel = tk.Frame(window, bg=PANEL, highlightbackground=EDGE, highlightthickness=1)
+    panel.pack(fill="both", expand=True, padx=10, pady=10)
+    kit.title(panel, "Что я о вас помню").pack(fill="x", padx=18, pady=(14, 2))
+    info = tk.StringVar()
+    tk.Label(panel, textvariable=info, bg=PANEL, fg=MUTED, font=("Segoe UI", 9), anchor="w", justify="left").pack(fill="x", padx=18)
+    box = tk.Listbox(panel, bg=FIELD, fg=INK, selectbackground=GOLD, selectforeground="#17100a", relief="flat", font=("Segoe UI", 10),
+                     highlightthickness=1, highlightbackground=EDGE, activestyle="none")
+    box.pack(fill="both", expand=True, padx=18, pady=8)
+    facts, notes = [], []
+    notes_file = DATA / "Данные" / "memory.json"   # заметки команды «Запомни: …»
+
+    def read_notes():
+        try:
+            rows = json.loads(notes_file.read_text("utf-8"))
+            return [str(row) for row in rows] if isinstance(rows, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def write_notes(rows):
+        notes_file.parent.mkdir(parents=True, exist_ok=True)
+        notes_file.write_text(json.dumps(rows, ensure_ascii=False), "utf-8")
+
+    def refresh():
+        facts[:] = jarvis_memory.load()
+        notes[:] = read_notes()
+        box.delete(0, "end")
+        for fact in facts:
+            box.insert("end", f"{fact.get('added') or '—'}   {fact['text']}")
+        for note in notes:
+            box.insert("end", f"заметка   {note}")
+        info.set(f"Фактов: {len(facts)}, заметок «Запомни»: {len(notes)}. Запоминание {'включено' if jarvis_memory.enabled() else 'выключено'}. "
+                 f"Хранится только на этом компьютере: {jarvis_memory.STORE}")
+
+    def chosen():
+        picked = box.curselection()
+        return picked[0] if picked else None
+
+    def edit():
+        index = chosen()
+        if index is None:
+            return
+        if index >= len(facts):
+            place = index - len(facts)
+            text = simpledialog.askstring("JARVIS", "Как записать эту заметку:", initialvalue=notes[place], parent=window)
+            own = read_notes()
+            if text and text.strip() and not jarvis_memory.SECRET.search(text) and place < len(own) and own[place] == notes[place]:
+                own[place] = " ".join(text.split())[:300]
+                write_notes(own)
+            refresh()
+            return
+        text = simpledialog.askstring("JARVIS", "Как записать этот факт:", initialvalue=facts[index]["text"], parent=window)
+        if text and jarvis_memory.tidy(text) and not jarvis_memory.SECRET.search(text):
+            with jarvis_memory.LOCK:
+                own = jarvis_memory.load()
+                if index < len(own) and own[index]["text"] == facts[index]["text"]:
+                    own[index]["text"] = jarvis_memory.tidy(text)
+                    jarvis_memory.save(own)
+            refresh()
+
+    def remove():
+        index = chosen()
+        if index is None:
+            return
+        if index >= len(facts):
+            place, own = index - len(facts), read_notes()
+            if place < len(own) and own[place] == notes[place]:
+                del own[place]
+                write_notes(own)
+            refresh()
+            return
+        with jarvis_memory.LOCK:
+            own = jarvis_memory.load()
+            if index < len(own) and own[index]["text"] == facts[index]["text"]:
+                del own[index]
+                jarvis_memory.save(own)
+        refresh()
+
+    def add():
+        text = simpledialog.askstring("JARVIS", "Что запомнить (одним предложением):", parent=window)
+        if text:
+            jarvis_memory.add(text)
+            refresh()
+
+    def clear():
+        if messagebox.askyesno("JARVIS", "Стереть все запомненные факты и заметки? Вернуть их можно будет только из резервной копии.", icon="warning", parent=window):
+            jarvis_memory.save([])
+            write_notes([])
+            refresh()
+
+    def toggle():
+        fresh = update(remember=not jarvis_memory.enabled())
+        apply_consents(fresh)
+        refresh()
+
+    row = tk.Frame(panel, bg=PANEL)
+    row.pack(fill="x", padx=18, pady=(0, 14))
+    for text, command in (("Добавить", add), ("Изменить", edit), ("Удалить", remove), ("Стереть всё", clear), ("Запоминание: вкл/выкл", toggle)):
+        kit.button(row, text, command).pack(side="left", padx=(0, 8))
+    box.bind("<Double-Button-1>", lambda event: edit())
+    refresh()
+    if master is None:
+        window.mainloop()
+    return window
+
+
+# ---------------------------------------------------------------- команды
+
+NAME = re.compile(r"^\s*(?:эй[, ]+)?(?:джарвис|jarvis)[\s,.!:—-]*", re.I)
+SETTINGS = {"настройки", "настройки джарвиса", "настройки jarvis", "ключи", "открой настройки", "настройки ключей", "подключи ключ"}
+PROFILE = {"мой профиль", "профиль", "покажи профиль", "покажи мой профиль"}
+EDIT = {"измени профиль", "изменить профиль", "познакомимся заново", "новое знакомство"}
+MEMORY = {"окно памяти", "редактор памяти", "память окном", "покажи память окном", "открой память"}
+BACKUP = {"резервная копия", "сделай резервную копию", "создай резервную копию", "копия данных"}
+RESET = {"сбрось профиль", "сбросить профиль", "сотри профиль", "полный сброс"}
+CONFIRM = "подтверждаю сброс профиля"
+VOICE = {"проверь голос", "проверка голоса", "тест голоса"}
+BRAIN = re.compile(r"^мозг\s*[:—-]?\s*(локальн\w*|ollama|оллама|openai|опенаи|облачн\w*)$", re.I)
+COMFYUI = re.compile(r"^папка comfyui\s*[:—-]\s*(.+)$", re.I)
+CLOSE = re.compile(r"^(закрой папку|открой папку для (?:jarvis|джарвиса?))\s*[:—-]\s*(.+)$", re.I)
+
+
+def handle(text, app=None):
+    """Ответ на команду профиля или None."""
+    raw = NAME.sub("", str(text or "")).strip()
+    clean = " ".join(raw.casefold().replace("ё", "е").split()).strip(" .!?")
+    if not clean:
+        return None
+    if clean in SETTINGS:
+        if app is None:
+            return "Окно настроек открывается из окна JARVIS."
+        app.ui_queue.put(lambda: settings_window(app.root, app))
+        return "Открываю настройки."
+    if clean in PROFILE:
+        return summary()
+    if clean in EDIT:
+        if app is None:
+            return "Знакомство открывается из окна JARVIS."
+
+        def again():
+            if wizard(app.root):
+                app.append_message("assistant", "Профиль обновлён. Новое обращение и язык действуют сразу; ключи и «мозг» — после перезапуска.")
+        app.ui_queue.put(again)
+        return "Открываю знакомство. Прежние данные останутся, пока вы их не измените."
+    if clean in MEMORY:
+        if app is None:
+            return "Окно памяти открывается из окна JARVIS."
+        app.ui_queue.put(lambda: memory_window(app.root))
+        return "Открываю память."
+    if clean in BACKUP:
+        try:
+            target, count = backup()
+        except Exception as error:
+            return f"Копию сделать не удалось: {type(error).__name__}."
+        return f"Готово, сэр. Резервная копия: {target} — файлов: {count}. Ключей в ней нет, они хранятся в Windows."
+    if clean in RESET:
+        return ("Сэр, это сотрёт профиль, память, разговоры, проекты, навыки, расписание и ключи; папка JARVIS-Работа останется. "
+                f"Перед этим я сделаю резервную копию. Если уверены, напечатайте: «{CONFIRM}».")
+    if clean == CONFIRM:
+        try:
+            backup()
+        except Exception:
+            return "Резервную копию сделать не удалось, поэтому ничего не стираю. Сброс доступен в окне «Настройки»."
+        if not restart(app, wipe=True):
+            return "Не удалось запустить сброс."
+        return "Копия сделана. Стираю данные и открываю знакомство заново."
+    if clean in VOICE:
+        return VOICE_TEST
+    found = BRAIN.match(clean)
+    if found:
+        local = found[1].startswith(("локальн", "ollama", "оллама"))
+        update(brain="local" if local else "openai")
+        return ("Мозг: локальная модель. " if local else "Мозг: OpenAI. ") + "Подействует после перезапуска JARVIS — проще всего через «Настройки»."
+    found = COMFYUI.match(raw)
+    if found:
+        return set_comfy(found[1])
+    found = CLOSE.match(raw)
+    if found:
+        return close_folder(found[2], closed=found[1].casefold().startswith("закрой"))
+    if clean in ("закрытые папки", "покажи закрытые папки"):
+        items = closed_folders()
+        return "Закрытые папки:\n" + "\n".join(f"— {item}" for item in items) if items else "Закрытых папок нет. Добавить: «Закрой папку: <полный путь>»."
+    return None
+
+
+def refresh_apps():
+    """Список установленных программ этого компьютера — для «Открой …». Пишется в фоне, раз в неделю."""
+    target = DATA / "Данные" / "start-apps.json"
+    try:
+        if target.is_file() and time.time() - target.stat().st_mtime < 7 * 86400:
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                               "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress"],
+                              capture_output=True, timeout=60, creationflags=0x08000000)
+        rows = json.loads(done.stdout.decode("utf-8", "replace") or "[]")
+        if isinstance(rows, dict):
+            rows = [rows]
+        if rows:
+            target.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def install(core=None, app=None):
+    """Команды профиля — в окно JARVIS. Ставится перед охраной: под замком эти команды не выполняются."""
+    if core is not None and not getattr(core.process_command, "jarvis_profile", False):
+        process = core.process_command
+
+        def with_profile(command):
+            reply = handle(command, app) if isinstance(command, str) else None
+            if reply is not None:
+                core.speak(reply)
+                return True
+            return process(command)
+
+        with_profile.jarvis_profile = True
+        core.process_command = with_profile
+    if app is not None and not getattr(app.append_message, "jarvis_profile", False):
+        shown = app.append_message
+
+        def addressed(role, text, *rest, **more):
+            return shown(role, address_filter(text) if role != "user" else text, *rest, **more)
+
+        addressed.jarvis_profile = True
+        app.append_message = addressed
+    threading.Thread(target=refresh_apps, daemon=True).start()
+    if app is not None and not setting("wake", True):
+        try:  # владелец не разрешил ждать слово-активацию: микрофон включается только кнопкой «ГОВОРИТЬ»
+            app.wake_enabled.clear()
+            app.pause_button.config(text="МИКРОФОН: ВЫКЛ")
+        except Exception:
+            pass
+
+
+def _wait_parent(pid, seconds=20):
+    import ctypes
+    handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, int(pid))
+    if handle:
+        ctypes.windll.kernel32.WaitForSingleObject(handle, int(seconds * 1000))
+        ctypes.windll.kernel32.CloseHandle(handle)
+    time.sleep(0.6)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2 and sys.argv[1] in ("--reopen", "--wipe"):
+        _wait_parent(sys.argv[2])
+        if sys.argv[1] == "--wipe":
+            wipe_everything()
+        subprocess.Popen([python(), str(APP / "jarvis.py")], cwd=str(APP))
+    elif "--settings" in sys.argv:
+        sys.path.insert(0, str(APP))
+        import jarvis_secrets
+        jarvis_secrets.apply_env()
+        settings_window() if exists() else wizard()
+    else:
+        print(summary())

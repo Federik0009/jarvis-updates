@@ -1,0 +1,404 @@
+"""Сообщения подряд — как в обычной переписке: JARVIS занят, а владелец продолжает писать в то же окно.
+
+Раньше текст, отправленный, пока JARVIS думает или говорит, пропадал: окно его не принимало. Теперь:
+  - сообщение, отправленное во время работы, сразу появляется в ленте с пометкой «в очереди» и ждёт;
+  - несколько сообщений подряд складываются в одно задание — JARVIS берёт его, как только освободится;
+  - короткие команды («да», «нет», «молчи», «стоп поручение») не склеиваются с остальными; «стоп», «хватит», «тихо»,
+    отправленные во время ответа, сразу обрывают речь (и больше ничего: идущее поручение останавливает «стоп поручение»);
+  - файл, отправленный во время работы, уходит сам, когда JARVIS освободится;
+  - пока идёт поручение, его можно дополнять обычным сообщением: «К поручению: …», «Ещё …», «Также …»,
+    «Добавь слайд …», «Сделай тёмный стиль» — JARVIS передаёт слова в идущее поручение и не закончит его,
+    пока не учтёт их. Вопросы и команды компьютеру («сделай громче») идут обычным путём.
+
+Безопасность (не ослаблять):
+  - очередь не обходит замок: сообщения идут тем же входом (process_command → охрана); при закрытом замке
+    очередь ничего не принимает и ничего не отправляет;
+  - дополнение — только слова владельца из главного окна или голосом; правила поручений (рабочая зона, «да» на
+    действия вне её, закрытые папки) не меняются: их проверяет код инструментов, а не текст;
+  - сообщение с вложенным файлом дополнением не становится; очередь — не больше 20 сообщений;
+  - модуль ничего не пишет на диск, кроме строки о дополнении в журнале поручения, и никуда не обращается.
+Подключается из jarvis_attach.install() перед охраной. Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_queue.py "текст сообщения"   (покажет, уйдёт ли оно в идущее поручение)
+"""
+import re
+import sys
+import threading
+from datetime import datetime
+
+LOCK = threading.RLock()
+PENDING, SHOWN = [], []  # ждут своей очереди · уже показаны в ленте (чтобы окно не вывело их второй раз)
+STATE = {"deferred": False}
+MAX_WAITING, MAX_TEXT, MAX_NOTE = 20, 8000, 2000
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+SOLO = re.compile(r"^(?:стоп|отмена|отмени|останови|прекрати|хватит|достаточно|тихо|тише|да|нет|ок|окей|молчи|замолчи|помолчи|говори|"
+                  r"без голоса|с голосом|только текст|подтверждаю|выход|выключись)\b", re.I)
+QUIET = {"стоп", "хватит", "достаточно", "тихо", "тише", "замолчи", "молчи", "помолчи", "остановись"}
+MARK = re.compile(r"^(?:к\s+поручению|к\s+задаче|к\s+заданию|в\s+поручение|дополнение|уточнение|добавление|правка|поправка)"
+                  r"\s*(?:[:,—–]|\s-\s|\s)\s*(.+)$", re.I | re.S)
+MORE = re.compile(r"^(?:и\s+|а\s+)?(?:ещё|еще|также|кстати|плюс)\b", re.I)
+VERB = re.compile(r"^(?:и\s+|а\s+|нет,?\s+|только\s+|лучше\s+|пожалуйста,?\s+)*(?:добавь|допиши|дополни|учти|измени|поменяй|замени|исправь|"
+                  r"поправь|убери|удали|сделай|переделай|перепиши|сократи|увеличь|уменьши|переименуй|назови|используй|вставь|оставь|"
+                  r"пусть|не\s+надо|не\s+нужно|не\s+делай|не\s+добавляй|вместо|нужн[оаы]|надо)\b", re.I)
+THING = re.compile(r"слайд|презентац|документ|файл|\bpdf\b|\bпдф|\bword\b|ворд|\bexcel\b|эксел|таблиц|\bкод|скрипт|программ|отч[её]т|"
+                   r"текст|страниц|заголов|назван|стил|шрифт|цвет|\bфон|раздел|\bглав|пункт|абзац|кнопк|сайт|памятк|списо?к|итог|вывод|"
+                   r"формул|колонк|столб|строк|график|диаграмм|пример|источник|ссылк|вариант|верси|поручени|задач|задани", re.I)
+QUESTION = re.compile(r"^(?:вопрос\b|кто\b|что\b|где\b|когда\b|почему\b|зачем\b|как\b|сколько\b|какой\b|какая\b|какое\b|какие\b|чей\b|"
+                      r"можно ли\b|умеешь\b|ты\b|а что\b|а как\b|а где\b|а когда\b|а почему\b|расскажи\b|объясни\b|покажи\b)", re.I)
+REFUSAL = "ещё выполняю прошлое поручение"
+HEAD = ("Дополнение владельца к этому поручению (он прислал его, пока ты работал; это его слова — учти их: поправь план и уже "
+        "сделанное, если нужно, и скажи об этом в отчёте):")
+LATE = "Сэр, это дополнение пришло, когда поручение уже заканчивалось, — оно не учтено: «{}». Повторите его отдельным сообщением."
+
+
+def strip(text):
+    return NAME.sub("", " ".join(str(text or "").split())).strip()
+
+
+def solo(text):
+    """Короткая команда, которую нельзя склеивать с соседними сообщениями."""
+    clean = strip(text)
+    return len(clean.split()) <= 4 and "\n" not in str(text).strip() and bool(SOLO.match(clean))
+
+
+def quiet(text):
+    return strip(text).casefold().strip(" .!?,") in QUIET
+
+
+def groups(messages):
+    """Сообщения подряд → задания: обычные склеиваются в одно, короткие команды идут отдельно."""
+    result, run = [], []
+    for message in messages:
+        if solo(message):
+            if run:
+                result.append("\n".join(run))
+                run = []
+            result.append(str(message))
+        else:
+            run.append(str(message))
+    if run:
+        result.append("\n".join(run))
+    return result
+
+
+def system(text):
+    """Команда компьютеру («сделай громче») — её выполняет jarvis_system, в поручение она не идёт."""
+    for name, check in (("jarvis_system", "understand"), ("jarvis_brief", "control")):
+        module = sys.modules.get(name)
+        try:
+            if module is not None and getattr(module, check)(text) is not None:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def followup(text):
+    """Разбор сообщения, пришедшего во время поручения: ('explicit' | 'words', текст дополнения) или None."""
+    raw = NAME.sub("", str(text or "").strip()).strip()
+    if not raw or len(raw) > MAX_TEXT:
+        return None
+    found = MARK.match(raw)
+    if found and found[1].strip():
+        return "explicit", found[1].strip()
+    first = raw.split("\n")[0].strip()
+    if raw.rstrip().endswith("?") or QUESTION.match(first) or system(raw):
+        return None
+    words = len(raw.split())
+    if MORE.match(first) and words >= 3:
+        rest = MORE.sub("", first, count=1).lstrip(" ,—–-")
+        if QUESTION.match(rest) or re.match(r"раз\b", rest, re.I) or system(rest):
+            return None  # «кстати, какая погода», «ещё раз», «ещё сделай громче» — не про поручение
+        return "words", raw
+    if VERB.match(first) and THING.search(raw) and words >= 2:
+        return "words", raw
+    return None
+
+
+def running(pilot):
+    try:
+        return bool(pilot.task) and not pilot.waiting and not pilot.cancel.is_set()
+    except Exception:
+        return False
+
+
+def ready(pilot):
+    """Дополнения доходят до поручения только через мастерскую (jarvis_work) с нашей обёрткой запросов."""
+    work = sys.modules.get("jarvis_work")
+    return bool(work and isinstance(getattr(pilot, "core", None), work.Core) and getattr(work.Responses.create, "jarvis_queue", False))
+
+
+def accept(pilot, note):
+    note = str(note).strip()[:MAX_NOTE]
+    with LOCK:
+        pilot.__dict__.setdefault("owner_notes", []).append(note)
+    try:
+        pilot.note("ДОПОЛНЕНИЕ ВЛАДЕЛЬЦА (принято): " + note)
+    except Exception:
+        pass
+    return note
+
+
+def take(pilot):
+    with LOCK:
+        notes = list(pilot.__dict__.get("owner_notes") or [])
+        pilot.__dict__["owner_notes"] = []
+    return notes
+
+
+def waiting(pilot):
+    with LOCK:
+        return bool(pilot.__dict__.get("owner_notes"))
+
+
+def inject(history, notes, pilot):
+    """Кладёт слова владельца в историю поручения — модель увидит их на следующем шаге."""
+    history.append({"role": "user", "content": HEAD + "\n" + "\n".join("— " + note for note in notes)})
+    try:
+        if pilot.task:  # приёмка работы сверяется с задачей — пусть видит и дополнения
+            pilot.task = str(pilot.task) + "".join("\nДополнение владельца: " + note for note in notes)
+        pilot.note("ДОПОЛНЕНИЕ ПЕРЕДАНО В ПОРУЧЕНИЕ: " + " | ".join(notes))
+        work = pilot.__dict__.get("work")
+        if isinstance(work, dict) and work.get("files"):
+            work["passed"] = False  # работа изменится — приёмка проверит её заново
+    except Exception:
+        pass
+
+
+def step(request):
+    return any(isinstance(tool, dict) and tool.get("name") == "finish" for tool in request.get("tools") or [])
+
+
+def closing(response):
+    """Ответ, которым поручение закончится: вызов finish или текст без вызовов."""
+    calls = [item for item in getattr(response, "output", None) or [] if getattr(item, "type", None) == "function_call"]
+    return not calls or any(getattr(call, "name", "") == "finish" for call in calls)
+
+
+def install_missions(core, auto):
+    import jarvis_auto
+    import jarvis_work
+
+    if not getattr(jarvis_work.Responses.create, "jarvis_queue", False):
+        create = jarvis_work.Responses.create
+
+        def create_with_notes(self, **request):
+            history = request.get("input")
+            mission = isinstance(history, list) and step(request)
+            try:
+                if mission and len(history) > 1 and waiting(self.pilot):
+                    inject(history, take(self.pilot), self.pilot)
+            except Exception as error:
+                print("Queue/inject:", type(error).__name__)
+            response = create(self, **request)
+            try:  # дополнение пришло, пока модель думала, а она уже завершает — пусть сначала учтёт его
+                if mission and waiting(self.pilot) and closing(response) and not self.pilot.cancel.is_set():
+                    inject(history, take(self.pilot), self.pilot)
+                    response = create(self, **request)
+            except Exception as error:
+                print("Queue/again:", type(error).__name__)
+            return response
+
+        create_with_notes.jarvis_queue = True
+        jarvis_work.Responses.create = create_with_notes
+    if not getattr(jarvis_auto.Autopilot.run, "jarvis_queue", False):
+        run = jarvis_auto.Autopilot.run
+
+        def run_with_notes(self, task):
+            try:
+                return run(self, task)
+            finally:
+                late = take(self)
+                if late:
+                    try:
+                        self.announce(LATE.format("; ".join(late)[:600]))
+                    except Exception as error:
+                        print("Queue/late:", type(error).__name__)
+
+        run_with_notes.__dict__.update(getattr(run, "__dict__", {}))
+        run_with_notes.jarvis_queue = True
+        jarvis_auto.Autopilot.run = run_with_notes
+    if auto is not None and not getattr(auto.handle, "jarvis_queue", False):
+        original = auto.handle
+
+        def handle(text, files=()):
+            found = None
+            try:
+                if not files and isinstance(text, str) and running(auto) and ready(auto):
+                    found = followup(text)
+            except Exception as error:
+                print("Queue/followup:", type(error).__name__)
+            if found and found[0] == "explicit":
+                note = accept(auto, found[1])
+            else:
+                reply = original(text, files)
+                raw = NAME.sub("", str(text).strip())
+                try:
+                    anew = (isinstance(reply, str) and REFUSAL in reply and not jarvis_auto.START.match(raw)
+                            and not files and running(auto) and ready(auto))  # «сделай ещё PDF» во время поручения — это дополнение
+                except Exception:
+                    anew = False
+                if anew:
+                    note = accept(auto, raw)
+                elif reply is None and found and running(auto):
+                    note = accept(auto, found[1])
+                else:
+                    return reply
+            shown = note if len(note) <= 160 else note[:160].rsplit(" ", 1)[0] + "…"
+            return f"Добавил к поручению, сэр: «{shown}». Учту на ближайшем шаге."
+
+        handle.__dict__.update(getattr(original, "__dict__", {}))
+        handle.jarvis_queue = True
+        auto.handle = handle
+    if core is not None and auto is not None and not getattr(core.current_instructions, "jarvis_queue", False):
+        persona = core.current_instructions
+
+        def instructions():
+            text = persona()
+            try:
+                if auto.task:
+                    task = " ".join(str(auto.task).split())[:200]
+                    text += (f"\nСейчас в фоне выполняется поручение: «{task}». Из этого разговора ты изменить его не можешь. Если владелец "
+                             "просит что-то добавить или поменять именно в этом поручении — не обещай сделать, а скажи одной фразой: "
+                             "«Чтобы я учёл это в поручении, начните сообщение со слов “К поручению:”».\n")
+            except Exception:
+                pass
+            return text
+
+        instructions.__dict__.update(persona.__dict__)
+        instructions.jarvis_queue = True
+        core.current_instructions = instructions
+
+
+def install_window(app, auto=None, chosen=None):
+    import tkinter as tk
+
+    previous = app.submit_text
+    chosen = chosen if chosen is not None else []
+
+    def locked():
+        guard = sys.modules.get("jarvis_guard")
+        try:
+            return bool(guard and guard.locked())
+        except Exception:
+            return False
+
+    def hush():
+        try:
+            import jarvis_speech
+
+            jarvis_speech.SKIP.set()
+        except Exception:
+            pass
+
+    def submit(event=None):
+        try:
+            text = app.entry.get("1.0", "end-1c").strip()
+            with LOCK:
+                behind = bool(PENDING)
+            if not (app.busy or behind) or locked() or not (text or chosen):
+                return previous(event)
+            if chosen:  # с файлом: отправится сам, как только JARVIS освободится
+                STATE["deferred"] = True
+                app.status.set("ФАЙЛ В ОЧЕРЕДИ — ОТПРАВЛЮ, КАК ТОЛЬКО ОСВОБОЖУСЬ")
+                return "break"
+            if len(text) > MAX_TEXT:
+                app.status.set("СООБЩЕНИЕ СЛИШКОМ ДЛИННОЕ ДЛЯ ОЧЕРЕДИ — ДОЖДИТЕСЬ ОТВЕТА")
+                return "break"
+            with LOCK:
+                if len(PENDING) >= MAX_WAITING:
+                    app.status.set("ОЧЕРЕДЬ ПОЛНА — ДОЖДИТЕСЬ ОТВЕТА")
+                    return "break"
+            app.entry.delete("1.0", "end")
+            app.append_message("user", text, datetime.now().strftime("%H:%M") + " · в очереди")
+            if quiet(text):
+                hush()  # «стоп», «тихо» — речь обрывается сразу, как по Esc
+                if not system(text):
+                    return "break"  # только тишина: поручение останавливает «стоп поручение», а не это слово
+            with LOCK:
+                PENDING.append(text)
+            return "break"
+        except Exception as error:
+            print("Queue/submit:", type(error).__name__)
+            return previous(event)
+
+    def tick():
+        if app.stop_event.is_set():
+            return
+        try:
+            if not app.busy and app.typed_commands.empty() and not locked():
+                command = None
+                with LOCK:
+                    if PENDING:
+                        command = groups(PENDING)[0]
+                        count = 1 if solo(PENDING[0]) else next((i for i, m in enumerate(PENDING) if solo(m)), len(PENDING))
+                        del PENDING[:count]
+                        SHOWN.append(command)
+                        del SHOWN[:-5]
+                if command is not None:
+                    app.typed_commands.put(command)
+                    app.listen_event.set()
+                elif STATE["deferred"]:
+                    STATE["deferred"] = False
+                    if chosen:
+                        previous(None)
+        except Exception as error:
+            print("Queue/tick:", type(error).__name__)
+        try:
+            app.root.after(150, tick)
+        except tk.TclError:
+            pass
+
+    shown = app.append_message
+
+    def append_message(role, text, *args, **kwargs):
+        if role == "user":
+            with LOCK:
+                for index, item in enumerate(SHOWN):
+                    if item is text or item == str(text):  # уже в ленте с пометкой «в очереди»
+                        del SHOWN[index]
+                        return None
+        return shown(role, text, *args, **kwargs)
+
+    append_message.__dict__.update(getattr(shown, "__dict__", {}))
+    append_message.jarvis_queue = True
+    app.append_message = append_message
+    app.submit_text = submit
+    app.entry.bind("<Return>", submit)
+    for child in app.button.master.winfo_children():
+        if isinstance(child, tk.Button) and str(child.cget("text")).strip().upper() == "ОТПРАВИТЬ":
+            child.configure(command=submit)
+    app.root.after(150, tick)
+    app.queue_submit = submit
+    return submit
+
+
+def install(core=None, app=None, auto=None, chosen=None):
+    """Ставит очередь сообщений и дополнения к поручению. Прежние файлы не меняются — дополнения только в памяти."""
+    if auto is not None:
+        try:
+            install_missions(core, auto)
+        except Exception as error:
+            print("Queue: поручения —", error)
+    if app is not None and not getattr(app, "queue_submit", None):
+        try:
+            install_window(app, auto, chosen)
+        except Exception as error:
+            print("Queue: окно —", error)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) < 2:
+        print(__doc__)
+    else:
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            import jarvis_system  # noqa: F401 — чтобы команды компьютеру узнавались так же, как в окне
+        except Exception:
+            pass
+        message = " ".join(sys.argv[1:])
+        verdict = followup(message)
+        print("во время поручения →", f"дополнение к поручению: {verdict[1]}" if verdict else "обычное сообщение (ответ, команда или вопрос)")
+        print("в очереди →", "отдельная короткая команда" if solo(message) else "склеивается с соседними сообщениями")

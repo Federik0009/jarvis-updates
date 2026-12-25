@@ -1,0 +1,514 @@
+"""Полёт ядра при открытии JARVIS.
+
+Нажали на JARVIS — ядро вылетает маленькой точкой от места нажатия (от указателя мыши), вращаясь в 3D, растёт по мере приближения,
+плавно останавливается в центре окна, и только потом из него открывается сама страница. Так же, коротко, — когда окно возвращают
+с панели задач.
+
+Как устроено: кадры полёта рисуются один раз и хранятся в Documents\\JARVIS\\Оформление (только картинки), затем показываются
+прозрачным слоем поверх рабочего стола. Окно JARVIS в это время уже открыто, но невидимо; при любой ошибке оно сразу показывается.
+Слой не перехватывает мышь и клавиатуру. Ярлык, голос и прежние файлы не меняются: подключается в памяти из
+jarvis_attach.install() до jarvis_style. Отключить: переименовать этот файл.
+"""
+import ctypes
+import math
+import struct
+import sys
+import threading
+import time
+import zlib
+from ctypes import wintypes
+from pathlib import Path
+
+HOME = Path.home()
+PACKAGES = Path(__file__).resolve().parent / "packages"
+CACHE = HOME / "Documents" / "JARVIS" / "Оформление"
+VERSION, COUNT = 5, 84
+OPEN, BACK = 1.35, 0.8          # секунд: запуск и возврат с панели задач
+FIELD = 3.0                     # сторона кадра в радиусах ядра
+DIM, MID, BRIGHT, DEEP, GLOW, TICK, TICK_DIM = (57, 41, 22), (135, 84, 36), (232, 139, 45), (91, 54, 24), (255, 189, 96), (216, 148, 68), (108, 72, 37)
+
+
+def part(value, start, length):
+    return max(0.0, min(1.0, (value - start) / length))
+
+
+def smooth(value):
+    """Плавный разгон и плавная остановка."""
+    return value * value * value * (value * (value * 6 - 15) + 10)
+
+
+def closeness(u):
+    """Размер ядра в полёте: 1 — рядом. Перспектива: чем ближе, тем быстрее растёт; у цели мягко замирает."""
+    near = smooth(part(u, 0, 0.9)) ** 0.8
+    return 1 / (1 + 13 * (1 - near)) * (1 + 0.045 * math.sin(math.pi * part(u, 0.74, 0.26)))
+
+
+def spin(point, ax, ay):
+    x, y, z = point
+    y, z = y * math.cos(ax) - z * math.sin(ax), y * math.sin(ax) + z * math.cos(ax)
+    x, z = x * math.cos(ay) + z * math.sin(ay), -x * math.sin(ay) + z * math.cos(ay)
+    return x, y, z
+
+
+def round_light(memory=[]):
+    """Круглое пятно света: 255 в центре, ровно 0 на краю круга."""
+    from PIL import Image
+
+    if not memory:
+        size, middle = 256, 127.5
+        spot = Image.new("L", (size, size))
+        spot.putdata([max(0, round(255 * (1 - math.hypot(x - middle, y - middle) / middle))) for y in range(size) for x in range(size)])
+        memory.append(spot)
+    return memory[0]
+
+
+def draw_frame(u, radius):
+    """Один кадр: ядро, повёрнутое в пространстве. В конце полёта совпадает с ядром заставки jarvis_style.doors."""
+    from PIL import Image, ImageDraw
+
+    scale = closeness(u)
+    side = max(12, math.ceil(FIELD * radius * scale / 2) * 2)
+    over = 3 if side < 160 else 2
+    big, centre, r = side * over, side * over / 2, radius * scale * over
+    image = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    gradient = round_light()
+
+    def light(size, colour, strength, power=1.0):
+        half = max(2, round(size * r))
+        alpha = gradient.resize((half * 2, half * 2), Image.BILINEAR).point(lambda v: int(255 * strength * (v / 255) ** power))
+        layer = Image.new("RGBA", (half * 2, half * 2), (*colour, 0))
+        layer.putalpha(alpha)
+        whole = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+        whole.paste(layer, (round(centre) - half, round(centre) - half))
+        image.alpha_composite(whole)
+
+    light(1.49, (5, 7, 11), 1.0, 0.6)     # тёмная глубина за ядром — видно и на светлом рабочем столе
+    flight = 1 - smooth(part(u, 0.0, 0.94))
+    light(1.4, (255, 140, 40), 0.06 + 0.55 * flight, 1.35)
+    draw = ImageDraw.Draw(image)
+    turn_x, turn_y = -2.5 * flight, 4.6 * flight
+
+    def line(points, colour, width, shade=True, alpha=255):
+        """Ломаная в пространстве: ближние части ярче и толще, дальние уходят в темноту."""
+        flat = []
+        for x, y, z in points:
+            view = 1 / (1 - 0.3 * z)
+            flat.append((centre + x * r * view, centre + y * r * view, z))
+        for (x1, y1, z1), (x2, y2, z2) in zip(flat, flat[1:]):
+            depth = (z1 + z2) / 2
+            lit = max(0.28, min(1.35, 1 + 0.62 * depth)) if shade else 1
+            tone = tuple(min(255, round(c * lit)) for c in colour)
+            draw.line([x1, y1, x2, y2], fill=(*tone, alpha), width=max(1, round(width * over * max(0.45, scale) * (1 + 0.35 * depth))))
+
+    def circle(size, tilt_x, tilt_y, start=0.0, extent=360.0, steps=96):
+        count = max(6, round(steps * extent / 360))
+        return [spin((size * math.cos(math.radians(start + extent * i / count)), size * math.sin(math.radians(start + extent * i / count)), 0), tilt_x, tilt_y) for i in range(count + 1)]
+
+    globe = flight ** 0.5 * (1 - part(u, 0.86, 0.14))
+    solid = image
+    if globe > 0.02:  # шар из меридианов и параллелей — виден в полёте, у цели растворяется
+        image = Image.new("RGBA", (big, big), (243, 163, 66, 0))
+        draw = ImageDraw.Draw(image)
+        for i in range(5):
+            line([spin((0.52 * math.cos(a) * math.cos(i * math.pi / 5), 0.52 * math.sin(a), 0.52 * math.cos(a) * math.sin(i * math.pi / 5)), turn_x * 1.5, turn_y * 1.5 + 0.4)
+                  for a in (math.tau * k / 48 for k in range(49))], (243, 163, 66), 1.1, alpha=round(230 * globe))
+        for level in (-0.5, 0, 0.5):
+            wide = 0.52 * math.cos(level * 1.3)
+            line([spin((wide * math.cos(a), 0.52 * math.sin(level * 1.3), wide * math.sin(a)), turn_x * 1.5, turn_y * 1.5 + 0.4) for a in (math.tau * k / 48 for k in range(49))],
+                 (167, 97, 38), 1.0, alpha=round(220 * globe))
+        solid.alpha_composite(image)
+        image = solid
+        draw = ImageDraw.Draw(image)
+    for i, (size, colour, width) in enumerate(((1.15, DIM, 1), (1.11, MID, 1), (1.075, BRIGHT, 2), (0.98, DEEP, 1), (0.6, DIM, 1))):
+        bend = 1 + (0.0, 0.0, 0.16, 0.34, -0.7)[i]  # кольца, как в гироскопе: каждое поворачивается по-своему и встаёт на место
+        line(circle(size, turn_x * bend, turn_y * (2 - bend)), colour, width)
+    if r > 30:
+        for i in range(60):
+            angle = math.radians(i * 6 - 90)
+            inner = 1.0 if i % 5 == 0 else 1.02
+            line([spin((inner * math.cos(angle), inner * math.sin(angle), 0), turn_x, turn_y), spin((1.055 * math.cos(angle), 1.055 * math.sin(angle), 0), turn_x, turn_y)],
+                 TICK if i % 5 == 0 else TICK_DIM, 1)
+    for i in range(3):
+        line(circle(1.19 + i * 0.035, turn_x * (1 - 0.18 * i), turn_y * (1 + 0.18 * i), (u * 420 * (1 if i % 2 else -1) + i * 120) % 360, 43 + i * 13), GLOW, 2)
+    for turn in (0, 180):
+        line(circle(0.6, turn_x * 0.3, turn_y * 1.7, (-u * 640 + turn) % 360, 70), BRIGHT, 2)
+    light(0.62 + 0.4 * flight, (255, 165, 62), 0.2 + 0.75 * flight, 1.25)
+    draw = ImageDraw.Draw(image)
+    for size, colour in ((0.3, (58, 35, 14)), (0.2, (138, 83, 32)), (0.115, (255, 226, 162))):
+        hot = 0.75 * flight
+        tone = tuple(round(a + (b - a) * hot) for a, b in zip(colour, (255, 214, 140)))
+        draw.ellipse([centre - size * r, centre - size * r, centre + size * r, centre + size * r], fill=(*tone, 255))
+    wave = part(u, 0.78, 0.22)
+    if 0 < wave < 1:  # у цели расходится волна света
+        size, veil = (0.9 + 0.55 * (1 - (1 - wave) ** 2)) * r, Image.new("RGBA", (big, big), (0, 0, 0, 0))
+        ImageDraw.Draw(veil).ellipse([centre - size, centre - size, centre + size, centre + size], outline=(*GLOW, round(190 * (1 - wave) ** 1.5)), width=max(1, round(3 * over * (1 - wave) + over)))
+        image.alpha_composite(veil)
+    small = image.resize((side, side), Image.LANCZOS)
+    return side, small.convert("RGBa").tobytes("raw", "BGRa")
+
+
+def bake(radius, folder=None):
+    """Кадры полёта для ядра такого радиуса: из хранилища или нарисованные заново. [(сторона, пиксели)]."""
+    radius = max(60, min(260, round(radius)))
+    path = (folder or CACHE) / f"полёт-{radius}.bin"
+    try:
+        raw = path.read_bytes()
+        version, count = struct.unpack_from("<II", raw)
+        sides = struct.unpack_from(f"<{count}I", raw, 8)
+        if version == VERSION and count == COUNT and max(sides) <= 1200:
+            body, frames, place = zlib.decompress(raw[8 + 4 * count:]), [], 0
+            for side in sides:
+                frames.append((side, body[place:place + side * side * 4]))
+                place += side * side * 4
+            if place == len(body):
+                return frames
+    except (OSError, struct.error, zlib.error, ValueError):
+        pass
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    frames = [draw_frame(i / (COUNT - 1), radius) for i in range(COUNT)]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fresh = path.with_suffix(".new")
+        fresh.write_bytes(struct.pack(f"<II{COUNT}I", VERSION, COUNT, *[side for side, _ in frames]) + zlib.compress(b"".join(body for _, body in frames), 1))
+        fresh.replace(path)
+        for old in sorted(path.parent.glob("полёт-*.bin"), key=lambda item: item.stat().st_mtime)[:-6]:
+            old.unlink()
+    except OSError:
+        pass  # не сохранилось — в следующий раз нарисуем снова
+    return frames
+
+
+class Header(ctypes.Structure):
+    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+
+class Blend(ctypes.Structure):
+    _fields_ = [("op", ctypes.c_byte), ("flags", ctypes.c_byte), ("alpha", ctypes.c_ubyte), ("format", ctypes.c_byte)]
+
+
+user, gdi = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+user.CreateWindowExW.restype = wintypes.HWND
+user.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                 wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+user.UpdateLayeredWindow.argtypes = [wintypes.HWND, wintypes.HDC, ctypes.POINTER(wintypes.POINT), ctypes.POINTER(wintypes.SIZE), wintypes.HDC,
+                                     ctypes.POINTER(wintypes.POINT), wintypes.DWORD, ctypes.POINTER(Blend), wintypes.DWORD]
+user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user.DestroyWindow.argtypes = [wintypes.HWND]
+user.GetDC.restype, user.GetDC.argtypes = wintypes.HDC, [wintypes.HWND]
+user.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+gdi.CreateCompatibleDC.restype, gdi.CreateCompatibleDC.argtypes = wintypes.HDC, [wintypes.HDC]
+gdi.CreateDIBSection.restype = wintypes.HBITMAP
+gdi.CreateDIBSection.argtypes = [wintypes.HDC, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD]
+gdi.SelectObject.restype, gdi.SelectObject.argtypes = wintypes.HGDIOBJ, [wintypes.HDC, wintypes.HGDIOBJ]
+gdi.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi.DeleteDC.argtypes = [wintypes.HDC]
+
+
+class Sprite:
+    """Прозрачная картинка поверх всех окон. Мышь и клавиатура проходят сквозь неё."""
+
+    def __init__(self):
+        # прозрачный для мыши, поверх всех, без кнопки на панели задач, не забирает фокус
+        self.window = user.CreateWindowExW(0x00080000 | 0x20 | 0x8 | 0x80 | 0x08000000, "Static", "JARVIS", 0x80000000, 0, 0, 1, 1, None, None, None, None)
+        if not self.window:
+            raise OSError("слой не создан")
+        self.shown, self.last = False, None
+
+    def show(self, frame, x, y, alpha=255):
+        side, pixels = frame
+        self.last = (frame, x, y)
+        screen = user.GetDC(None)
+        memory = gdi.CreateCompatibleDC(screen)
+        header, bits = Header(ctypes.sizeof(Header), side, -side, 1, 32, 0, 0, 0, 0, 0, 0), ctypes.c_void_p()
+        bitmap = gdi.CreateDIBSection(screen, ctypes.byref(header), 0, ctypes.byref(bits), None, 0)
+        try:
+            if not bitmap or len(pixels) != side * side * 4:
+                return
+            ctypes.memmove(bits, pixels, len(pixels))
+            previous = gdi.SelectObject(memory, bitmap)
+            user.UpdateLayeredWindow(self.window, screen, ctypes.byref(wintypes.POINT(round(x - side / 2), round(y - side / 2))), ctypes.byref(wintypes.SIZE(side, side)),
+                                     memory, ctypes.byref(wintypes.POINT(0, 0)), 0, ctypes.byref(Blend(0, 0, max(0, min(255, round(alpha))), 1)), 2)
+            gdi.SelectObject(memory, previous)
+        finally:
+            if bitmap:
+                gdi.DeleteObject(bitmap)
+            gdi.DeleteDC(memory)
+            user.ReleaseDC(None, screen)
+        if not self.shown:
+            self.shown = True
+            user.ShowWindow(self.window, 8)  # показать, не забирая фокус
+
+    def dim(self, part_left):
+        if self.last:
+            self.show(*self.last, alpha=255 * part_left)
+
+    def close(self):
+        window, self.window = self.window, None
+        if window:
+            user.DestroyWindow(window)
+
+
+def beat():
+    """Ждёт следующий кадр экрана — движение идёт в такт монитору."""
+    try:
+        if ctypes.windll.dwmapi.DwmFlush() == 0:
+            return
+    except OSError:
+        pass
+    time.sleep(0.008)
+
+
+def origin(target):
+    """Откуда вылетает ядро: от указателя мыши, то есть от места нажатия. Если он слишком близко — с нижнего края экрана."""
+    point = wintypes.POINT()
+    user.GetCursorPos(ctypes.byref(point))
+    if math.hypot(point.x - target[0], point.y - target[1]) > 260:
+        return point.x, point.y
+    return target[0], user.GetSystemMetrics(1) - 24
+
+
+def fly(frames, target, duration, start=None):
+    """Сам полёт. Возвращает слой с ядром, стоящим у цели, и отметки времени кадров."""
+    start = start or origin(target)
+    ghosts = []
+    try:
+        ghosts = [Sprite() for _ in range(4)]  # лёгкий световой след: те же кадры чуть раньше
+        main = Sprite()
+    except OSError:
+        for ghost in ghosts:
+            ghost.close()
+        raise
+    distance = math.hypot(target[0] - start[0], target[1] - start[1]) or 1
+    bend = min(220, distance * 0.22)
+    side = 1 if start[0] <= target[0] else -1  # дуга выгибается вверх
+    middle = ((start[0] + target[0]) / 2 + side * (target[1] - start[1]) / distance * bend, (start[1] + target[1]) / 2 - abs(target[0] - start[0]) / distance * bend)
+
+    def place(u):
+        p = smooth(part(u, 0, 0.88))
+        return tuple((1 - p) ** 2 * start[i] + 2 * p * (1 - p) * middle[i] + p * p * target[i] for i in (0, 1))
+
+    stamps, began = [], time.perf_counter()
+    try:
+        while True:
+            u = min(1.0, (time.perf_counter() - began) / duration)
+            for number, ghost in enumerate(ghosts):
+                late = u - 0.028 * (number + 1)
+                strength = 0.30 * (1 - number / 4) * part(u, 0.04, 0.1) * (1 - part(u, 0.66, 0.2))
+                if late > 0 and strength > 0.01:
+                    ghost.show(frames[round(late * (COUNT - 1))], *place(late), alpha=255 * strength)
+                elif ghost.shown:
+                    ghost.dim(0)
+            main.show(frames[round(u * (COUNT - 1))], *place(u), alpha=255 * part(u, 0, 0.06))
+            stamps.append(time.perf_counter() - began)
+            if u >= 1:
+                return main, stamps
+            beat()
+    except BaseException:
+        main.close()
+        raise
+    finally:
+        for ghost in ghosts:
+            ghost.close()
+
+
+def install(app):
+    """Ставит полёт перед открытием окна. Должен подключаться до jarvis_style."""
+    import jarvis_style
+
+    root = app.root
+    if getattr(root, "jarvis_intro", False):
+        return
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    import PIL.Image  # noqa: F401 — без библиотеки картинок окно открывается как раньше
+
+    root.jarvis_intro = True
+    background = "--background" in sys.argv  # запуск вместе с Windows: окно сразу сворачивается, полёт не нужен
+    state = {"hold": not background, "ready": {}, "stamps": []}
+    app.jarvis_intro = state
+    doors, fade = jarvis_style.doors, jarvis_style.fade
+
+    def prepare(radius):
+        """Готовит кадры в стороне от окна."""
+        radius = max(60, min(260, round(radius)))
+        if radius not in state["ready"]:
+            state["ready"][radius] = None
+
+            def work():
+                try:
+                    frames = bake(radius)
+                except Exception as error:
+                    print("Intro:", type(error).__name__)
+                    frames = False
+                state["ready"][radius] = frames
+                for old in [key for key in state["ready"] if key != radius][:-1]:
+                    state["ready"].pop(old, None)
+
+            threading.Thread(target=work, daemon=True).start()
+        return radius
+
+    def visible():
+        """Что бы ни случилось, окно должно быть видно."""
+        state["hold"] = False
+        try:
+            root.jarvis_fade = getattr(root, "jarvis_fade", 0) + 1
+            root.attributes("-alpha", 1.0)
+        except Exception:
+            pass
+
+    def hide():
+        state["hold"] = True
+        root.jarvis_fade = getattr(root, "jarvis_fade", 0) + 1  # прежнее проявление, если шло, останавливается
+        root.attributes("-alpha", 0.0)
+
+    def patient_fade(window, *args, **options):
+        if window is root and state["hold"]:
+            return None  # окно проявится само, когда ядро долетит
+        return fade(window, *args, **options)
+
+    def patient_doors(owner, boot=True, title=""):
+        if boot and owner is app and state["hold"]:
+            return None  # вместо сборки ядра — полёт
+        return doors(owner, boot=boot, title=title)
+
+    jarvis_style.fade, jarvis_style.doors = patient_fade, patient_doors
+
+    def reveal(sprite, after=60, open_time=320):
+        """Окно проявляется вокруг ядра, затем само летевшее ядро растворяется в нарисованном."""
+        began = time.perf_counter()
+
+        def step():
+            try:
+                passed = (time.perf_counter() - began) * 1000 - after
+                shown = part(passed, 0, open_time)
+                root.attributes("-alpha", 1 - (1 - shown) ** 2)
+                left = 1 - part(passed, open_time * 0.6, 260)
+                sprite.dim(left)
+                if left > 0 or shown < 1:
+                    root.after(12, step)
+                    return
+            except Exception:
+                pass
+            sprite.close()
+            visible()
+
+        step()
+
+    def goal():
+        """Где сейчас ядро в окне: на экране пароля или в главном окне."""
+        try:
+            import jarvis_guard
+
+            closed = jarvis_guard.locked()
+        except Exception:
+            closed = False
+        width, height = root.winfo_width(), root.winfo_height()
+        if closed:
+            return root.winfo_rootx() + width / 2, root.winfo_rooty() + height * 0.36, max(60, min(width, height) * 0.2)
+        canvas = app.canvas
+        wide, high = canvas.winfo_width(), canvas.winfo_height()
+        return canvas.winfo_rootx() + wide / 2, canvas.winfo_rooty() + high * 0.52, min(wide * 0.235, high * 0.315)
+
+    def launch(tries=0):
+        try:
+            if not state["hold"] or app.stop_event.is_set():
+                return
+            if tries == 0:
+                root.update_idletasks()  # окно встаёт на место, оставаясь невидимым
+            width, height = root.winfo_width(), root.winfo_height()
+            if width < 120:
+                width, height = (int(value) for value in root.geometry().split("+")[0].split("x"))
+            radius = prepare(max(50, min(width, height) * 0.17))
+            frames = state["ready"].get(radius)
+            if frames is None and tries < 160 or tries < 3:  # первый раз кадры рисуются около пары секунд
+                root.after(25, launch, tries + 1)
+                return
+            if not frames or root.state() == "iconic":
+                visible()
+                return
+            sprite, state["stamps"] = fly(frames, (root.winfo_rootx() + width / 2, root.winfo_rooty() + height * 0.42), OPEN)
+            doors(app, boot=False)  # ядро уже собрано: короткая пауза — и экран раскрывается
+            reveal(sprite)
+        except Exception as error:
+            print("Intro:", type(error).__name__)
+            visible()
+        finally:
+            root.after(1200, lambda: prepare(goal()[2]) if not app.stop_event.is_set() else None)  # кадры для возврата с панели задач
+
+    def comeback(tries=0):
+        try:
+            if not state["hold"]:
+                return
+            x, y, size = goal()
+            frames = state["ready"].get(prepare(size))
+            if not frames or root.state() == "iconic":
+                visible()
+                return
+            sprite, state["stamps"] = fly(frames, (x, y), BACK)
+            reveal(sprite, after=0, open_time=260)
+        except Exception as error:
+            print("Intro:", type(error).__name__)
+            visible()
+
+    def quiet():
+        return not getattr(app, "busy", False) and getattr(app, "mode", "idle") == "idle"
+
+    def minimized(event):
+        if event.widget is not root:
+            return
+
+        def later():  # после того как Windows доиграет сворачивание
+            try:
+                if root.state() == "iconic" and quiet() and not app.stop_event.is_set():
+                    hide()
+            except Exception:
+                pass
+
+        root.after(350, later)
+
+    def restored(event):
+        if event.widget is not root or not state["hold"] or not state.get("launched"):
+            return
+        if quiet():
+            root.after(30, comeback)
+        else:
+            visible()  # JARVIS занят делом — без заставки
+
+    def middle():
+        """Окно встаёт по центру главного экрана, чтобы ядро летело именно туда."""
+        try:
+            area = wintypes.RECT()
+            user.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)  # экран без панели задач
+            width, height = (int(value) for value in root.geometry().split("+")[0].split("x"))
+            if width < 120:
+                root.update_idletasks()
+                width, height = (int(value) for value in root.geometry().split("+")[0].split("x"))
+            root.geometry(f"{width}x{height}+{max(0, (area.left + area.right - width) // 2)}+{max(0, (area.top + area.bottom - height - 32) // 2)}")
+        except Exception as error:
+            print("Intro:", type(error).__name__)
+
+    root.bind("<Unmap>", minimized, add="+")
+    root.bind("<Map>", restored, add="+")
+    if background:
+        state["launched"] = True
+        return
+    middle()
+    root.attributes("-alpha", 0.0)
+    root.after(1, launch)
+    root.after(2500, lambda: state.update(launched=True))
+    root.after(9000, lambda: visible() if state["hold"] and root.state() != "iconic" else None)  # страховка
+
+
+if __name__ == "__main__":
+    began = time.perf_counter()
+    picture = bake(float(sys.argv[1]) if len(sys.argv) > 1 else 139)
+    print(f"кадров {len(picture)}, {sum(len(body) for _, body in picture) / 1e6:.1f} МБ, {time.perf_counter() - began:.2f} с")
+    width, height = user.GetSystemMetrics(0), user.GetSystemMetrics(1)
+    layer, marks = fly(picture, (width / 2, height * 0.42), OPEN, (width * 0.1, height * 0.9))
+    steps = [b - a for a, b in zip(marks, marks[1:])]
+    print(f"показано кадров {len(marks)}, средний шаг {1000 * sum(steps) / len(steps):.1f} мс, самый длинный {1000 * max(steps):.1f} мс")
+    time.sleep(0.5)
+    layer.close()

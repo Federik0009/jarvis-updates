@@ -1,0 +1,82 @@
+'use strict';
+importScripts('pairing.js');
+const BASE = 'http://127.0.0.1:18743';
+const PAGES = [
+  ['security', 'https://myaccount.google.com/security?authuser=0&hl=ru', 'безопасност|security|sécurité'],
+  ['devices', 'https://myaccount.google.com/device-activity?authuser=0&hl=ru', 'устройств|devices|appareils'],
+  ['activity', 'https://myaccount.google.com/notifications?authuser=0&hl=ru', 'событи|активност|activity|activité|безопасност'],
+  ['connections', 'https://myaccount.google.com/connections?authuser=0&hl=ru', 'подключен|сторонни|connections|third.party|connexions'],
+  ['forwarding', 'https://mail.google.com/mail/u/0/#settings/fwdandpop', 'пересылк|forwarding|transfert'],
+  ['filters', 'https://mail.google.com/mail/u/0/#settings/filters', 'фильтр|filters|filtres'],
+  ['delegation', 'https://mail.google.com/mail/u/0/#settings/accounts', 'предоставить доступ|grant access|déléguer|accès à votre compte'],
+];
+let busy = false;
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function api(route, data) {
+  const response = await fetch(BASE + route, {
+    method: data ? 'POST' : 'GET',
+    headers: {'X-Jarvis-Key': JARVIS_PAIR_KEY, ...(data ? {'Content-Type':'application/json'} : {})},
+    body: data ? JSON.stringify(data) : undefined,
+    credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error('Local bridge unavailable');
+  return response.json();
+}
+// Executed in an isolated world, only in a tab created for this job.
+function capture(target, pattern, gmail) {
+  const a = new URL(location.href), b = new URL(target);
+  const accountPath = u => u.hostname === 'myaccount.google.com' ? u.pathname.replace(/^\/u\/0\//, '/') : u.pathname;
+  if (a.protocol !== 'https:' || a.hostname !== b.hostname || accountPath(a) !== accountPath(b) || a.hash !== b.hash ||
+      (a.searchParams.has('authuser') && a.searchParams.get('authuser') !== '0')) return null;
+  if (document.querySelector('input[type="password"]')) return null;
+  const region = gmail ? [...document.querySelectorAll('[role="main"]')].at(-1) : document.body;
+  const text = region?.innerText || '';
+  if (text.trim().length < 100 || !new RegExp(pattern, 'i').test(text)) return null;
+  return {text: text.slice(0, 16000), truncated: text.length > 16000};
+}
+async function poll() {
+  if (busy) return;
+  busy = true;
+  let tab;
+  try {
+    const job = await api('/job');
+    if (!job.run_id) return;
+    await chrome.action.setBadgeText({text:'…'});
+    tab = await chrome.tabs.create({url:PAGES[0][1], active:true});
+    for (const [id, url, marker] of PAGES) {
+      let result = null;
+      try {
+        await chrome.tabs.update(tab.id, {url});
+        for (let i=0; i<20; i++) {
+          await wait(1000);
+          const current = await chrome.tabs.get(tab.id);
+          if (current.status !== 'complete') continue;
+          const values = await chrome.scripting.executeScript({
+            target:{tabId:tab.id}, func:capture, args:[url, marker, id === 'forwarding' || id === 'filters' || id === 'delegation'],
+          });
+          result = values[0]?.result;
+          if (result) break;
+        }
+      } catch (_) { /* Login pages have no host permission and remain unread. */ }
+      await api('/page', {run_id:job.run_id, id, status:result ? 'captured' : 'unavailable',
+        text:result?.text || '', truncated:result?.truncated || false});
+    }
+    await api('/done', {run_id:job.run_id});
+    await chrome.action.setBadgeText({text:'OK'});
+    await chrome.action.setTitle({title:'Сбор завершён. Скажите Джарвису: результат проверки Google. OK означает сбор, не безопасность.'});
+  } catch (_) {
+    await chrome.action.setBadgeText({text:'?'});
+    await chrome.action.setTitle({title:'Скажите Джарвису: проверь безопасность Google. Если проверка прервалась — запустите снова.'});
+  } finally {
+    // Leave the dedicated tab visible; never close the user's own tabs.
+    busy = false;
+  }
+}
+async function initialize() {
+  await chrome.alarms.create('jarvis-request', {periodInMinutes:0.5});
+  await poll();
+}
+chrome.runtime.onInstalled.addListener(initialize);
+chrome.runtime.onStartup.addListener(initialize);
+chrome.alarms.onAlarm.addListener(a => { if (a.name === 'jarvis-request') poll(); });
+chrome.action.onClicked.addListener(poll);

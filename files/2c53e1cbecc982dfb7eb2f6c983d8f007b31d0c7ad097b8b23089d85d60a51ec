@@ -1,0 +1,823 @@
+"""Прилёт ядра: JARVIS открывается так, будто будущее уже наступило.
+
+Владелец открывает JARVIS (щелчок по ядру на рабочем столе, значок на панели задач, запуск) — объёмное ядро «Максимум»
+отрывается от места нажатия, по дуге летит к центру экрана и растёт по пути; экран на это время чуть темнеет, за ядром
+тянется световой след. У цели — вспышка и два расходящихся кольца; ядро встаёт ровно туда, где оно стоит в окне,
+и уже вокруг него проявляется само окно (экран пароля или вид «Док»).
+
+Как устроено. Полёт рисует отдельный короткий процесс (этот же файл с ключом --fly): несколько прозрачных слоёв поверх
+рабочего стола, мышь и клавиатура проходят сквозь них. Окно JARVIS в это время уже открыто, но невидимо, и продолжает
+загружаться — полёт его не задерживает и не «подвешивает». Окно говорит слою, где встало ядро и когда пора раствориться.
+Кадры ядра — те же, что у вида «Док» (jarvis_dock_core.zip). Прежние модули не меняются; подключается из
+jarvis_attach.install() до jarvis_style. Отключить: переименовать этот файл — окно снова просто появляется.
+
+Безопасность (не ослаблять)
+- Только рисунок. Слой ничего не нажимает, не читает экран, не ходит в сеть и ничего не пишет на диск.
+- Запускается один и тот же процесс с числами в аргументах (координаты и размеры) — без командной строки и чужих программ.
+- Слой живёт не дольше 12 секунд и закрывается сам, если JARVIS закрылся. Что бы ни случилось со слоем, окно JARVIS
+  становится видимым: по сигналу, по часам и по отдельной страховке.
+- Замок охраны не затронут: окно проявляется уже с экраном пароля. Голос не затронут.
+"""
+import ctypes
+import io
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from collections import deque
+from ctypes import wintypes
+from pathlib import Path
+
+HOME = Path.home()
+PACKAGES = Path(__file__).resolve().parent / "packages"
+PACK = Path(__file__).resolve().parent / "jarvis_dock_core.zip"
+WIDGET = HOME / "Documents" / "JARVIS" / "Ядро" / "status.json"
+FLIGHT = 1.45      # секунд от места нажатия до центра
+SPIN = 40.0        # на сколько кадров вращения ядро «докручивается» в полёте сверх обычного хода
+SHADE = 0.36       # насколько темнеет экран, 0…1
+RIM = 0.91         # доля кадра, которую занимает внешнее кольцо ядра
+SEED = 84          # сторона ядра в начале пути, если оно летит не из значка на рабочем столе
+LAND = FLIGHT * 0.9
+LIFE = 12.0        # дольше слой не живёт
+WAIT = 6.0         # дольше окно не ждёт слой
+FADE = 0.5         # секунд: ядро растворяется в окне
+GHOSTS, RINGS, STEPS = 5, 2, 14
+AMBER, PALE = (255, 178, 84), (255, 214, 150)
+
+
+def part(value, start, length):
+    return max(0.0, min(1.0, (value - start) / length))
+
+
+def smooth(value):
+    """Плавный разгон и плавная остановка."""
+    return value * value * value * (value * (value * 6 - 15) + 10)
+
+
+def grow(u):
+    """Рост ядра в полёте: 0 — в начале, 1 — у цели. Как в перспективе: чем ближе, тем быстрее; у цели лёгкий перелёт и покой."""
+    near = smooth(part(u, 0, 0.9))
+    depth = 4.0
+    return (1 / (1 + depth * (1 - near)) - 1 / (1 + depth)) / (1 - 1 / (1 + depth)) * (1 + 0.06 * math.sin(math.pi * part(u, 0.76, 0.24)))
+
+
+def pulse(q):
+    """Вспышка: быстро загорается и мягко гаснет."""
+    return part(q, 0, 0.07) * (1 - part(q, 0.07, 0.5)) ** 2
+
+
+class Plan:
+    """Весь полёт числами: где ядро, какого размера и насколько видно в каждый миг. Рисования здесь нет."""
+
+    def __init__(self, start, goal):
+        self.start = tuple(float(v) for v in start)       # x, y, сторона
+        self.old = self.new = tuple(float(v) for v in goal)
+        self.turned, self.opened, self.fade = -9.0, None, FADE
+
+    def aim(self, goal, t):
+        """Окно уточнило, где стоит его ядро: цель плавно переезжает."""
+        self.old, self.new, self.turned = self.goal(t), tuple(float(v) for v in goal), t
+
+    def goal(self, t):
+        k = smooth(part(t - self.turned, 0, 0.42))
+        return tuple(a + (b - a) * k for a, b in zip(self.old, self.new))
+
+    def settled(self, t):
+        return t >= FLIGHT and t - self.turned >= 0.42
+
+    def open(self, t, seconds=FADE):
+        if self.opened is None:
+            self.opened, self.fade = t, max(0.15, min(2.0, seconds))
+
+    def left(self, t):
+        """Сколько слоя осталось видно, когда окно уже проявляется."""
+        return 1.0 if self.opened is None else 1 - smooth(part(t - self.opened - 0.06, 0, self.fade))
+
+    def done(self, t):
+        return self.opened is not None and t - self.opened - 0.06 >= self.fade
+
+    def core(self, t):
+        """Ядро: доля пути, центр, сторона, видимость."""
+        u = min(1.0, max(0.0, t / FLIGHT))
+        sx, sy, ss = self.start
+        gx, gy, gs = self.goal(t)
+        p = smooth(part(u, 0, 0.9))
+        distance = math.hypot(gx - sx, gy - sy) or 1.0
+        bend = min(260.0, distance * 0.2)
+        mx = (sx + gx) / 2 + (1 if sx <= gx else -1) * (gy - sy) / distance * bend  # дуга выгибается вверх
+        my = (sy + gy) / 2 - abs(gx - sx) / distance * bend
+        x = (1 - p) ** 2 * sx + 2 * p * (1 - p) * mx + p * p * gx
+        y = (1 - p) ** 2 * sy + 2 * p * (1 - p) * my + p * p * gy
+        return u, x, y, ss + (gs - ss) * grow(u), part(u, 0, 0.07) * self.left(t)
+
+    def turn(self, t, clock, fps):
+        """Какой кадр вращения показывать: в полёте ядро крутится быстрее и к посадке попадает в общий ход часов."""
+        return clock * fps - SPIN * (1 - smooth(min(1.0, max(0.0, t / FLIGHT))))
+
+    def shade(self, t):
+        return SHADE * smooth(part(t / FLIGHT, 0.04, 0.55)) * self.left(t)
+
+    def glow(self, t):
+        u = min(1.0, max(0.0, t / FLIGHT))
+        return min(1.0, 0.1 + 0.5 * max(0.0, min(1.0, grow(u))) + 0.5 * pulse(t - LAND)) * part(u, 0.02, 0.2) * self.left(t)
+
+    def ring(self, number, t):
+        """Кольцо-волна после посадки: (доля хода, сторона в долях стороны ядра, видимость) или None."""
+        q = (t - (LAND - 0.02 + 0.17 * number)) / 0.78
+        if not 0 <= q < 1:
+            return None
+        return q, 0.86 + 1.35 * (1 - (1 - q) ** 3), (1 - q) ** 1.6 * 0.9 * self.left(t)
+
+    def ghost(self, number, t):
+        """Световой след: насколько раньше взят кадр и насколько он виден."""
+        u = min(1.0, t / FLIGHT)
+        return 0.034 * (number + 1), 0.3 * (1 - number / GHOSTS) * part(u, 0.05, 0.1) * (1 - part(u, 0.62, 0.22)) * self.left(t)
+
+
+class Frames:
+    """Кадры объёмного ядра из набора вида «Док»: цвет, уже умноженный на прозрачность, и сама прозрачность."""
+
+    def __init__(self, path=None):
+        self.path = path or PACK
+        self.box = zipfile.ZipFile(self.path)
+        info = json.loads(self.box.read("info.json"))
+        self.count, self.size, self.fps = int(info["count"]), int(info["size"]), float(info.get("fps", 15))
+        if not (1 <= self.count <= 600 and 64 <= self.size <= 1200 and 1 <= self.fps <= 30):
+            raise ValueError("непонятный набор кадров ядра")
+        self.kept, self.guard, self.clock = {}, threading.Lock(), 0.0
+
+    def unpack(self, box, key):
+        from PIL import Image
+
+        pair = []
+        for name, mode in ((f"{key[0]:03d}.jpg", "RGB"), (f"{key[0]:03d}a.jpg", "L")):
+            item = box.getinfo(name)
+            if item.file_size > 2_000_000:
+                raise ValueError("слишком большой кадр ядра")
+            picture = Image.open(io.BytesIO(box.read(item)), formats=("JPEG",))
+            if key[1]:
+                picture.draft(mode, (self.size // 2, self.size // 2))
+            picture.load()
+            pair.append(picture if picture.mode == mode else picture.convert(mode))
+        if pair[0].size != pair[1].size or max(pair[0].size) > 1200:
+            raise ValueError("кадр ядра не того размера")
+        return tuple(pair)
+
+    def keep(self, key, pair):
+        with self.guard:
+            while len(self.kept) >= 44:
+                self.kept.pop(next(iter(self.kept)))
+            self.kept[key] = pair
+
+    def raw(self, number, small):
+        key = (number % self.count, bool(small))
+        pair = self.kept.get(key)
+        if pair is None:
+            pair = self.unpack(self.box, key)
+            self.keep(key, pair)
+        return pair
+
+    def warm(self, path):
+        """Раскрывает кадры заранее, в стороне: path — [(миг полёта, номер, маленький ли)] по порядку. Полёт идёт без запинок."""
+        def work():
+            try:
+                with zipfile.ZipFile(self.path) as box:
+                    for moment, number, small in path:
+                        while moment > self.clock + 0.3:
+                            time.sleep(0.003)
+                        key = (number % self.count, bool(small))
+                        if moment >= self.clock - 0.02 and key not in self.kept:
+                            self.keep(key, self.unpack(box, key))
+            except Exception:
+                pass  # не успел или не смог — кадр раскроется на месте
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def picture(self, turn, side):
+        """Кадр для слоя: (сторона, точки BGRA). Дробный номер — плавная смесь двух соседних кадров."""
+        from PIL import Image, ImageChops
+
+        side = max(8, min(1400, int(round(side))))
+        first = math.floor(turn)
+        mix = turn - first
+        small = side * 2 <= self.size
+        colour, alpha = self.raw(first, small)
+        if 0.03 < mix < 0.97:
+            other = self.raw(first + 1, small)
+            colour, alpha = Image.blend(colour, other[0], mix), Image.blend(alpha, other[1], mix)
+        elif mix >= 0.97:
+            colour, alpha = self.raw(first + 1, small)
+        if colour.size != (side, side):
+            gap = 2.0 if side < colour.size[0] else None
+            colour = colour.resize((side, side), Image.Resampling.BILINEAR, reducing_gap=gap)
+            alpha = alpha.resize((side, side), Image.Resampling.BILINEAR, reducing_gap=gap)
+        red, green, blue = (ImageChops.darker(band, alpha) for band in colour.split())  # цвет не ярче своей прозрачности
+        return side, Image.merge("RGBA", (blue, green, red, alpha)).tobytes()
+
+
+def tinted(mask, colour, strength=1.0):
+    """Свет заданного цвета по маске: (сторона, точки BGRA)."""
+    from PIL import Image
+
+    alpha = mask.point([min(255, round(v * strength)) for v in range(256)])
+    red, green, blue = (alpha.point([round(v * c / 255) for v in range(256)]) for c in colour)
+    return mask.size[0], Image.merge("RGBA", (blue, green, red, alpha)).tobytes()
+
+
+def halo(side):
+    """Мягкое свечение вокруг ядра."""
+    from PIL import Image
+
+    spot = Image.radial_gradient("L").point([round(255 * max(0.0, 1 - v / 178) ** 2.6) for v in range(256)])  # ровно 0 у края круга
+    return tinted(spot.resize((side, side), Image.Resampling.BILINEAR), AMBER, 0.62)
+
+
+def waves(side):
+    """Кольцо-волна в нескольких размерах: тонкая яркая линия и мягкий ореол."""
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+    big = 1280
+    line = Image.new("L", (big, big), 0)
+    pen = ImageDraw.Draw(line)
+    pen.ellipse((40, 40, big - 40, big - 40), outline=255, width=9)
+    soft = Image.new("L", (big, big), 0)
+    ImageDraw.Draw(soft).ellipse((34, 34, big - 34, big - 34), outline=170, width=26)
+    base = ImageChops.lighter(line, soft.filter(ImageFilter.GaussianBlur(14))).resize((640, 640), Image.Resampling.LANCZOS)
+    out = []
+    for number in range(STEPS):
+        q = number / (STEPS - 1)
+        wide = max(16, min(1500, round(side * (0.86 + 1.35 * (1 - (1 - q) ** 3)))))
+        out.append(tinted(base.resize((wide, wide), Image.Resampling.BILINEAR), PALE))
+    return out
+
+
+class Header(ctypes.Structure):
+    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+
+class Blend(ctypes.Structure):
+    _fields_ = [("op", ctypes.c_byte), ("flags", ctypes.c_byte), ("alpha", ctypes.c_ubyte), ("format", ctypes.c_byte)]
+
+
+user, gdi, kernel = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32"), ctypes.WinDLL("kernel32")
+user.CreateWindowExW.restype = wintypes.HWND
+user.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                 wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+user.UpdateLayeredWindow.argtypes = [wintypes.HWND, wintypes.HDC, ctypes.POINTER(wintypes.POINT), ctypes.POINTER(wintypes.SIZE), wintypes.HDC,
+                                     ctypes.POINTER(wintypes.POINT), wintypes.DWORD, ctypes.POINTER(Blend), wintypes.DWORD]
+user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user.DestroyWindow.argtypes = [wintypes.HWND]
+user.GetDC.restype, user.GetDC.argtypes = wintypes.HDC, [wintypes.HWND]
+user.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+user.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user.IsWindow.argtypes = user.IsWindowVisible.argtypes = [wintypes.HWND]
+user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+gdi.CreateCompatibleDC.restype, gdi.CreateCompatibleDC.argtypes = wintypes.HDC, [wintypes.HDC]
+gdi.CreateDIBSection.restype = wintypes.HBITMAP
+gdi.CreateDIBSection.argtypes = [wintypes.HDC, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD]
+gdi.SelectObject.restype, gdi.SelectObject.argtypes = wintypes.HGDIOBJ, [wintypes.HDC, wintypes.HGDIOBJ]
+gdi.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi.DeleteDC.argtypes = [wintypes.HDC]
+
+
+class Layer:
+    """Прозрачная картинка поверх всех окон. Мышь и клавиатура проходят сквозь неё, фокус она не берёт."""
+
+    def __init__(self):
+        # слой с прозрачностью, прозрачный для мыши, поверх всех, без кнопки на панели задач, не забирает фокус
+        self.window = user.CreateWindowExW(0x00080000 | 0x20 | 0x8 | 0x80 | 0x08000000, "Static", "JARVIS", 0x80000000, 0, 0, 1, 1, None, None, None, None)
+        if not self.window:
+            raise OSError("слой не создан")
+        self.shown, self.format, self.alpha, self.painted = False, 1, 0, False
+
+    def paint(self, wide, tall, pixels, left, top, alpha, format=1):
+        """Новая картинка слоя. pixels=None — сплошной чёрный лист (для затемнения экрана)."""
+        screen = user.GetDC(None)
+        memory = gdi.CreateCompatibleDC(screen)
+        header, bits = Header(ctypes.sizeof(Header), wide, -tall, 1, 32, 0, 0, 0, 0, 0, 0), ctypes.c_void_p()
+        bitmap = gdi.CreateDIBSection(screen, ctypes.byref(header), 0, ctypes.byref(bits), None, 0)
+        try:
+            if not bitmap or (pixels is not None and len(pixels) != wide * tall * 4):
+                return
+            if pixels is not None:
+                ctypes.memmove(bits, pixels, len(pixels))
+            previous = gdi.SelectObject(memory, bitmap)
+            self.format, self.alpha = format, max(0, min(255, round(alpha)))
+            user.UpdateLayeredWindow(self.window, screen, ctypes.byref(wintypes.POINT(round(left), round(top))), ctypes.byref(wintypes.SIZE(wide, tall)),
+                                     memory, ctypes.byref(wintypes.POINT(0, 0)), 0, ctypes.byref(Blend(0, 0, self.alpha, format)), 2)
+            gdi.SelectObject(memory, previous)
+            self.painted = True
+        finally:
+            if bitmap:
+                gdi.DeleteObject(bitmap)
+            gdi.DeleteDC(memory)
+            user.ReleaseDC(None, screen)
+        if not self.shown:
+            self.shown = True
+            user.ShowWindow(self.window, 8)  # показать, не забирая фокус
+
+    def show(self, frame, x, y, alpha=255):
+        """Квадратный кадр с центром в точке."""
+        side, pixels = frame
+        self.paint(side, side, pixels, x - side / 2, y - side / 2, alpha)
+
+    def move(self, alpha, left=None, top=None):
+        """Та же картинка: другая видимость и, если нужно, другое место. Без пересылки точек."""
+        alpha = max(0, min(255, round(alpha)))
+        if not self.painted or (alpha == self.alpha and left is None):
+            return
+        self.alpha = alpha
+        spot = None if left is None else ctypes.byref(wintypes.POINT(round(left), round(top)))
+        user.UpdateLayeredWindow(self.window, None, spot, None, None, None, 0, ctypes.byref(Blend(0, 0, alpha, self.format)), 2)
+
+    def close(self):
+        window, self.window = self.window, None
+        if window:
+            user.DestroyWindow(window)
+
+
+def beat():
+    """Ждёт следующий кадр экрана — движение идёт в такт монитору."""
+    try:
+        if ctypes.windll.dwmapi.DwmFlush() == 0:
+            return
+    except OSError:
+        pass
+    time.sleep(0.008)
+
+
+def pump():
+    """Слои отвечают Windows, чтобы та не сочла их зависшими."""
+    message = wintypes.MSG()
+    while user.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
+        user.DispatchMessageW(ctypes.byref(message))
+
+
+def numbers(words, count):
+    """Целые числа из аргументов или строки команды; чужое и огромное — отказ."""
+    values = [int(word) for word in words]
+    if len(values) != count or any(abs(v) > 20000 for v in values):
+        raise ValueError("не те числа")
+    return values
+
+
+def flight(start, goal, orders=None, tell=None, stamps=None):
+    """Сам полёт на экране. orders — очередь команд окна ('aim', x, y, сторона), ('open', секунд), ('end',)."""
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    frames = Frames()
+    plan = Plan(start, goal)
+    orders = orders if orders is not None else deque()
+    ready = {}
+
+    def prepare():  # свечение и волны готовятся в стороне, пока ядро уже летит
+        try:
+            ready["halo"] = halo(max(64, min(1400, round(goal[2] * 2.3))))
+            ready["waves"] = waves(goal[2])
+        except Exception:
+            ready["failed"] = True
+
+    threading.Thread(target=prepare, daemon=True).start()
+    base, path = time.monotonic(), []
+    for step in range(int(FLIGHT * 250) + 2):  # какие кадры понадобятся в полёте — их раскрывают заранее
+        moment = step / 250
+        first, small = math.floor(plan.turn(moment, base + moment, frames.fps)), round(plan.core(moment)[3]) * 2 <= frames.size
+        for number in (first, first + 1):
+            if not path or (number, small) not in [(n, s) for _, n, s in path[-4:]]:
+                path.append((moment, number, small))
+    frames.warm(path)
+    left, top = user.GetSystemMetrics(76), user.GetSystemMetrics(77)
+    wide, tall = user.GetSystemMetrics(78) or user.GetSystemMetrics(0), user.GetSystemMetrics(79) or user.GetSystemMetrics(1)
+    layers = []
+    try:
+        shade, glow = Layer(), Layer()
+        layers += [shade, glow]
+        rings = [Layer() for _ in range(RINGS)]
+        layers += rings
+        ghosts = [Layer() for _ in range(GHOSTS)]
+        layers += ghosts
+        core = Layer()
+        layers.append(core)
+        shade.paint(wide, tall, None, left, top, 0, format=0)
+        trail, last, landed = deque(maxlen=48), None, False
+        began = time.perf_counter()
+        while True:
+            t = frames.clock = time.perf_counter() - began
+            pump()
+            while orders:
+                order = orders.popleft()
+                if order[0] == "aim":
+                    plan.aim(order[1:4], t)
+                elif order[0] == "open":
+                    plan.open(t, order[1])
+                else:
+                    plan.open(t, 0.3)
+            if t > LIFE:
+                plan.open(t, 0.4)
+            if plan.done(t):
+                return
+            u, x, y, side, seen = plan.core(t)
+            shade.move(255 * plan.shade(t))
+            if "halo" in ready:
+                size = ready["halo"][0]
+                if not glow.painted:
+                    glow.show(ready["halo"], x, y, 0)
+                glow.move(255 * plan.glow(t), x - size / 2, y - size / 2)
+            if plan.settled(t):  # ядро на месте: идёт общим ходом часов, как ядро в окне, — стык не виден
+                number = int(time.monotonic() * frames.fps) % frames.count
+                key = (number, round(x), round(y), round(side))
+                if key != last:
+                    last = key
+                    core.show(frames.picture(number, side), x, y, 255 * seen)
+                else:
+                    core.move(255 * seen)
+            else:
+                frame = frames.picture(plan.turn(t, time.monotonic(), frames.fps), side)
+                core.show(frame, x, y, 255 * seen)
+                trail.append((t, frame, x, y))
+                last = None
+            for number, ghost in enumerate(ghosts):
+                late, strength = plan.ghost(number, t)
+                old = next((item for item in reversed(trail) if item[0] <= t - late), None) if strength > 0.012 else None
+                if old:
+                    ghost.show(old[1], old[2], old[3], 255 * strength)
+                elif ghost.painted:
+                    ghost.move(0)
+            for number, ring in enumerate(rings):
+                wave = plan.ring(number, t)
+                if wave and "waves" in ready:
+                    gx, gy, _ = plan.goal(t)
+                    ring.show(ready["waves"][round(wave[0] * (STEPS - 1))], gx, gy, 255 * wave[2])
+                elif ring.painted:
+                    ring.move(0)
+            if stamps is not None:
+                stamps.append(time.perf_counter() - began)
+            if u >= 1 and not landed:
+                landed = True
+                trail.clear()
+                if tell:
+                    tell("landed")
+            beat()
+    finally:
+        for layer in layers:
+            layer.close()
+
+
+def child(words):
+    """Отдельный процесс полёта: числа — в аргументах, уточнения — строками от окна JARVIS."""
+    values = numbers(words[:6], 6)
+    if words[6:7] == ["1"]:
+        try:
+            user.SetProcessDPIAware()
+        except (OSError, AttributeError):
+            pass
+    orders = deque()
+
+    def mind():  # что бы ни случилось, процесс не остаётся висеть
+        time.sleep(LIFE + 2)
+        os._exit(0)
+
+    def listen():
+        try:
+            for line in sys.stdin:
+                words = line.split()
+                if words[:1] == ["aim"]:
+                    orders.append(("aim", *numbers(words[1:4], 3)))
+                elif words[:1] == ["open"]:
+                    orders.append(("open", numbers(words[1:2], 1)[0] / 1000))
+        except (OSError, ValueError):
+            pass
+        orders.append(("end",))  # окно закрылось или замолчало — слой уходит
+
+    def tell(word):
+        try:
+            sys.stdout.write(word + "\n")
+            sys.stdout.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    threading.Thread(target=mind, daemon=True).start()
+    if sys.stdin is not None:
+        threading.Thread(target=listen, daemon=True).start()
+    flight(values[:3], values[3:], orders, tell)
+
+
+class Arrival:
+    """Сторона окна JARVIS: прячет окно, запускает полёт, говорит слою, где стоит ядро, и проявляет окно."""
+
+    def __init__(self, app):
+        self.app, self.root = app, app.root
+        self.hold = self.landed = self.launched = False
+        self.child, self.sent, self.sent_at, self.began, self.loop_at, self.flights = None, None, 0.0, 0.0, None, 0
+        self.first = True
+
+    def quiet(self):
+        return not getattr(self.app, "busy", False) and getattr(self.app, "mode", "idle") == "idle"
+
+    def visible(self):
+        """Что бы ни случилось, окно должно быть видно."""
+        self.hold = False
+        try:
+            self.root.jarvis_fade = getattr(self.root, "jarvis_fade", 0) + 1
+            self.root.attributes("-alpha", 1.0)
+        except Exception:
+            pass
+        self.say("open 150")
+
+    def hide(self):
+        self.hold = True
+        self.root.jarvis_fade = getattr(self.root, "jarvis_fade", 0) + 1  # прежнее проявление, если шло, останавливается
+        self.root.attributes("-alpha", 0.0)
+
+    def locked(self):
+        try:
+            import jarvis_guard
+
+            return bool(jarvis_guard.locked())
+        except Exception:
+            return False
+
+    def goal(self):
+        """Где сейчас стоит ядро в окне (точки экрана): центр и сторона кадра."""
+        root, canvas = self.root, self.app.canvas
+        width, height = root.winfo_width(), root.winfo_height()
+        if self.locked():
+            radius = max(60, min(width, height) * 0.2)
+            return root.winfo_rootx() + width / 2, root.winfo_rooty() + height * 0.36, 2 * radius * 1.15 / RIM
+        dock = getattr(self.app, "jarvis_dock", None)
+        lay = getattr(dock, "lay", None)
+        if dock is not None and getattr(dock, "on", False) and lay is not None:
+            return canvas.winfo_rootx() + lay.cx, canvas.winfo_rooty() + lay.cy, lay.core
+        lens = getattr(getattr(self.app, "jarvis_future", None), "lens", None)
+        if lens is not None and getattr(self.app.jarvis_future, "on", False):
+            radius = min(lens.width * 0.235, lens.height * 0.315)
+            return canvas.winfo_rootx() + lens.dx + lens.width * 0.5, canvas.winfo_rooty() + lens.dy + lens.height * 0.52, 2 * radius * 1.12 / RIM
+        wide, high = canvas.winfo_width(), canvas.winfo_height()
+        return canvas.winfo_rootx() + wide / 2, canvas.winfo_rooty() + high * 0.52, 2 * min(wide * 0.235, high * 0.315) * 1.12 / RIM
+
+    def guess(self):
+        """Где ядро окажется, пока окно ещё не встало на место (самый первый миг запуска). Потом цель уточняется."""
+        root = self.root
+        screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
+        wide, tall = min(1500, screen_w - 120), min(900, screen_h - 140)
+        left, top = (screen_w - wide) // 2 + 8, max(0, (screen_h - tall) // 2 - 24) + 31
+        closed = False
+        try:
+            import jarvis_guard
+
+            state = jarvis_guard.load()
+            closed = bool(state.get("hash")) and bool(state.get("start_lock") or state.get("locked"))
+        except Exception:
+            pass
+        if closed:
+            return left + wide / 2, top + tall * 0.36, 2 * max(60, min(wide, tall) * 0.2) * 1.15 / RIM
+        return left + wide * 0.53, top + tall * 0.5, min(560, tall * 0.62)
+
+    def origin(self, goal):
+        """Откуда летит ядро: из значка-ядра на рабочем столе, если нажали на него; иначе от указателя мыши."""
+        point = wintypes.POINT()
+        user.GetCursorPos(ctypes.byref(point))
+        try:
+            status = json.loads(WIDGET.read_text("utf-8"))
+            window, owner, box = wintypes.HWND(int(status["hwnd"])), wintypes.DWORD(), wintypes.RECT()
+            user.GetWindowThreadProcessId(window, ctypes.byref(owner))
+            if user.IsWindow(window) and user.IsWindowVisible(window) and owner.value == int(status["pid"]) and user.GetWindowRect(window, ctypes.byref(box)):
+                wide, tall = box.right - box.left, box.bottom - box.top
+                if 40 <= wide <= 600 and box.left - 12 <= point.x <= box.right + 12 and box.top - 12 <= point.y <= box.bottom + 12:
+                    return box.left + wide / 2, box.top + tall / 2, wide * 0.9
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if math.hypot(point.x - goal[0], point.y - goal[1]) > 260:
+            return point.x, point.y, SEED
+        return goal[0], user.GetSystemMetrics(1) - 24, SEED
+
+    def say(self, text):
+        child = self.child
+        try:
+            if child is not None and child.poll() is None and child.stdin:
+                child.stdin.write(text + "\n")
+                child.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+    def fly(self, goal):
+        """Запускает слой с полётом. False — слой не запустился, окно показывается как раньше."""
+        try:
+            start = self.origin(goal)
+            program = Path(sys.executable).with_name("pythonw.exe")
+            aware = "0"
+            try:
+                aware = "1" if user.IsProcessDPIAware() else "0"
+            except (OSError, AttributeError):
+                pass
+            words = [str(round(v)) for v in (*start, *goal)]
+            numbers(words, 6)
+            self.child = subprocess.Popen([str(program if program.exists() else sys.executable), str(Path(__file__).resolve()), "--fly", *words, aware],
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=str(HOME), text=True,
+                                          encoding="utf-8", bufsize=1, creationflags=0x08000000)
+        except Exception as error:
+            print("Arrive:", type(error).__name__)
+            self.child = None
+            return False
+        child = self.child
+        self.landed, self.sent, self.began, self.flights = False, tuple(round(v) for v in goal), time.monotonic(), self.flights + 1
+        self.sent_at = self.began - 1
+
+        def listen():
+            try:
+                for line in child.stdout:
+                    if line.strip() == "landed" and child is self.child:
+                        self.landed = True
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=listen, daemon=True).start()
+        return True
+
+    def ready(self, now):
+        """Окно встало на место и нарисовало себя."""
+        if self.loop_at is None or self.root.winfo_width() < 200:
+            return False
+        if self.first:
+            dock = getattr(self.app, "jarvis_dock", None)
+            drawn = self.locked() or dock is None or not getattr(dock, "on", False) or getattr(dock, "back", None) is not None
+            return now - self.loop_at >= (0.35 if drawn else 2.5)
+        return now - self.loop_at >= 0.08
+
+    def watch(self):
+        """Ведёт полёт со стороны окна: уточняет цель, ждёт посадки, проявляет окно. Не задерживает само окно."""
+        root = self.root
+        try:
+            if not self.hold:
+                return
+            now = time.monotonic()
+            child = self.child
+            gone = child is None or child.poll() is not None
+            if gone or self.app.stop_event.is_set() or now - max(self.began, self.loop_at or self.began) > WAIT or root.state() == "iconic":
+                self.visible()
+                return
+            if self.ready(now):
+                goal = tuple(round(v) for v in self.goal())
+                if max(abs(a - b) for a, b in zip(goal, self.sent)) > 2:
+                    self.sent, self.sent_at = goal, now
+                    self.say("aim %d %d %d" % goal)
+                if self.landed and now - self.sent_at >= 0.46:
+                    self.reveal()
+                    return
+            root.after(20, self.watch)
+        except Exception as error:
+            print("Arrive:", type(error).__name__)
+            self.visible()
+
+    def reveal(self):
+        """Окно проявляется вокруг ядра, а прилетевшее ядро растворяется в нарисованном."""
+        root = self.root
+        self.hold, self.first = False, False
+        stamp = root.jarvis_fade = getattr(root, "jarvis_fade", 0) + 1
+        began = time.monotonic()
+        self.say("open %d" % round(FADE * 1000))
+
+        def step():
+            try:
+                if not root.winfo_exists() or root.jarvis_fade != stamp:
+                    return
+                shown = min(1.0, (time.monotonic() - began) / 0.38)
+                root.attributes("-alpha", 1 - (1 - shown) ** 2)
+                if shown < 1:
+                    root.after(12, step)
+            except Exception:
+                self.visible()
+
+        step()
+
+    def launch(self):
+        """Первый запуск окна: полёт идёт, пока окно ещё загружается."""
+        self.hide()
+        if not self.fly(self.guess()):
+            self.visible()
+
+    def loop(self):
+        """Окно заработало: с этого мига можно уточнять цель и проявляться."""
+        self.loop_at = time.monotonic()
+        self.watch()
+
+    def comeback(self):
+        """Окно вернули с панели задач или щелчком по ядру на рабочем столе."""
+        try:
+            if not self.hold or self.root.state() == "iconic":
+                return
+            if not self.quiet() or not self.fly(self.goal()):
+                self.visible()
+                return
+            self.loop_at = time.monotonic()
+            self.watch()
+        except Exception as error:
+            print("Arrive:", type(error).__name__)
+            self.visible()
+
+    def minimized(self, event):
+        if event.widget is not self.root:
+            return
+
+        def later():  # после того как Windows доиграет сворачивание
+            try:
+                if self.root.state() == "iconic" and self.quiet() and not self.app.stop_event.is_set():
+                    self.hide()
+            except Exception:
+                pass
+
+        self.root.after(350, later)
+
+    def restored(self, event):
+        if event.widget is not self.root or not self.hold or not self.launched:
+            return
+        child = self.child
+        if child is not None and child.poll() is None and time.monotonic() - self.began < WAIT:
+            return  # полёт уже идёт
+        if self.quiet():
+            self.root.after(40, self.comeback)
+        else:
+            self.visible()  # JARVIS занят делом — без полёта
+
+    def guardian(self):
+        """Страховка раз в секунду: открытое окно не остаётся невидимым."""
+        root = self.root
+        try:
+            if self.app.stop_event.is_set():
+                return
+            if self.hold and root.state() == "normal":
+                child = self.child
+                if child is None or child.poll() is not None or time.monotonic() - max(self.began, self.loop_at or self.began) > WAIT + 1:
+                    self.visible()
+            root.after(1000, self.guardian)
+        except Exception:
+            pass
+
+
+def install(app):
+    """Ставит прилёт ядра перед появлением окна. Должен подключаться до jarvis_style."""
+    import jarvis_style
+
+    if getattr(app, "jarvis_arrive", None) is not None:
+        return None
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    import PIL.Image  # noqa: F401 — без библиотеки картинок окно открывается как раньше
+
+    Frames().box.close()  # нет набора кадров или он испорчен — окно открывается как раньше
+    root = app.root
+    arrival = app.jarvis_arrive = Arrival(app)
+    fade = jarvis_style.fade
+
+    def patient_fade(window, *args, **options):
+        if window is root and arrival.hold:
+            return None  # окно проявится само, когда ядро долетит
+        return fade(window, *args, **options)
+
+    jarvis_style.fade = patient_fade
+    root.bind("<Unmap>", arrival.minimized, add="+")
+    root.bind("<Map>", arrival.restored, add="+")
+    if "--background" in sys.argv:  # запуск вместе с Windows: окно сразу сворачивается, лететь некуда
+        arrival.launched = True
+        arrival.loop_at = time.monotonic()
+    else:
+        arrival.launch()
+        root.after(1, arrival.loop)
+        root.after(2500, lambda: setattr(arrival, "launched", True))
+    root.after(1000, arrival.guardian)
+    return arrival
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--fly"]:
+        try:
+            child(sys.argv[2:])
+        except Exception:
+            pass
+        os._exit(0)
+    sys.stdout.reconfigure(encoding="utf-8")
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    if sys.argv[1:2] == ["demo"]:  # посмотреть полёт без JARVIS: от указателя мыши к центру экрана
+        spot = wintypes.POINT()
+        user.GetCursorPos(ctypes.byref(spot))
+        middle = (user.GetSystemMetrics(0) // 2, user.GetSystemMetrics(1) // 2, 560)
+        queue, marks = deque(), []
+        threading.Timer(FLIGHT + 1.2, lambda: queue.append(("open", FADE))).start()
+        flight((spot.x, spot.y, SEED), middle, queue, None, marks)
+        steps = [b - a for a, b in zip(marks, marks[1:])]
+        print(f"кадров {len(marks)}, средний шаг {1000 * sum(steps) / len(steps):.1f} мс, самый длинный {1000 * max(steps):.1f} мс")
+    else:
+        try:
+            box = Frames()
+            print(f"Прилёт ядра: кадров {box.count}, {box.size}×{box.size}, полёт {FLIGHT} с. Посмотреть: py -3 jarvis_arrive.py demo")
+        except Exception as problem:
+            print("Прилёт ядра выключен: нет набора кадров —", problem)

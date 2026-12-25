@@ -1,0 +1,453 @@
+"""Строгая проверка кода без запуска — дополнение к мастерской JARVIS (jarvis_work.py).
+
+Мастерская проверяла у программы только запись (скобки, отступы, пропущенные вызовы). Этого мало: чаще всего код,
+написанный моделью, ломается на другом — опечатка в имени, функция, которой не существует, модуль, который не установлен,
+лишний аргумент. Теперь проверка ловит и это, по-прежнему не запуская ни строчки проверяемой программы:
+  - Python: правила языка (return вне функции и т. п.), имена, которые нигде не определены, вызов своей функции или метода
+    с неверным числом аргументов, обращение к несуществующему методу своего класса, несуществующие функции стандартных
+    модулей (os.path.joinn), модули, которых нет на этом компьютере и нет рядом в проекте;
+  - HTML: ссылки на файлы проекта, которых нет (скрипт, стиль, картинка), и id из getElementById/querySelector('#…'),
+    которых нет на странице;
+  - JSON и остальное — как раньше.
+Находки идут в те же поля, что и раньше (problems, attention), поэтому их видят и исполнитель, и приёмщик работы.
+
+Безопасность (не ослаблять):
+  - проверяемый код не выполняется и не импортируется: он только читается и разбирается (ast.parse, compile без exec);
+  - для сверки названий загружаются только стандартные модули Python из короткого списка KNOWN — чужие и установленные
+    позже библиотеки не импортируются никогда, про них выясняется только «есть или нет» (importlib.util.find_spec);
+  - модуль ничего не пишет на диск и никуда не обращается; при любой своей ошибке он молча возвращает прежний результат.
+Подключается из jarvis_attach.install() после мастерской. Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_lint.py "путь к файлу"
+"""
+import ast
+import builtins
+import importlib
+import importlib.util
+import json
+import re
+import sys
+from html.parser import HTMLParser
+from pathlib import Path
+
+KNOWN = {  # стандартные модули, которые можно загрузить для сверки названий: при загрузке они ничего не делают
+    "os", "os.path", "sys", "re", "json", "csv", "math", "cmath", "random", "datetime", "time", "pathlib", "collections", "itertools",
+    "functools", "string", "statistics", "decimal", "fractions", "argparse", "shutil", "glob", "fnmatch", "textwrap", "typing",
+    "dataclasses", "enum", "sqlite3", "urllib.parse", "urllib.request", "urllib.error", "html", "hashlib", "base64", "logging",
+    "zipfile", "io", "copy", "operator", "heapq", "bisect", "uuid", "locale", "calendar", "tempfile", "threading", "queue",
+    "pprint", "struct", "secrets", "configparser", "platform", "traceback", "contextlib", "abc", "numbers", "array", "unicodedata",
+    "difflib", "getpass", "gzip", "tarfile", "pickle", "shelve", "subprocess", "socket", "email", "http", "http.client", "unittest",
+    "tkinter", "tkinter.ttk", "tkinter.messagebox", "tkinter.filedialog", "tkinter.simpledialog", "tkinter.font", "tkinter.scrolledtext",
+    "xml.etree.ElementTree", "concurrent.futures", "asyncio", "signal", "timeit", "types", "weakref", "zoneinfo", "ctypes", "winsound",
+}
+BUILTINS = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__", "__spec__", "__builtins__", "__annotations__", "__dict__",
+                                 "__class__", "__path__", "__loader__", "__debug__", "_", "reveal_type", "WindowsError"}
+LIMIT = 10  # не больше стольких находок одного рода: длинный список хуже читается
+SOMETIMES = {"ps1", "ps2", "last_exc", "last_type", "last_value", "last_traceback", "abiflags", "frozen", "real_prefix", "gettotalrefcount",
+             "getandroidapilevel", "tracebacklimit", "tzset", "fork", "getuid", "geteuid", "getgid", "uname", "killpg", "getppid", "SIGKILL", "SIGALRM",
+             "SIGHUP", "alarm"}  # бывают не на каждой системе или не в каждый момент: о них судить нельзя
+
+
+def line(node):
+    return f"строка {getattr(node, 'lineno', '?')}"
+
+
+def bound_names(tree):
+    """Все имена, которые где-либо в файле получают значение: присваивания, функции, классы, импорты, параметры…"""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add((alias.asname or alias.name).split(".")[0])
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+        elif hasattr(ast, "TypeVar") and isinstance(node, (ast.TypeVar, getattr(ast, "ParamSpec"), getattr(ast, "TypeVarTuple"))):
+            names.add(node.name)
+    return names
+
+
+def undefined(tree, text):
+    """Имена, которые используются, но нигде в файле не определены, — почти всегда опечатка."""
+    if any(isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names) for node in ast.walk(tree)):
+        return []  # «from x import *» приносит неизвестные имена — судить нельзя
+    if re.search(r"\b(?:globals|locals|vars|exec|eval|setattr|_convert_)\s*\(|sys\.modules\[|__dict__", text):
+        return []  # имена могут создаваться на ходу
+    known, found = bound_names(tree) | BUILTINS, {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in known:
+            found.setdefault(node.id, node)
+    return [f"{line(node)}: имя «{name}» нигде не определено (опечатка или забытый импорт)" for name, node in list(found.items())[:LIMIT]]
+
+
+def limits(function, method=False):
+    """Сколько позиционных аргументов принимает функция и какие имена можно передавать по названию."""
+    spec = function.args
+    positional = [item.arg for item in spec.posonlyargs + spec.args][1 if method else 0:]
+    required = len(positional) - len(spec.defaults) if len(spec.defaults) <= len(positional) else 0
+    named = set(positional[len(spec.posonlyargs) - (1 if method and spec.posonlyargs else 0):]) | {item.arg for item in spec.kwonlyargs}
+    needed = {item.arg for item, default in zip(spec.kwonlyargs, spec.kw_defaults) if default is None}
+    return {"min": max(0, required), "max": None if spec.vararg else len(positional), "named": None if spec.kwarg else named,
+            "needed": needed, "order": positional}
+
+
+def call_problem(node, name, spec):
+    if any(isinstance(item, ast.Starred) for item in node.args) or any(item.arg is None for item in node.keywords):
+        return None  # f(*список) и f(**словарь) посчитать нельзя
+    given, words = len(node.args), [item.arg for item in node.keywords]
+    if spec["max"] is not None and given > spec["max"]:
+        return f"{line(node)}: {name}() получает {given} аргументов, а принимает не больше {spec['max']}"
+    if spec["named"] is not None:
+        extra = [word for word in words if word not in spec["named"]]
+        if extra:
+            return f"{line(node)}: у {name}() нет параметра «{extra[0]}»"
+    covered = set(spec["order"][:given]) | set(words)
+    missing = [word for word in spec["order"][:spec["min"]] if word not in covered] + sorted(spec["needed"] - set(words))
+    if missing:
+        return f"{line(node)}: в вызове {name}() не хватает аргумента «{missing[0]}»"
+    return None
+
+
+def own_calls(tree):
+    """Вызовы собственных функций и методов файла с неверными аргументами; методы, которых в классе нет."""
+    problems, counts = [], {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            counts[node.id] = counts.get(node.id, 0) + 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            counts[node.name] = counts.get(node.name, 0) + 1
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                key = (alias.asname or alias.name).split(".")[0]
+                counts[key] = counts.get(key, 0) + 1
+        elif isinstance(node, ast.arg):
+            counts[node.arg] = counts.get(node.arg, 0) + 1
+    functions = {node.name: limits(node) for node in tree.body
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.decorator_list and counts.get(node.name) == 1}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions:
+            problem = call_problem(node, node.func.id, functions[node.func.id])
+            if problem:
+                problems.append(problem)
+    parents = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                parents.update(item.id if isinstance(item, ast.Name) else item.attr for item in ast.walk(base) if isinstance(item, (ast.Name, ast.Attribute)))
+    for owner in [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]:
+        simple = all(isinstance(base, ast.Name) and base.id == "object" for base in owner.bases) and not owner.keywords
+        if not simple or owner.name in parents:
+            continue  # у класса есть родитель или наследник: их методы отсюда не видны
+        loose = bool(re.search(r"Base|Mixin|Abstract|Interface|Protocol", owner.name))  # заготовка под наследников из других файлов
+        members, methods, plain = set(), {}, True
+        for item in owner.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                members.add(item.name)
+                if item.name in {"__getattr__", "__getattribute__"}:
+                    plain = False
+                if not item.decorator_list and item.args.args:
+                    methods[item.name] = limits(item, method=True)
+                else:
+                    methods.pop(item.name, None)
+            elif isinstance(item, ast.ClassDef):
+                members.add(item.name)
+            else:
+                for target in ast.walk(item):
+                    if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store):
+                        members.add(target.id)
+        for node in ast.walk(owner):  # методы и значения, объявленные глубже (внутри if, try, других методов), тоже считаются
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node is not owner:
+                members.add(node.name)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                members.add(node.id)
+        duplicated = {name for name in methods if sum(1 for item in ast.walk(owner) if getattr(item, "name", None) == name) > 1}
+        assigned = set()
+        for node in ast.walk(owner):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Name):
+                assigned.add(node.attr)
+        if not plain or any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"setattr", "vars"} for node in ast.walk(owner)):
+            continue
+        for function in [item for item in owner.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+            if not function.args.args or any(isinstance(d, ast.Name) and d.id in {"staticmethod", "classmethod"} for d in function.decorator_list):
+                continue
+            me = function.args.args[0].arg
+            for node in ast.walk(function):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == me):
+                    continue
+                name = node.func.attr
+                if name not in members and name not in assigned and not name.startswith("__") and not loose:
+                    problems.append(f"{line(node)}: у класса {owner.name} нет метода «{name}»")
+                elif name in methods and name not in assigned and name not in duplicated:
+                    problem = call_problem(node, f"{me}.{name}", methods[name])
+                    if problem:
+                        problems.append(problem)
+    return list(dict.fromkeys(problems))[:LIMIT]
+
+
+def modules(tree, folder, text=""):
+    """Импорты: модуль не установлен и не лежит рядом; в стандартном модуле нет такого названия."""
+    problems, notes, loaded = [], [], {}
+    standard = set(getattr(sys, "stdlib_module_names", ())) | set(sys.builtin_module_names)
+
+    def load(name):
+        if name not in KNOWN:
+            return None
+        if name not in loaded:
+            try:
+                loaded[name] = importlib.import_module(name)
+            except Exception:
+                loaded[name] = None
+        return loaded[name]
+
+    def local(top):
+        return any((Path(folder) / item).exists() for item in (top + ".py", top + ".pyw", top)) if folder else False
+
+    def submodule(parent, part):  # ctypes.wintypes и подобные: это отдельный модуль, а не название внутри
+        try:
+            return importlib.util.find_spec(f"{parent}.{part}") is not None
+        except Exception:
+            return False
+
+    def checked(part):  # автор сам проверяет наличие: hasattr(os, "fork") — значит, знает, что бывает не везде
+        return bool(re.search(r"(?:hasattr|getattr)\([^)\n]*['\"]" + re.escape(part) + r"['\"]", text))
+
+    def present(top):
+        try:
+            return importlib.util.find_spec(top) is not None
+        except (ImportError, ValueError, AttributeError):
+            return False
+
+    absent = ("модуль «{}» не установлен на этом компьютере ({}): без установки программа не запустится — "
+              "обойдись стандартными модулями или прямо скажи об этом владельцу в отчёте")
+    objects, guarded, counts = {}, set(), {}
+    for node in ast.walk(tree):  # импорт внутри «try … except» — автор сам предусмотрел отсутствие модуля
+        if isinstance(node, ast.Try) and node.handlers:
+            for item in node.body:
+                guarded.update(id(child) for child in ast.walk(item))
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            counts[node.id] = counts.get(node.id, 0) + 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            counts[node.name] = counts.get(node.name, 0) + 1
+        elif isinstance(node, ast.arg):
+            counts[node.arg] = counts.get(node.arg, 0) + 1
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                key = (alias.asname or alias.name).split(".")[0]
+                counts[key] = counts.get(key, 0) + 1
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top not in standard:
+                    if not local(top) and not present(top) and id(node) not in guarded:
+                        notes.append(absent.format(top, line(node)))
+                    continue
+                if local(top) or top not in KNOWN:
+                    continue
+                if "." in alias.name and alias.name not in KNOWN:
+                    try:
+                        missing = importlib.util.find_spec(alias.name) is None  # загружает только стандартного «родителя» из KNOWN
+                    except (ImportError, ValueError, AttributeError):
+                        missing = True
+                    if missing and id(node) not in guarded:
+                        problems.append(f"{line(node)}: модуля «{alias.name}» не существует")
+                    continue
+                module = load(alias.name if alias.asname else top)
+                if module is not None:
+                    objects[alias.asname or top] = (module, alias.name if alias.asname else top)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            top = node.module.split(".")[0]
+            if top not in standard:
+                if not local(top) and not present(top) and id(node) not in guarded:
+                    notes.append(absent.format(top, line(node)))
+                continue
+            if local(top):
+                continue
+            module = load(node.module)
+            if module is None:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                if not hasattr(module, alias.name):
+                    if f"{node.module}.{alias.name}" not in KNOWN and id(node) not in guarded and not submodule(node.module, alias.name) \
+                            and alias.name not in SOMETIMES and not checked(alias.name):
+                        problems.append(f"{line(node)}: в модуле {node.module} нет «{alias.name}»")
+                    continue
+                value = getattr(module, alias.name)
+                if isinstance(value, (type(sys), type)):
+                    objects[alias.asname or alias.name] = (value, f"{node.module}.{alias.name}")
+    for node in ast.walk(tree):  # os.path.joinn(...), Path.homee() — цепочка от имени до названия
+        if not isinstance(node, ast.Attribute) or not isinstance(node.ctx, ast.Load):
+            continue
+        chain, value = [node.attr], node.value
+        while isinstance(value, ast.Attribute):
+            chain.append(value.attr)
+            value = value.value
+        if not isinstance(value, ast.Name) or value.id not in objects or counts.get(value.id, 0) != 1:
+            continue  # имя занято чем-то ещё (переменная, параметр) — судить нельзя
+        chain.reverse()
+        target, name = objects[value.id]
+        for index, part in enumerate(chain):
+            if not isinstance(target, (type(sys), type)):
+                break  # дальше идут объекты: их названия зависят от хода программы
+            if not hasattr(target, part):
+                if (isinstance(target, type(sys)) and submodule(target.__name__, part)) or part.startswith("_") or part in SOMETIMES \
+                        or id(node) in guarded or checked(part):
+                    break
+                if f"{name}.{'.'.join(chain[:index + 1])}" not in KNOWN:
+                    kind = "в модуле" if isinstance(target, type(sys)) else "у"
+                    problems.append(f"{line(node)}: {kind} {name + ''.join('.' + item for item in chain[:index])} нет «{part}»")
+                break
+            target = getattr(target, part)
+    return list(dict.fromkeys(problems))[:LIMIT], list(dict.fromkeys(notes))[:5]
+
+
+def python(text, path):
+    """Все проверки файла Python. Возвращает (ошибки, замечания)."""
+    tree = ast.parse(text, filename=Path(path).name)
+    problems = []
+    try:
+        compile(text, Path(path).name, "exec", dont_inherit=True)  # правила языка; код при этом не выполняется
+    except SyntaxError as error:
+        problems.append(f"строка {error.lineno}: ошибка записи — {error.msg}")
+    except (ValueError, RecursionError, MemoryError):
+        pass
+    problems += undefined(tree, text) + own_calls(tree)
+    found, notes = modules(tree, Path(path).parent, text)
+    return problems + found, notes
+
+
+class Page(HTMLParser):
+    """Что страница подключает и какие id на ней есть."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links, self.ids, self.scripts, self.inside = [], set(), [], False
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if values.get("id"):
+            self.ids.add(values["id"])
+        if tag == "script":
+            self.inside = not values.get("src")
+        for key in (("src",) if tag in {"script", "img", "audio", "video", "source", "iframe"} else ("href",) if tag == "link" else ()):
+            if values.get(key):
+                self.links.append((self.getpos()[0], values[key]))
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.inside = False
+
+    def handle_data(self, data):
+        if self.inside:
+            self.scripts.append(data)
+
+
+def page(text, path):
+    """HTML: файлы проекта, на которые страница ссылается, и id, к которым обращается её скрипт."""
+    parser = Page()
+    parser.feed(text)
+    parser.close()
+    problems, folder, code = [], Path(path).parent, "\n".join(parser.scripts)
+    for number, link in parser.links:
+        clean = link.split("#")[0].split("?")[0].strip()
+        if not clean or re.match(r"(?:[a-z][a-z0-9+.-]*:|//|\{|<)", clean, re.I):
+            continue  # адрес в интернете, data:, шаблон — не файл проекта
+        try:
+            if not (folder / clean.lstrip("/")).exists():
+                problems.append(f"строка {number}: страница подключает файл «{clean}», которого нет рядом")
+        except (OSError, ValueError):
+            continue
+    for name in parser.links:
+        if str(name[1]).lower().endswith(".js"):
+            try:
+                code += "\n" + (folder / name[1].split("?")[0]).read_text("utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+    dynamic = re.search(r"\.id\s*=|setAttribute\(\s*['\"]id['\"]|innerHTML|insertAdjacentHTML|createElement|id=\$\{|id=['\"]\s*\+", code)
+    if not dynamic:  # если страница сама создаёт элементы, id могут появиться на ходу — тогда судить нельзя
+        asked = set(re.findall(r"getElementById\(\s*['\"]([^'\"]+)['\"]\s*\)", code))
+        asked |= set(re.findall(r"querySelector(?:All)?\(\s*['\"]#([A-Za-z_][\w-]*)['\"]\s*\)", code))
+        for name in sorted(asked - parser.ids)[:LIMIT]:
+            problems.append(f"скрипт обращается к элементу с id «{name}», которого на странице нет")
+    return problems[:LIMIT]
+
+
+def deepen(result, path):
+    """Дополняет результат прежней проверки. Сам код не запускается."""
+    path = Path(path)
+    suffix = path.suffix.lower().lstrip(".")
+    if suffix not in {"py", "pyw", "html", "htm"} or path.stat().st_size > 600000:
+        return result
+    text = path.read_text("utf-8", errors="replace")
+    problems, notes = [], []
+    if suffix in {"py", "pyw"}:
+        try:
+            problems, notes = python(text, path)
+        except SyntaxError:
+            return result  # ошибку записи уже назвала прежняя проверка
+    else:
+        problems = page(text, path)
+    merged = list(dict.fromkeys(list(result.get("problems") or []) + problems))[:16]
+    result = dict(result, problems=merged)
+    if merged:
+        result["verdict"] = "есть ошибки — исправь"
+    if notes:
+        result["attention"] = sorted(set(list(result.get("attention") or []) + notes))
+        result.setdefault("attention_note", "В коде есть места, о которых нужно сказать владельцу в отчёте. Если задача этого не требует — убери их.")
+    result["depth"] = "Проверены запись, имена, вызовы своих функций, импорты и стандартные модули." if suffix in {"py", "pyw"} else \
+        "Проверены теги, подключённые файлы и id, к которым обращается скрипт."
+    return result
+
+
+def install():
+    """Усиливает проверку мастерской. Файл jarvis_work.py не меняется — дополнение только в памяти."""
+    import jarvis_work
+
+    if getattr(jarvis_work.check, "jarvis_lint", False):
+        return
+    original = jarvis_work.check
+
+    def check(path):
+        result = original(path)
+        try:
+            return deepen(result, path)
+        except Exception as error:  # собственная ошибка проверки не должна мешать работе
+            print("Lint:", type(error).__name__, error)
+            return result
+
+    check.jarvis_lint = True
+    jarvis_work.check = check
+    if "jarvis_lint" not in jarvis_work.RULE:
+        import jarvis_auto
+
+        note = ("\nПроверка кода теперь строже: она называет неопределённые имена, вызовы с неверными аргументами, несуществующие функции стандартных "
+                "модулей и модули, которых нет на компьютере. Каждую такую находку исправь до приёмки; спорить с ней не нужно — проверь строку.\n")
+        if note not in jarvis_auto.RULES:
+            jarvis_auto.RULES += note
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) < 2:
+        print(__doc__)
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            import jarvis_work
+
+            base = jarvis_work.check(sys.argv[1])
+        except Exception:
+            base = {"file": sys.argv[1], "problems": []}
+        print(json.dumps(deepen(base, sys.argv[1]), ensure_ascii=False, indent=2))

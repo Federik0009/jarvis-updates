@@ -1,0 +1,393 @@
+"""Речь и надписи в видео: закадровый голос JARVIS и надписи поверх готового ролика. Бесплатно, видеокарта не нужна.
+
+Что добавляет (прежние файлы не меняются, всё — в памяти):
+— «Озвучь видео: текст» — последний ролик из папки «Студия» (или приложенное видео) получает закадровый голос JARVIS; своя музыка
+  ролика остаётся тихим фоном;
+— «Озвучь видео с надписями: текст» — голос и надписи, которые идут точно вместе с речью;
+— «Надписи на видео: первая | вторая | третья» — только надписи, поровну по длине ролика;
+— «Озвучка» — подсказка. Исходный ролик не меняется: результат — новый файл «Озвучено …mp4» или «С надписями …mp4» в «Студии».
+«Мозгу» дан инструмент dub_video: когда владелец просит озвучить ролик и придумать текст, JARVIS пишет текст сам.
+
+Голос — тот же самый: те же функции JARVIS (_fish_wav и _voice_fx из jarvis.py), по частям, без запасного голоса: если голос
+не ответил, ролик не озвучивается другим голосом. jarvis.py не меняется. Надписи рисует программа (Pillow, Segoe UI) — буквы
+настоящие, а не нарисованные моделью. Сборка — ffmpeg на этом компьютере.
+
+Безопасность (не ослаблять): читается только приложенное владельцем видео или ролик из папки «Студия», пишется только папка
+«Студия»; наружу уходит только текст озвучки — в тот же сервис голоса, что и обычная речь JARVIS; ничего не запускается, кроме
+ffmpeg с готовыми аргументами; текст с паролями, кодами и номерами карт не озвучивается.
+
+Проверка без окна: `py -3 jarvis_dub.py say "фраза"` — как понята (ничего не делает).
+"""
+import io
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+import wave
+from pathlib import Path
+
+HOME = Path.home()
+PACKAGES = Path(__file__).resolve().parent / "packages"
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+CLIP = r"(?:последн\w+\s+|это\s+|этот\s+|мо[йеё]\s+)?(?:видео|видеоролик|ролик|клип)"
+VOICE = re.compile(rf"^(?:озвучь|озвучить|добавь\s+(?:голос|озвучку|речь)\s+(?:в|на|к)|наложи\s+(?:голос|озвучку)\s+на)\s+{CLIP}"
+                   r"(\s+(?:с|и)\s+(?:надпис\w+|субтитр\w+|титр\w+))?\s*(?:[:—–-]\s*(.*))?$", re.I | re.S)
+TEXT = re.compile(rf"^(?:надписи|субтитры|титры|подписи|добавь\s+(?:надписи|субтитры|титры)|наложи\s+(?:надписи|субтитры|титры))\s+(?:на|в|к|для)\s+{CLIP}"
+                  r"\s*(?:[:—–-]\s*(.*))?$", re.I | re.S)
+HELP_WORDS = {"озвучка", "озвучка видео", "надписи в видео", "помощь по озвучке", "как озвучить видео"}
+HELP = ("Речь и надписи в видео (бесплатно, тем же моим голосом):\n— «Озвучь видео: текст» — закадровый голос на последний ролик из «Студии» "
+        "или на приложенное видео;\n— «Озвучь видео с надписями: текст» — голос и надписи вместе с речью;\n"
+        "— «Надписи на видео: первая | вторая | третья» — только надписи.\nИсходный ролик не меняется, новый файл — в папке «Студия». "
+        "Текст — до 900 знаков; если речь длиннее ролика, последний кадр задержится.")
+RULE = ("\n\nРечь и надписи в видео. Теперь они есть: закадровый голос (твой же) и надписи накладываются на готовый ролик — бесплатно, меньше "
+        "минуты. Прежние слова «речи и надписей в таких видео нет» больше не говори. Команды владельца: «Озвучь видео: текст», «Озвучь видео с "
+        "надписями: текст», «Надписи на видео: строка | строка». Если владелец просит озвучить ролик или добавить надписи и придумать текст — "
+        "напиши текст сам (коротко: около двух слов на секунду ролика) и вызови dub_video. Готовность объявит программа.")
+VIDEOS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+MOST_TEXT, MOST_CLIP, PART, GAP, LEAD = 900, 180, 170, .22, .35
+BUSY = threading.Lock()
+STATE = {"task": ""}
+
+
+def plain(text):
+    return re.sub(r"[ \t]+", " ", NAME.sub("", str(text or "").strip())).strip()
+
+
+def _secret():
+    try:
+        import jarvis_memory
+        return jarvis_memory.SECRET
+    except Exception:
+        return re.compile(r"парол|password|пин[- ]?код|cvv|cvc|код из|одноразов|api[ _-]?key|\bтокен|bearer |\b(?:\d[ -]?){13,19}\b", re.I)
+
+
+def understand(text, files=()):
+    """Команда → ("voice" | "both" | "text" | "help", текст) или None. Ничего не делает."""
+    clean = plain(text)
+    if files and not any(Path(item).suffix.lower() in VIDEOS for item in files):
+        return None
+    if not files and clean.casefold().strip(" .!?") in HELP_WORDS:
+        return "help", ""
+    found = VOICE.match(clean)
+    if found:
+        return ("both" if found[1] else "voice"), (found[2] or "").strip()
+    found = TEXT.match(clean)
+    if found:
+        return "text", (found[1] or "").strip()
+    return None
+
+
+def pieces(text, limit=PART):
+    """Текст озвучки → части по предложениям, не длиннее limit знаков."""
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?…])\s+|\n+", " ".join(str(text).split()) if "\n" not in str(text) else str(text)) if part.strip()]
+    parts = []
+    for sentence in sentences:
+        while len(sentence) > limit:
+            cut = max(sentence.rfind(", ", 0, limit), sentence.rfind(" — ", 0, limit), sentence.rfind(" ", 0, limit))
+            cut = cut if cut > limit // 3 else limit
+            parts.append(sentence[:cut + 1].strip())
+            sentence = sentence[cut + 1:].strip()
+        if not sentence:
+            continue
+        if parts and len(parts[-1]) + len(sentence) + 1 <= limit // 2:
+            parts[-1] += " " + sentence
+        else:
+            parts.append(sentence)
+    return parts
+
+
+def lines(text):
+    """Надписи без голоса: строки через «|» или с новой строки; без разделителей — по предложениям."""
+    raw = [part.strip() for part in re.split(r"\s*\|\s*|\n+", str(text)) if part.strip()]
+    if len(raw) == 1:
+        raw = pieces(raw[0], 84)
+    return [part[:160] for part in raw][:24]
+
+
+def speak(core, parts, progress=lambda done, total: None):
+    """Части текста → список WAV тем же голосом JARVIS. Без запасного голоса: не ответил — ошибка."""
+    key = core._fish_key()
+    if not key:
+        raise ValueError("нет ключа голоса — озвучить не могу")
+    sounds = []
+    for index, part in enumerate(parts):
+        problem = None
+        for attempt in range(3):
+            try:
+                sounds.append(core._voice_fx(core._fish_wav(part, key)))
+                break
+            except Exception as error:
+                problem = error
+                time.sleep(1.5 * (attempt + 1))
+        else:
+            raise ValueError(f"голос сейчас не отвечает ({type(problem).__name__}) — другим голосом озвучивать не стал")
+        progress(index + 1, len(parts))
+    return sounds
+
+
+def join(sounds, target, gap=GAP):
+    """Склеивает WAV-части в один файл с короткой паузой между ними; возвращает длительность каждой части (с паузой)."""
+    spans, frames, params = [], [], None
+    for sound in sounds:
+        with wave.open(io.BytesIO(sound), "rb") as reader:
+            if params is None:
+                params = reader.getparams()
+            elif (reader.getnchannels(), reader.getsampwidth(), reader.getframerate()) != (params.nchannels, params.sampwidth, params.framerate):
+                raise ValueError("части озвучки пришли в разном формате")
+            body = reader.readframes(reader.getnframes())
+        silence = b"\x00" * (int(params.framerate * gap) * params.nchannels * params.sampwidth)
+        frames.append(body + silence)
+        spans.append(len(body + silence) / (params.framerate * params.nchannels * params.sampwidth))
+    with wave.open(str(target), "wb") as writer:
+        writer.setparams((params.nchannels, params.sampwidth, params.framerate, 0, "NONE", "not compressed"))
+        writer.writeframes(b"".join(frames))
+    return spans
+
+
+def probe(attach, path):
+    """(ширина, высота, секунды, есть ли звук) ролика."""
+    shown = attach.run([attach.tool("ffprobe"), "-v", "error", "-show_entries", "stream=codec_type,width,height:format=duration", "-of", "default=nw=1", str(path)], 60)
+    text = shown.stdout.decode("utf-8", "replace")
+    width, height, length = re.search(r"width=(\d+)", text), re.search(r"height=(\d+)", text), re.search(r"duration=([\d.]+)", text)
+    if not (width and height and length):
+        raise ValueError("не удалось прочитать видео")
+    return int(width[1]), int(height[1]), float(length[1]), "codec_type=audio" in text
+
+
+def wrap(draw, text, font, width):
+    rows, row = [], ""
+    for word in text.split():
+        trial = (row + " " + word).strip()
+        if draw.textlength(trial, font=font) <= width or not row:
+            row = trial
+        else:
+            rows.append(row)
+            row = word
+    return (rows + [row])[:3]
+
+
+def caption(text, width, height, target):
+    """Прозрачная картинка размера кадра с надписью внизу: настоящие буквы на тёмной полупрозрачной плашке."""
+    if str(PACKAGES) not in sys.path:
+        sys.path.append(str(PACKAGES))
+    from PIL import Image, ImageDraw, ImageFont
+
+    size = max(22, round(min(width, height) / (15 if height > width else 13)))
+    try:
+        font = ImageFont.truetype(r"C:\Windows\Fonts\segoeuib.ttf", size)
+    except OSError:
+        font = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", size)
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    rows = wrap(draw, " ".join(text.split()), font, width * .84)
+    step, pad = round(size * 1.28), round(size * .5)
+    widest = max(draw.textlength(row, font=font) for row in rows)
+    bottom = round(height * (.90 if height > width else .93))
+    top = bottom - step * len(rows) - pad
+    draw.rounded_rectangle(((width - widest) / 2 - pad * 1.4, top - pad * .4, (width + widest) / 2 + pad * 1.4, bottom + pad * .2), round(size * .45), fill=(7, 10, 14, 172))
+    for index, row in enumerate(rows):
+        draw.text(((width - draw.textlength(row, font=font)) / 2, top + index * step), row, font=font, fill=(245, 234, 214, 255),
+                  stroke_width=max(1, size // 16), stroke_fill=(7, 10, 14, 255))
+    image.save(target)
+    return target
+
+
+def timeline(parts, spans, lead=LEAD):
+    """Когда показывать каждую надпись: вместе со своей частью речи; длинная часть делится на куски по времени."""
+    shown, moment = [], lead
+    for part, span in zip(parts, spans):
+        bits = pieces(part, 84)
+        total = sum(len(bit) for bit in bits) or 1
+        for bit in bits:
+            share = span * len(bit) / total
+            shown.append((bit, moment, moment + share))
+            moment += share
+    return shown
+
+
+def evenly(rows, length):
+    span = length / len(rows)
+    return [(row, index * span + .15, (index + 1) * span - .1) for index, row in enumerate(rows)]
+
+
+def assemble(attach, video, target, size, length, sound, voice=None, shown=(), folder=None):
+    """Собирает итоговый ролик: исходное видео + надписи + голос поверх приглушённого звука ролика."""
+    width, height = size
+    total = max(length, (voice[1] + LEAD + .5) if voice else 0)
+    inputs, chain, last = ["-i", str(video)], [], "0:v"
+    if total > length + .05:
+        chain.append(f"[0:v]tpad=stop_mode=clone:stop_duration={total - length:.2f}[base]")
+        last = "base"
+    for index, (text, start, end) in enumerate(shown):
+        picture = caption(text, width, height, Path(folder) / f"caption{index}.png")
+        inputs += ["-i", str(picture)]
+        chain.append(f"[{last}][{index + 1}:v]overlay=0:0:enable='between(t,{start:.2f},{min(end, total):.2f})'[v{index}]")
+        last = f"v{index}"
+    if not chain:
+        chain.append("[0:v]null[plain]")
+        last = "plain"
+    maps = ["-map", f"[{last}]"]
+    if voice:
+        place = len(shown) + 1
+        inputs += ["-i", str(voice[0])]
+        delay = round(LEAD * 1000)
+        if sound:
+            chain.append(f"[0:a]volume=0.28,apad=whole_dur={total:.2f}[bed];[{place}:a]adelay={delay}:all=1,apad=whole_dur={total:.2f}[say];"
+                         "[bed][say]amix=inputs=2:duration=longest:normalize=0,aformat=sample_rates=48000:channel_layouts=stereo[sound]")
+        else:
+            chain.append(f"[{place}:a]adelay={delay}:all=1,apad=whole_dur={total:.2f},aformat=sample_rates=48000:channel_layouts=stereo[sound]")
+        maps += ["-map", "[sound]", "-c:a", "aac", "-b:a", "160k"]  # звук всегда стерео: одноканальный с высоким битрейтом вешает ffmpeg
+    elif sound:
+        maps += ["-map", "0:a:0", "-c:a", "aac", "-ac", "2", "-b:a", "160k"]
+    else:
+        maps += ["-an"]
+    done = attach.run([attach.tool("ffmpeg"), "-nostdin", "-loglevel", "error", "-y", *inputs, "-filter_complex", ";".join(chain), *maps, "-t", f"{total:.2f}",
+                       "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(target)], 420)
+    if not Path(target).is_file() or Path(target).stat().st_size < 2000:
+        raise ValueError("не удалось собрать ролик: " + done.stderr.decode("utf-8", "replace")[-200:])
+    return Path(target)
+
+
+def latest(results):
+    found = [path for path in Path(results).glob("*.mp4") if not path.name.startswith(("Озвучено", "С надписями"))]
+    return max(found, key=lambda path: path.stat().st_mtime) if found else None
+
+
+def make(core, attach, video, kind, text, results, progress=lambda note: None):
+    """Вся работа над одним роликом. Возвращает путь к новому файлу; исходный только читается."""
+    width, height, length, sound = probe(attach, video)
+    if length > MOST_CLIP:
+        raise ValueError(f"ролик длиннее {MOST_CLIP // 60} минут — такой не беру")
+    Path(results).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as folder:
+        voice, shown = None, []
+        if kind in ("voice", "both"):
+            parts = pieces(text)
+            progress("озвучка: готовлю голос")
+            sounds = speak(core, parts, lambda done, total: progress(f"озвучка: голос, часть {done} из {total}"))
+            spans = join(sounds, Path(folder) / "voice.wav")
+            voice = (Path(folder) / "voice.wav", sum(spans))
+            if kind == "both":
+                shown = timeline(parts, spans)
+        else:
+            shown = evenly(lines(text), length)
+        progress("озвучка: собираю ролик")
+        title = "Озвучено" if voice else "С надписями"
+        target = Path(results) / f"{title} {time.strftime('%Y-%m-%d %H-%M-%S')}.mp4"
+        return assemble(attach, video, target, (width, height), length, sound, voice, shown, folder)
+
+
+def start(core, announce, kind, text, files=(), results=None, show=True, wait=False):
+    """Проверяет просьбу и запускает работу в фоне. Возвращает ответ владельцу."""
+    import jarvis_attach as attach
+    import jarvis_neon
+
+    results = Path(results or jarvis_neon.RESULTS)
+    text = " ".join(str(text or "").split()) if kind != "text" else str(text or "").strip()
+    if len(text) < 3:
+        return ("Сэр, нужен текст. Например: «Озвучь видео: Каждое утро город просыпается заново» или «Надписи на видео: Утро | Город | Новый день». "
+                "Могу придумать текст сам — скажите «Озвучь последнее видео, текст придумай сам».")
+    if len(text) > MOST_TEXT:
+        return f"Сэр, текст длиннее {MOST_TEXT} знаков — для ролика это слишком много. Сократите его."
+    if _secret().search(text):
+        return "Сэр, в тексте похоже на пароль, код или номер карты — такое в ролик не кладу."
+    video = next((Path(item) for item in files if Path(item).suffix.lower() in VIDEOS), None) or latest(results)
+    if video is None or not video.is_file():
+        return "Сэр, не нашёл ролик: в папке «Студия» видео нет. Прикрепите видео или сначала сделайте его: «Создай видео: …»."
+    if not BUSY.acquire(blocking=False):
+        return f"Сэр, я ещё занят прежним роликом ({STATE['task'] or 'озвучка'}). Дождитесь окончания."
+    title = {"voice": "Озвучка видео", "both": "Озвучка с надписями", "text": "Надписи на видео"}[kind]
+    STATE["task"] = title.lower()
+
+    def work():
+        try:
+            target = make(core, attach, video, kind, text, results, lambda note: STATE.update(task=note))
+            reply = f"{title}: готово, сэр.\nФайл: {target}"
+            if show:
+                os.startfile(str(target))
+        except Exception as error:
+            reason = str(error) if isinstance(error, ValueError) else f"{type(error).__name__}: {error}"
+            reply = f"{title}: не получилось — {reason[:300]}"
+        finally:
+            STATE["task"] = ""
+            BUSY.release()
+        announce(reply)
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    if wait:
+        worker.join()
+    return f"Принято, сэр: {title.lower()} для «{video.name}». Это меньше минуты-двух, я скажу, когда будет готово."
+
+
+def handle(core, announce, text, files=()):
+    found = understand(text, files)
+    if not found:
+        return None
+    kind, words = found
+    return HELP if kind == "help" else start(core, announce, kind, words, files)
+
+
+def install(core=None, app=None, auto=None, studio=None):
+    """Подключает речь и надписи: вход команд, инструмент «мозга», правило. Прежние файлы не меняются."""
+    if core is None or studio is None:
+        return False
+    announce = studio.announce
+    if auto is not None and not getattr(auto.handle, "jarvis_dub", False):
+        original = auto.handle
+
+        def handle_dub(text, files=()):
+            try:
+                reply = handle(core, announce, text, files)
+            except Exception as error:
+                print("Dub:", type(error).__name__, str(error)[:200])
+                reply = None
+            return reply if reply is not None else original(text, files)
+
+        handle_dub.__dict__.update(getattr(original, "__dict__", {}))
+        handle_dub.jarvis_dub = True
+        auto.handle = handle_dub
+    import jarvis_agent
+
+    if not any(isinstance(item, dict) and item.get("name") == "dub_video" for item in jarvis_agent.TOOLS):
+        jarvis_agent.TOOLS.insert(len(jarvis_agent.TOOLS) - 1, jarvis_agent.schema(
+            "dub_video", "Наложить на самый свежий ролик из папки «Студия» закадровый голос JARVIS и/или надписи (бесплатно, меньше минуты-двух). "
+            "Только когда владелец просит озвучить ролик или добавить надписи. kind: voice — только голос, both — голос и надписи вместе с речью, "
+            "text — только надписи (строки через « | »). words — текст озвучки или надписей, до 900 знаков.",
+            {"kind": {"type": "string", "enum": ["voice", "both", "text"]}, "words": {"type": "string"}}))
+    brain = jarvis_agent.Assistant
+    if not getattr(brain._raw_dispatch, "jarvis_dub", False):
+        dispatch = brain._raw_dispatch
+
+        def dub_dispatch(self, name, args):
+            if name != "dub_video":
+                return dispatch(self, name, args)
+            args = args or {}
+            kind = args.get("kind") if args.get("kind") in ("voice", "both", "text") else "voice"
+            reply = start(core, announce, kind, args.get("words"))
+            return {"started": reply} if reply.startswith("Принято") else {"error": reply}
+
+        dub_dispatch.__dict__.update(getattr(dispatch, "__dict__", {}))
+        dub_dispatch.jarvis_dub = True
+        brain._raw_dispatch = dub_dispatch
+    if not getattr(core.current_instructions, "jarvis_dub", False):
+        earlier = core.current_instructions
+
+        def instructions():
+            return earlier() + RULE
+
+        instructions.__dict__.update(earlier.__dict__)
+        instructions.jarvis_dub = True
+        core.current_instructions = instructions
+    return True
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if sys.argv[1:2] == ["say"]:
+        for phrase in sys.argv[2:]:
+            print(f"{phrase} → {understand(phrase) or 'не команда озвучки — пойдёт прежним путём'}")
+    else:
+        print(HELP)

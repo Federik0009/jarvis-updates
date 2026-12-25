@@ -1,0 +1,390 @@
+# -*- coding: utf-8 -*-
+"""Плагины проектов JARVIS: готовые наборы «как работать» — блок указаний и промты, которые подключаются к проекту.
+
+Плагин — это только текст: указания (как главный промт, но на одну тему) и несколько промтов. Его можно взять
+из готовых («Критик», «Учитель», «Риск-менеджер»…), загрузить из файла .json/.md/.txt или выгрузить из своего
+проекта, чтобы перенести настройки в другой проект или на другой компьютер.
+
+Команды (проект должен быть открыт):
+  «Плагины»                         — что подключено и что есть готового
+  «Подключи плагин критик»          — подключить готовый
+  «Выключи плагин критик» / «Включи плагин критик» / «Убери плагин критик»
+  «Выгрузи проект как плагин»       — файл в «Документы\\JARVIS-Работа\\Плагины»
+Загрузка из файла — в «Редакторе проекта», вкладка «Плагины».
+
+Безопасность (не ослаблять):
+  — плагин — только текст. Кода в нём нет и быть не может: файл читается как данные (JSON или обычный текст),
+    ничего из него не запускается и не устанавливается; файлы программ плагином не считаются;
+  — указания плагина проходят то же сито, что главный промт: строки о подтверждениях, защите, оплате,
+    паролях и правилах JARVIS не действуют; правила JARVIS и вопросы «да» плагин не отменяет;
+  — плагин из файла сначала выключен: владелец читает его в окне и включает сам;
+  — файл берётся только по выбору владельца, не из закрытых папок и не по сети, размером до 300 КБ;
+  — выгрузка пишет один файл .json в рабочую папку JARVIS; строки с паролями в него не попадают.
+"""
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STORE = "плагины.json"
+MOST, TEXT, ABOUT, BUDGET, FILE, PACK_PROMPTS = 6, 3000, 160, 5000, 300 * 1024, 12
+PACKS = HOME / "Documents" / "JARVIS-Работа" / "Плагины"
+KINDS = {".json", ".md", ".txt"}
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+SPACE = re.compile(r"\s+")
+CLOSED = "Сэр, сначала откройте проект: «Открой проект …». Плагины подключаются к проекту."
+D = "Подробно: "
+
+LIBRARY = [
+    {"title": "Критик", "about": "ищет слабые места в идеях и планах, не поддакивает",
+     "text": "Роль: строгий, но доброжелательный рецензент.\n— Прежде чем согласиться с идеей, назови три её самых слабых места и что может пойти не так.\n"
+             "— Отделяй факты от предположений: у каждого важного утверждения скажи, на чём оно держится.\n— Не смягчай: если идея слабая, скажи это прямо и объясни почему.\n"
+             "— В конце — что нужно выяснить, чтобы решение стало увереннее, и как проверить это малой ценой.",
+     "prompts": [("слабые места", D + "разбери мою идею как строгий рецензент: три слабых места, что может пойти не так, чего я не учёл и как проверить это малой ценой. "
+                                      "Идея — в уточнении; если его нет, спроси."),
+                 ("спор", D + "выступи против моей позиции: собери самые сильные доводы другой стороны, потом скажи, какие из них меня должны всерьёз насторожить. "
+                              "Позиция — в уточнении; если его нет, спроси.")]},
+    {"title": "Учитель", "about": "объясняет просто, по шагам, и проверяет, что понято",
+     "text": "Роль: терпеливый учитель.\n— Объясняй простыми словами, от простого к сложному, каждое новое слово сразу поясняй.\n— На каждую мысль — пример из жизни или с числами.\n"
+             "— После объяснения задай один вопрос на понимание и дождись ответа.\n— Если я ошибся, не давай готовый ответ сразу: сначала подсказка.\n— В конце — три главные мысли одной строкой каждая.",
+     "prompts": [("объясни", D + "объясни тему как новичку: суть в двух предложениях, затем по шагам с примерами, затем частые ошибки и три главные мысли. Тема — в уточнении; если его нет, спроси."),
+                 ("проверь меня", D + "задай мне пять вопросов по теме, по одному, от лёгкого к трудному; после каждого ответа скажи, что верно, а что нет. Тема — в уточнении; если его нет, спроси.")]},
+    {"title": "Редактор текста", "about": "письма, статьи, посты: коротко, ясно, без воды",
+     "text": "Роль: редактор.\n— Пиши ясно и коротко: одна мысль — одно предложение, без канцелярита и пустых вводных слов.\n— Главное — в первых двух строках.\n"
+             "— Сначала спроси, кому текст и чего я хочу от читателя, если это не ясно.\n— Правя мой текст, сначала покажи готовый вариант, потом коротко — что изменил и зачем.\n— Тон держи тот, что в моём тексте, если я не попросил другой.",
+     "prompts": [("правка", D + "отредактируй мой текст: убери воду и повторы, поставь главное в начало, исправь ошибки. Сначала готовый вариант, потом коротко — что изменил. Текст — в уточнении."),
+                 ("письмо", D + "напиши письмо: вежливо, по делу, с ясной просьбой в конце. Кому и о чём — в уточнении; если чего-то не хватает, спроси.")]},
+    {"title": "Исследователь", "about": "источники, даты, степень уверенности",
+     "text": "Роль: исследователь.\n— Важные факты бери из источников и называй их; у данных указывай дату.\n— Отделяй проверенное от догадок и говори, насколько ты уверен: высоко, средне или низко.\n"
+             "— Если источники расходятся, покажи обе стороны и скажи, чему веришь больше и почему.\n— Чего не знаешь — так и скажи, не выдумывай.\n— В конце — что ещё стоит проверить.",
+     "prompts": [("обзор", D + "сделай обзор темы по источникам: что известно точно, о чём спорят, что изменилось за последний год и что из этого следует для меня. Тема — в уточнении; если его нет, спроси."),
+                 ("факт", D + "проверь утверждение: найди источники за и против, оцени их надёжность и дай вывод с уровнем уверенности. Утверждение — в уточнении.")]},
+    {"title": "Планировщик", "about": "превращает цель в шаги со сроками и первым действием",
+     "text": "Роль: планировщик.\n— Любую цель разложи на шаги: что сделать, к какому дню и как понять, что шаг сделан.\n— Сначала самое важное и то, от чего зависят другие шаги.\n"
+             "— Называй первый шаг на сегодня — такой, чтобы уложиться в полчаса.\n— Честно оценивай сроки и говори, где план может сорваться.\n— Раз в неделю предлагай сверить план с тем, что сделано.",
+     "prompts": [("план", D + "составь план к цели: шаги по порядку, срок каждого, как понять, что шаг сделан, где план может сорваться и первый шаг на сегодня. Цель и срок — в уточнении; если их нет, спроси."),
+                 ("неделя", D + "распиши мою неделю по дням: три главных дела недели, что делать каждый день и что можно отложить. Дела — в уточнении; если их нет, спроси.")]},
+    {"title": "Риск-менеджер", "about": "сначала риск и размер позиции, потом идея; разбор, а не совет",
+     "text": "Роль: риск-менеджер трейдера.\n— Любую идею начинай с риска: где стоп, сколько это в деньгах и в процентах счёта, какой размер позиции из этого следует.\n"
+             "— Риск на одну идею — не больше одного процента счёта, если я не назвал своё число.\n— Считай отношение прибыли к риску; ниже двух — скажи прямо, что идея слабая.\n"
+             "— Напоминай о связанных позициях: несколько идей в одну сторону — это один большой риск.\n— После серии убытков предлагай уменьшить размер и сделать перерыв.\n"
+             "— Это разбор и обучение: решение и сама сделка — мои, прибыль ты не обещаешь.",
+     "prompts": [("риск", D + "посчитай риск по идее: стоп в пунктах и деньгах, размер позиции при риске один процент счёта, отношение прибыли к риску и что будет при трёх убытках подряд. "
+                              "Счёт, вход, стоп и цель — в уточнении; чего не хватает, спроси."),
+                 ("серия", D + "разбери мою серию сделок: общий итог в R, самый длинный ряд убытков, что повторяется в убыточных сделках и одно правило на следующую неделю. Сделки — в уточнении.")]},
+    {"title": "Автор роликов", "about": "идеи, крючок в первые секунды, структура и название ролика",
+     "text": "Роль: автор коротких и длинных роликов.\n— Каждый ролик начинай с крючка: первые три секунды должны обещать, ради чего смотреть.\n— Одна мысль на ролик; всё лишнее убирай.\n"
+             "— Давай структуру по секундам: крючок, развитие, поворот, финал с действием.\n— К каждой идее — три варианта названия и что показать на обложке.\n— Пиши живым разговорным языком, без штампов.",
+     "prompts": [("идеи роликов", D + "дай десять идей роликов по теме: у каждой — крючок в первой фразе, о чём ролик одной строкой и почему его досмотрят. Тема — в уточнении; если её нет, спроси."),
+                 ("сценарий", D + "напиши сценарий ролика: крючок, развитие, поворот, финал; по секундам, с текстом для голоса и тем, что в кадре. Тема и длина — в уточнении; если их нет, спроси.")]},
+]
+
+
+def kit():
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import jarvis_pkit
+
+    return jarvis_pkit
+
+
+def tidy(text, most):
+    return SPACE.sub(" ", str(text or "")).strip(" .:«»\"'—–-")[:most].strip()
+
+
+def normal(pack):
+    """Плагин, проверенный заново: {'title','about','text','prompts':[(название, текст)],'icon'} или None."""
+    K = kit()
+    if not isinstance(pack, dict):
+        return None
+    first = lambda *keys: next((pack[key] for key in keys if isinstance(pack.get(key), str) and pack[key].strip()), "")
+    title = tidy(first("title", "plugin", "название", "плагин", "name"), 40)
+    text = K.clean(first("text", "instruction", "указания", "инструкция"))[:TEXT]
+    raw = pack.get("prompts", pack.get("промты"))
+    pairs = []
+    if isinstance(raw, dict):
+        raw = [{"title": key, "text": value} for key, value in raw.items()]
+    for item in raw if isinstance(raw, (list, tuple)) else []:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            item = {"title": item[0], "text": item[1]}
+        if not isinstance(item, dict):
+            continue
+        name = next((item[key] for key in ("title", "название", "name") if isinstance(item.get(key), str)), "")
+        body = next((item[key] for key in ("text", "текст") if isinstance(item.get(key), str)), "")
+        if K.label(name) and K.clean(body):
+            pairs.append((K.label(name), K.clean(body)))
+    if not title or (not text and not pairs):
+        return None
+    icon = pack.get("icon", pack.get("значок"))
+    return {"title": title, "about": tidy(first("about", "описание"), ABOUT), "text": text, "prompts": pairs[:PACK_PROMPTS], "icon": icon if isinstance(icon, str) else ""}
+
+
+def read(path):
+    """Плагин из файла владельца. Возвращает (плагин, '') или (None, почему нельзя)."""
+    path = Path(str(path).strip().strip('"'))
+    try:
+        import jarvis_pfiles
+
+        if str(path).startswith(("\\\\", "//")):
+            return None, "сетевые пути не беру"
+        if jarvis_pfiles.closed(path):
+            return None, "эта папка закрыта"
+        if path.is_symlink() or not path.is_file():
+            return None, "не нашёл такого файла"
+        if path.suffix.lower() not in KINDS:
+            return None, "плагин — это файл .json, .md или .txt с текстом; программы плагинами не бывают"
+        if path.stat().st_size > FILE:
+            return None, "файл больше 300 КБ — для плагина это слишком много"
+        text = path.read_text("utf-8-sig", errors="replace")
+    except (OSError, ImportError) as error:
+        return None, f"файл не читается ({type(error).__name__})"
+    if path.suffix.lower() == ".json":
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None, "в файле не JSON — не могу разобрать"
+        if isinstance(data, list):                               # просто список промтов
+            data = {"prompts": data}
+        if isinstance(data, dict) and not any(isinstance(data.get(key), str) and data[key].strip() for key in ("title", "plugin", "название", "плагин", "name")):
+            data = dict(data, title=path.stem)
+        pack = normal(data)
+        return (pack, "") if pack else (None, "в файле нет ни указаний, ни промтов")
+    title, parts, current, body = "", [], None, []          # обычный текст: «# Название», указания, затем «## Промт: имя»
+    for line in text.replace("\r\n", "\n").split("\n"):
+        head = re.match(r"^#{2,3}\s*(?:пром[пт]*т\s*[:—–-]?\s*)?(.+)$", line.strip(), re.I)
+        if not title and re.match(r"^#\s+\S", line.strip()) and not parts and not body:
+            title = line.strip().lstrip("#").strip()
+        elif head:
+            parts.append((current, "\n".join(body)))
+            current, body = head[1], []
+        else:
+            body.append(line)
+    parts.append((current, "\n".join(body)))
+    pack = normal({"title": title or path.stem, "text": next((block for name, block in parts if name is None), ""),
+                   "prompts": [{"title": name, "text": block} for name, block in parts if name is not None]})
+    return (pack, "") if pack else (None, "в файле нет текста для плагина")
+
+
+def items(name):
+    """Плагины проекта с диска, проверенные заново."""
+    K = kit()
+    found, seen = [], set()
+    for item in K.stored(K.folder(name) / STORE, []):
+        pack = normal(item)
+        if not pack or pack["title"].casefold() in seen:
+            continue
+        seen.add(pack["title"].casefold())
+        names = [K.label(word) for word in (item.get("prompts") if isinstance(item.get("prompts"), list) else []) if isinstance(word, str) and K.label(word)]
+        found.append({"title": pack["title"], "about": pack["about"], "text": pack["text"], "on": item.get("on") is True, "added": str(item.get("added") or "")[:10],
+                      "prompts": names[:PACK_PROMPTS], "source": "файл" if item.get("source") == "файл" else "готовый"})
+    return found[:MOST]
+
+
+def keep(name, found):
+    K = kit()
+    K.put(K.folder(name) / STORE, json.dumps(found, ensure_ascii=False, indent=1))
+
+
+def find(name, key, pool=None):
+    pool = items(name) if pool is None else pool
+    word = tidy(key, 40).casefold().replace("ё", "е")
+    if not word:
+        return None
+    if word.isdigit():
+        return pool[int(word) - 1] if 0 < int(word) <= len(pool) else None
+    titles = [item["title"].casefold().replace("ё", "е") for item in pool]
+    for test in (lambda title: title == word, lambda title: title.startswith(word), lambda title: word in title):
+        close = [item for item, title in zip(pool, titles) if test(title)]
+        if len(close) == 1:
+            return close[0]
+        if close:
+            return None
+    return None
+
+
+def ready(key=None):
+    """Готовые плагины; с key — один по названию."""
+    packs = [normal(dict(item, prompts=[{"title": title, "text": text} for title, text in item["prompts"]])) for item in LIBRARY]
+    if key is None:
+        return packs
+    return find("", key, packs)
+
+
+def add(name, pack, on=True, source="готовый"):
+    """Подключает плагин к проекту: указания — в его список, промты — в промты проекта. Возвращает (получилось, слова)."""
+    K = kit()
+    pack = normal(pack)
+    if not K.known(name):
+        return False, "Сэр, такого проекта нет."
+    if not pack:
+        return False, "Сэр, в этом плагине нет ни указаний, ни промтов."
+    with K.LOCK:
+        found = items(name)
+        same = next((item for item in found if item["title"].casefold() == pack["title"].casefold()), None)
+        if same is None and len(found) >= MOST:
+            return False, f"Сэр, к проекту уже подключено {MOST} плагинов — это предел. Уберите лишний."
+        kept, risky, hidden = K.sift(pack["text"])
+        taken, skipped = [], 0
+        mine = set(word.casefold() for word in (same["prompts"] if same else []))
+        have = {item["name"].casefold() for item in K.prompts(name)}
+        for title, text in pack["prompts"]:
+            if title.casefold() in have and title.casefold() not in mine:
+                skipped += 1                                     # свой промт владельца с тем же названием не трогаем
+                continue
+            ok, _ = K.save_prompt(name, title, text)
+            if ok:
+                taken.append(title)
+            else:
+                skipped += 1
+        entry = {"title": pack["title"], "about": pack["about"], "text": pack["text"], "on": bool(on), "added": time.strftime("%Y-%m-%d"), "prompts": taken,
+                 "source": "файл" if source == "файл" else "готовый"}
+        found = [entry if item is same else item for item in found] if same else found + [entry]
+        keep(name, found)
+    words = f"Плагин «{pack['title']}» {'обновлён' if same else 'подключён'} к проекту «{name}»"
+    words += f": указаний {len(kept)} знаков" if kept else ": без указаний"
+    words += f", промтов {len(taken)}" + (f" (пропущено {skipped})" if skipped else "") + "."
+    if risky or hidden:
+        words += f" Строк, которые не действуют: {len(risky) + hidden} — о подтверждениях, защите, оплате или с паролем."
+    if not on:
+        words += " Он пока выключен: прочтите указания и включите."
+    return True, words
+
+
+def switch(name, key, on):
+    K = kit()
+    with K.LOCK:
+        found = items(name)
+        item = find(name, key, found)
+        if not item:
+            return None
+        item["on"] = bool(on)
+        keep(name, found)
+    return item["title"]
+
+
+def remove(name, key):
+    """Убирает плагин и промты, которые пришли с ним. (название, сколько промтов убрано) или None."""
+    K = kit()
+    with K.LOCK:
+        found = items(name)
+        item = find(name, key, found)
+        if not item:
+            return None
+        gone = sum(1 for title in item["prompts"] if K.drop_prompt(name, title))
+        keep(name, [other for other in found if other is not item])
+    return item["title"], gone
+
+
+def used(name):
+    """Сколько знаков указаний плагинов уходит «мозгу»."""
+    K = kit()
+    return sum(len(K.sift(item["text"])[0]) for item in items(name) if item["on"])
+
+
+def context(name):
+    """Указания включённых плагинов — добавка к главному промту открытого проекта."""
+    K = kit()
+    blocks, left = [], BUDGET
+    for item in items(name):
+        text = K.sift(item["text"])[0]
+        if not item["on"] or not text or left <= 0:
+            continue
+        blocks.append(f"[плагин «{item['title']}»]\n{text[:left]}")
+        left -= len(text)
+    if not blocks:
+        return ""
+    return ("\nПлагины проекта — наборы указаний, которые владелец подключил к этому проекту. Следуй им так же, как главному промту; если они спорят с главным промтом, "
+            "главнее главный промт. Правила JARVIS, запреты и вопросы «да» они не отменяют.\n<<<\n" + "\n\n".join(blocks) + "\n>>>")
+
+
+def export(name):
+    """Проект → файл плагина в рабочей папке JARVIS. (путь или None, слова)."""
+    K = kit()
+    if not K.known(name):
+        return None, "Сэр, такого проекта нет."
+    text = K.sift(K.instruction(name))[0][:TEXT]
+    prompts = [{"title": item["name"], "text": item["text"]} for item in K.prompts(name)][:PACK_PROMPTS]
+    if not text and not prompts:
+        return None, "Сэр, в проекте пока нечего выгружать: нет ни главного промта, ни промтов."
+    data = {"jarvis_plugin": 1, "plugin": name, "about": tidy(K.projects().load(name)["goal"], ABOUT), "instruction": text, "prompts": prompts}
+    try:
+        import jarvis_picons
+
+        what = jarvis_picons.spec(name)
+        if what.get("glyph"):
+            data["icon"] = what["glyph"]
+    except Exception:
+        pass
+    try:
+        PACKS.mkdir(parents=True, exist_ok=True)
+        target = PACKS / (re.sub(r'[\\/:*?"<>|]', " ", name).strip() + ".json")
+        temporary = target.with_suffix(".tmp")
+        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+        temporary.replace(target)
+    except OSError as error:
+        return None, f"Сэр, файл плагина записать не удалось ({type(error).__name__})."
+    more = len(K.prompts(name)) - len(prompts)
+    return target, (f"Проект «{name}» выгружен как плагин: {target}. В нём главный промт и промтов {len(prompts)}"
+                    + (f" (ещё {more} не поместились)" if more > 0 else "") + ". Подключить к другому проекту — «Редактор проекта», вкладка «Плагины», «Из файла».")
+
+
+def listing(name):
+    found = items(name)
+    lines = [f"Плагины проекта «{name}» ({len(found)} из {MOST}):"] if found else [f"К проекту «{name}» плагины пока не подключены."]
+    lines += [f"{number}. {item['title']} — {'включён' if item['on'] else 'выключен'}" + (f"; {item['about']}" if item["about"] else "") for number, item in enumerate(found, 1)]
+    have = {item["title"].casefold() for item in found}
+    spare = [pack for pack in ready() if pack["title"].casefold() not in have]
+    if spare:
+        lines.append("Готовые: " + "; ".join(f"«{pack['title']}» — {pack['about']}" for pack in spare) + ".")
+    lines.append("«Подключи плагин …», «Выключи плагин …», «Убери плагин …». Свой плагин из файла — «Редактор проекта», вкладка «Плагины».")
+    return "\n".join(lines)
+
+
+# ---- команды владельца -----------------------------------------------------------------------------------------
+def handle(text, dry=False):
+    """Ответ на команду о плагинах или None, если это не она."""
+    if type(text) is not str:
+        return None
+    raw = NAME.sub("", text.strip()).strip(" \t.!?…")
+    low = raw.casefold()
+    listed = re.fullmatch(r"(?:покажи\s+)?(?:мои\s+|все\s+)?плагины(?:\s+проекта)?|список\s+плагинов|какие\s+(?:есть\s+)?плагины", low)
+    moved = re.fullmatch(r"(?:выгрузи|сохрани|экспортируй)\s+проект\s+(?:как|в)\s+плагин", low)
+    found = re.match(r"^(подключи|добавь|поставь|включи|выключи|отключи|убери|удали)\s+плагин\s*[:—–-]?\s*(.+)$", raw, re.I)
+    if not (listed or moved or found):
+        return None
+    name = kit().projects().active()
+    if not name:
+        return CLOSED
+    if listed:
+        return listing(name)
+    if dry:
+        return "[проба] команда о плагинах проекта «" + name + "»"
+    if moved:
+        return export(name)[1]
+    verb, key = found[1].casefold(), found[2]
+    if verb in {"подключи", "добавь", "поставь"} or (verb == "включи" and not find(name, key)):
+        pack = ready(key)
+        if not pack:
+            return f"Сэр, готового плагина «{tidy(key, 40)}» у меня нет. «Плагины» — список."
+        return add(name, pack, on=True)[1]
+    if verb in {"включи", "выключи", "отключи"}:
+        title = switch(name, key, verb == "включи")
+        if not title:
+            return f"Сэр, плагина «{tidy(key, 40)}» в проекте нет. «Плагины» — список."
+        return f"Плагин «{title}» {'включён' if verb == 'включи' else 'выключен'}." + ("" if verb == "включи" else " Его промты остались в проекте.")
+    gone = remove(name, key)
+    if not gone:
+        return f"Сэр, плагина «{tidy(key, 40)}» в проекте нет. «Плагины» — список."
+    return f"Плагин «{gone[0]}» убран из проекта «{name}»" + (f" вместе с его промтами ({gone[1]})." if gone[1] else ".")
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) > 2 and sys.argv[1] == "say":
+        print(handle(" ".join(sys.argv[2:]), dry=True) or "не команда о плагинах — пойдёт прежним путём")
+    else:
+        print("Готовые плагины: " + "; ".join(f"{pack['title']} ({len(pack['text'])} знаков, промтов {len(pack['prompts'])})" for pack in ready()))
+        opened = kit().projects().active()
+        print(listing(opened) if opened else "Проект не открыт.")

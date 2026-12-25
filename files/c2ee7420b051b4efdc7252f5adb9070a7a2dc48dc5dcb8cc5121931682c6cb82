@@ -1,0 +1,90 @@
+"""Большая работа сама становится поручением — без слова «Поручение».
+
+Раньше JARVIS брался за работу с файлами, только если фраза начиналась словом «Поручение: …». На простое «сделай презентацию
+о Древнем Риме» или «напиши программу для учёта расходов» он отвечал текстом в окне — файла не получалось. Теперь такую просьбу
+он сам выполняет как поручение: план, шаги, проверка, приёмка, отчёт.
+
+Что считается большой работой: просьба начинается с глагола «сделай / создай / напиши / составь / подготовь / собери /
+разработай…» и называет то, что должно получиться файлом: презентация, слайды, PDF, Word, Excel, программа, скрипт, код,
+калькулятор, сайт, страница HTML, приложение, игра, бот. Вопросы («как сделать презентацию?»), картинки и видео (это дело
+студии) и обычные разговоры идут прежним путём.
+
+Безопасность (не ослаблять):
+  - новых возможностей у поручения не появляется: это тот же режим с теми же правилами (рабочая зона, «да» владельца на всё
+    вне зоны и на любые нажатия, запретные папки, никаких командных строк, паролей и оплат);
+  - модуль только решает, считать ли фразу поручением; он ничего не читает с диска, не пишет и никуда не обращается;
+  - остановить можно как раньше: «Стоп поручение».
+Подключается из jarvis_attach.install() после мастерской. Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_big.py "сделай презентацию о Древнем Риме"
+"""
+import re
+import sys
+
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+POLITE = r"(?:(?:пожалуйста|мне|нам|ну|а|давай|быстро|срочно|теперь|ещё|еще|сам|сама|тогда)[,\s]+)*"
+VERB = re.compile(r"^" + POLITE + r"(?:сделай|создай|напиши|составь|подготовь|собери|сгенерируй|разработай|оформи|сверстай|набросай|построй|запрограммируй)(?:те)?\b", re.I)
+NOT_CODE = r"(?:тренировок|питания|обучения|занятий|мероприят\w*|передач|концерта|праздника|похудения|развития|действий|лояльности|дня|вечера|поездки|отдыха|курса|лечения|тура)"
+THING = re.compile(r"презентаци|слайд|\bpptx\b|power\s?point|пауэр\s?поинт|\bpdf\b|\bпдф|\bdocx?\b|\bword\b|\bворд|\bxlsx?\b|\bexcel\b|эксел|"
+                   r"скрипт|\bкод\b|калькулятор|\bсайт|лендинг|\bhtml\b|веб-?страниц|приложени|\bигр[уы]\b|\bбота?\b|"
+                   r"\bpython\b|питон|javascript|\bjs\b|программ\w*\b(?!\s+" + NOT_CODE + r")", re.I)
+MEDIA = re.compile(r"видео|ролик|клип\b|картинк|изображени|\bфото|обои|рисун|нарису|логотип|аватар", re.I)
+QUESTION = re.compile(r"^(?:как|что|почему|зачем|где|когда|сколько|кто|какой|какая|какие|каким|можно ли|умеешь|ты умеешь|можешь ли|а ты|расскажи|объясни)\b", re.I)
+NOTE = "Это работа с файлом — выполняю её как поручение. "
+RULE = ("\nРабота, которая должна закончиться файлом (презентация PowerPoint, PDF, документ Word, таблица Excel, программа, сайт), делается "
+        "как поручение: владельцу достаточно сказать «сделай презентацию о …» или «напиши программу …» — слово «Поручение» не нужно. "
+        "Если владелец спрашивает, умеешь ли ты это, — отвечай, что умеешь, и предложи так и сказать. Не пересказывай такой файл текстом в окне, "
+        "когда нужен сам файл.\n")
+
+
+def wanted(text):
+    """Текст поручения, если фраза — просьба о большой работе; иначе None."""
+    raw = NAME.sub("", " ".join(str(text or "").split())).strip()
+    if len(raw.split()) < 2 or len(raw) > 4000 or raw.endswith("?") or QUESTION.match(raw):
+        return None
+    if not VERB.match(raw):
+        return None
+    thing = THING.search(raw)
+    if not thing:
+        return None
+    media = MEDIA.search(raw)
+    if media and media.start() < thing.start():
+        return None  # «сделай картинку для сайта» — это просьба о картинке, её выполнит студия
+    return raw
+
+
+def install(core=None, auto=None):
+    """Учит исполнителя поручений узнавать большую работу. Прежние файлы не меняются — дополнения только в памяти."""
+    if auto is not None and not getattr(auto.handle, "jarvis_big", False):
+        original = auto.handle
+
+        def handle(text, files=()):
+            reply = original(text, files)
+            if reply is not None:
+                return reply
+            try:
+                wish = wanted(text)
+            except Exception as error:
+                print("Big:", type(error).__name__)
+                wish = None
+            if not wish:
+                return None
+            answer = original("Поручение: " + wish, files)
+            return NOTE + answer if isinstance(answer, str) and answer.startswith("Принято") else answer
+
+        handle.jarvis_big = True
+        auto.handle = handle
+    if core is not None and not getattr(core.current_instructions, "jarvis_big", False):
+        persona = core.current_instructions
+
+        def instructions():
+            return persona() + RULE
+
+        instructions.__dict__.update(persona.__dict__)
+        instructions.jarvis_big = True
+        core.current_instructions = instructions
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    phrase = " ".join(sys.argv[1:])
+    print(__doc__ if not phrase else ("ПОРУЧЕНИЕ: " + wanted(phrase)) if wanted(phrase) else "обычный вопрос — пойдёт прежним путём")

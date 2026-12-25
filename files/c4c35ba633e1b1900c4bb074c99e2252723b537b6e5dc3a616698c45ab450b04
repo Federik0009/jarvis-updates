@@ -1,0 +1,742 @@
+"""Оформление кнопки «+» и окна второй задачи в стиле JARVIS: тонкие кольца, как внешние кольца ядра.
+
+Кнопка «+» (вторая задача, рядом с «ФАЙЛ») была простым коричневым квадратом. Теперь это маленькое ядро:
+тонкие кольца с насечками и две медленно вращающиеся дуги; пока вторая задача выполняется, дуги идут быстрее.
+Окно второй задачи получает по краям тонкую рамку из тех же колец: три линии, насечки и два неярких бегущих блика.
+Цвета взяты из рисунка ядра (jarvis_scene.py): #392916, #875424, #e88b2d, #5b3618, #ffbd60.
+
+Только внешний вид: команды, тексты кнопки («+», «…», «✓», «!») и работа второй задачи не меняются.
+Код второго окна (в jarvis_attach.py, добавлен не этим модулем) не правится — оформление накладывается в памяти.
+Подключается из jarvis_attach.install() после создания кнопки. Отключить: переименовать этот файл.
+Проверка без JARVIS:  py -3 jarvis_style.py   (покажет кнопку и пример окна на 60 секунд)
+"""
+import base64
+import io
+import math
+import sys
+import tkinter as tk
+from pathlib import Path
+
+HOME = Path.home()
+PACKAGES = Path(__file__).resolve().parent / "packages"
+BACK, PANEL = "#0d1015", "#0d1015"
+DIM, MID, BRIGHT, DEEP, GLOW, TICK, TICK_DIM = "#392916", "#875424", "#e88b2d", "#5b3618", "#ffbd60", "#d89444", "#6c4825"
+SIZE, FRAMES = 40, 36
+
+
+def ring_frames(size=SIZE, frames=FRAMES, back=PANEL):
+    """Кадры маленького ядра для кнопки (сглаженные). None, если библиотеки картинок нет."""
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        return None
+    scale = 4
+    big, centre = size * scale, size * scale / 2
+    result = []
+    for frame in range(frames):
+        image = Image.new("RGB", (big, big), back)
+        draw = ImageDraw.Draw(image)
+
+        def circle(radius, colour, width):
+            r = radius * scale
+            draw.ellipse([centre - r, centre - r, centre + r, centre + r], outline=colour, width=max(1, round(width * scale)))
+
+        def arc(radius, start, extent, colour, width):
+            r = radius * scale
+            draw.arc([centre - r, centre - r, centre + r, centre + r], start, start + extent, fill=colour, width=max(1, round(width * scale)))
+
+        circle(size * 0.485, DIM, 0.7)
+        circle(size * 0.44, MID, 0.7)
+        circle(size * 0.325, DEEP, 0.7)
+        for i in range(24):  # насечки, как на внешнем кольце ядра
+            angle = math.radians(i * 15)
+            inner, outer = size * (0.36 if i % 6 == 0 else 0.385) * scale, size * 0.42 * scale
+            draw.line([centre + inner * math.cos(angle), centre + inner * math.sin(angle), centre + outer * math.cos(angle), centre + outer * math.sin(angle)],
+                      fill=TICK if i % 6 == 0 else TICK_DIM, width=scale // 2)
+        turn = frame * 360 / frames
+        arc(size * 0.44, turn, 62, BRIGHT, 1.2)
+        arc(size * 0.44, turn + 180, 62, BRIGHT, 1.2)
+        arc(size * 0.485, -turn * 2 % 360 + 40, 38, GLOW, 0.9)
+        small = image.resize((size, size), Image.LANCZOS)
+        buffer = io.BytesIO()
+        small.save(buffer, "PNG")
+        result.append(base64.b64encode(buffer.getvalue()).decode("ascii"))
+    return result
+
+
+def style_plus(app, button):
+    """Кнопка «+» — маленькое ядро. Текст кнопки остаётся настоящим текстом: «+», «…», «✓», «!» работают как раньше."""
+    data = ring_frames()
+    button.configure(bg=PANEL, activebackground=PANEL, fg="#ffd08a", activeforeground="#ffffff", relief="flat", borderwidth=0, highlightthickness=0,
+                     font=("Segoe UI", 13, "bold"), cursor="hand2", padx=0, pady=0)
+    if not data:  # без библиотеки картинок — просто аккуратная кнопка с тонкой рамкой
+        button.configure(bg="#141a21", activebackground="#1d252e", highlightthickness=1, highlightbackground=MID, padx=6, pady=4)
+        return None
+    frames = [tk.PhotoImage(master=app.root, data=item) for item in data]
+    button.configure(image=frames[0], compound="center", width=SIZE, height=SIZE)
+    button.pack_configure(padx=(8, 0))
+    state = {"frame": 0, "hover": False, "frames": frames}
+
+    def enter(event):
+        state["hover"] = True
+        button.configure(fg="#ffffff")
+
+    def leave(event):
+        state["hover"] = False
+        button.configure(fg="#ffd08a")
+
+    button.bind("<Enter>", enter, add="+")
+    button.bind("<Leave>", leave, add="+")
+
+    def spin():
+        if app.stop_event.is_set() or not button.winfo_exists():
+            return
+        try:
+            busy = str(button.cget("text")) == "…"
+            if app.root.state() != "iconic":
+                state["frame"] = (state["frame"] + (3 if busy else 2 if state["hover"] else 1)) % len(frames)
+                button.configure(image=frames[state["frame"]])
+        except tk.TclError:
+            return
+        app.root.after(70 if busy else 110, spin)
+
+    spin()
+    return state
+
+
+def outline(width, height, inset, radius, step=5):
+    """Точки скруглённой рамки с отступом от края окна (по часовой стрелке, с левого верхнего скругления)."""
+    left, top, right, bottom = inset, inset, width - inset, height - inset
+    radius = max(2, min(radius, (right - left) / 2 - 1, (bottom - top) / 2 - 1))
+    points = []
+
+    def straight(x1, y1, x2, y2):
+        count = max(1, int(math.hypot(x2 - x1, y2 - y1) // step))
+        points.extend((x1 + (x2 - x1) * i / count, y1 + (y2 - y1) * i / count) for i in range(count))
+
+    def corner(cx, cy, start):
+        count = max(3, int(radius * math.pi / 2 // step))
+        points.extend((cx + radius * math.cos(math.radians(start + 90 * i / count)), cy + radius * math.sin(math.radians(start + 90 * i / count))) for i in range(count))
+
+    straight(left + radius, top, right - radius, top)
+    corner(right - radius, top + radius, -90)
+    straight(right, top + radius, right, bottom - radius)
+    corner(right - radius, bottom - radius, 0)
+    straight(right - radius, bottom, left + radius, bottom)
+    corner(left + radius, bottom - radius, 90)
+    straight(left, bottom - radius, left, top + radius)
+    corner(left + radius, top + radius, 180)
+    return points
+
+
+def slim_bar(text):
+    """Своя тонкая полоса прокрутки: тёмная дорожка, янтарный бегунок; тянется мышью, щелчок по дорожке листает."""
+    bar = tk.Canvas(text.frame, width=9, bg="#0a0e13", highlightthickness=0, bd=0, cursor="arrow")
+    state = {"first": 0.0, "last": 1.0, "hover": False, "grab": None}
+
+    def draw():
+        bar.delete("all")
+        height = bar.winfo_height()
+        if state["last"] - state["first"] >= 0.999 or height < 20:
+            return  # всё помещается — бегунок не нужен
+        top = state["first"] * height
+        bottom = max(top + 24, state["last"] * height)
+        if bottom > height:
+            top, bottom = max(0, height - (bottom - top)), height
+        bar.create_line(4, 3, 4, height - 3, fill="#1b2027", width=1)
+        bar.create_line(4, top + 3, 4, bottom - 3, fill=GLOW if state["hover"] or state["grab"] is not None else MID, width=5 if state["hover"] or state["grab"] is not None else 3, capstyle="round")
+
+    def set_(first, last):
+        state["first"], state["last"] = float(first), float(last)
+        draw()
+
+    def press(event):
+        height = max(1, bar.winfo_height())
+        part = event.y / height
+        if state["first"] <= part <= max(state["last"], state["first"] + 24 / height):
+            state["grab"] = part - state["first"]
+        else:
+            text.yview_scroll(-1 if part < state["first"] else 1, "pages")
+        draw()
+
+    def drag(event):
+        if state["grab"] is not None:
+            text.yview_moveto(event.y / max(1, bar.winfo_height()) - state["grab"])
+
+    def release(event):
+        state["grab"] = None
+        draw()
+
+    def hover(value):
+        state["hover"] = value
+        draw()
+
+    bar.bind("<Button-1>", press)
+    bar.bind("<B1-Motion>", drag)
+    bar.bind("<ButtonRelease-1>", release)
+    bar.bind("<Enter>", lambda event: hover(True))
+    bar.bind("<Leave>", lambda event: hover(False))
+    bar.bind("<Configure>", lambda event: draw())
+    bar.bind("<MouseWheel>", lambda event: text.yview_scroll(-1 if event.delta > 0 else 1, "units") and None)
+    bar.tk.call("pack", bar._w, "-side", "right", "-fill", "y", "-before", text._w)  # у ScrolledText свой pack относится к рамке, поэтому напрямую
+    text.configure(yscrollcommand=set_)
+    set_(*text.yview())
+    return bar
+
+
+def calm_scrollbars(window):
+    """Белые системные полосы прокрутки → тонкие тёмные с янтарным бегунком (только в окнах JARVIS)."""
+    from tkinter.scrolledtext import ScrolledText
+
+    def every(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from every(child)
+
+    for text in [w for w in every(window) if isinstance(w, ScrolledText)]:
+        if getattr(text, "jarvis_bar", False):
+            continue
+        text.jarvis_bar = True
+        try:
+            text.vbar.pack_forget()
+            if int(text.cget("height")) > 4:  # в поле ввода полоса не нужна: колёсико прокручивает и без неё
+                slim_bar(text)
+        except tk.TclError:
+            text.tk.call("pack", text.vbar._w, "-side", "right", "-fill", "y", "-before", text._w)
+
+def dark_title(window):
+    """Системная полоса заголовка (с крестиком) — тёмная, с янтарной надписью, вместо белой. Только для окон JARVIS."""
+    import ctypes
+
+    def apply():
+        try:
+            if not window.winfo_exists():
+                return
+            window.update_idletasks()
+            handle = ctypes.windll.user32.GetParent(window.winfo_id()) or window.winfo_id()
+            dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+            for attribute, value in ((20, 1), (35, 0x000E0A07), (36, 0x0082CBFF), (34, 0x001C3449)):  # тёмный режим, фон #070a0e, текст #ffcb82, рамка #49341c
+                number = ctypes.c_int(value)
+                dwm(ctypes.c_void_p(handle), attribute, ctypes.byref(number), ctypes.sizeof(number))
+        except Exception:
+            pass  # старая Windows без этих настроек — заголовок остаётся прежним
+
+    apply()
+    try:
+        window.after(250, apply)  # ещё раз, когда окно уже показано
+    except Exception:
+        pass
+
+
+def frame_window(app, window, margin=27, around=False, speed=lambda: 1.0):
+    """Тонкие кольца по краям окна: фон-холст под всеми элементами, сами элементы чуть отодвигаются от края."""
+    if getattr(window, "jarvis_style", False):
+        return None
+    window.jarvis_style = True
+    dark_title(window)
+    for child in window.pack_slaves():  # отодвигаем содержимое от края, чтобы кольца были видны
+        info = child.pack_info()
+        options = {"padx": margin}
+        pady = info.get("pady", 0)
+        top, bottom = (pady if isinstance(pady, tuple) else (pady, pady))
+        if info.get("side") == "bottom" and isinstance(child, tk.Frame):
+            options["pady"] = (int(top), max(int(bottom), margin - 3))
+        elif info.get("side") == "top" and isinstance(child, tk.Frame):
+            options["pady"] = (max(int(top), margin - 3), int(bottom))
+        if around:  # главное окно: одна большая панель — отодвигаем её со всех сторон
+            options["pady"] = margin
+        child.pack_configure(**options)
+    back = str(window.cget("bg"))
+    try:
+        calm_scrollbars(window)
+    except Exception as error:
+        print("Style:", error)
+    canvas = tk.Canvas(window, bg=back, highlightthickness=0, bd=0)
+    canvas.place(x=0, y=0, relwidth=1, relheight=1)
+    canvas.tk.call("lower", canvas._w)
+    state = {"size": (0, 0), "path": [], "phase": 0.0, "canvas": canvas}
+
+    def redraw(event=None):
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if width < 80 or height < 80 or (width, height) == state["size"]:
+            return
+        state["size"] = (width, height)
+        canvas.delete("ring")
+        for inset, radius, colour in ((6, 30, DIM), (11, 26, MID), (17, 21, DEEP)):
+            points = outline(width, height, inset, radius)
+            canvas.create_line(*[v for p in points + points[:1] for v in p], fill=colour, width=1, tags="ring")
+        path = state["path"] = outline(width, height, 11, 26, step=4)
+        count = len(path)
+        for i in range(0, count, 4):  # насечки между средним и внутренним кольцом — как на ядре
+            (x1, y1), (x2, y2) = path[i], path[(i + 1) % count]
+            length = math.hypot(x2 - x1, y2 - y1) or 1
+            nx, ny = -(y2 - y1) / length, (x2 - x1) / length  # нормаль внутрь окна
+            major = (i // 4) % 5 == 0
+            canvas.create_line(x1 + nx * 2, y1 + ny * 2, x1 + nx * (5 if major else 3.5), y1 + ny * (5 if major else 3.5),
+                               fill=TICK if major else TICK_DIM, width=1, tags="ring")
+        glide()
+
+    def glide():
+        canvas.delete("glow")
+        path = state["path"]
+        count = len(path)
+        if count < 40:
+            return
+        length = max(12, count // 9)
+        for offset, colour, width in ((0.0, BRIGHT, 2), (0.5, BRIGHT, 2), (0.27, GLOW, 1), (0.77, GLOW, 1)):
+            start = int((state["phase"] * (1 if colour == BRIGHT else -1.6) + offset) % 1 * count)
+            piece = [path[(start + i) % count] for i in range(length if colour == BRIGHT else length // 2)]
+            canvas.create_line(*[v for p in piece for v in p], fill=colour, width=width, capstyle="round", tags="glow")
+
+    def animate():
+        if app.stop_event.is_set():
+            return
+        try:
+            if not window.winfo_exists():
+                return
+            if window.winfo_viewable():
+                state["phase"] = (state["phase"] + 0.0016 * speed()) % 1
+                glide()
+        except tk.TclError:
+            return
+        window.after(60, animate)
+
+    canvas.bind("<Configure>", redraw)
+    window.after(50, redraw)
+    window.after(120, animate)
+    return state
+
+
+def blend(start, end, part):
+    """Цвет между двумя цветами: part от 0 до 1."""
+    a, b = (int(start[i:i + 2], 16) for i in (1, 3, 5)), (int(end[i:i + 2], 16) for i in (1, 3, 5))
+    return "#" + "".join(f"{round(x + (y - x) * part):02x}" for x, y in zip(a, b))
+
+
+def fade(window, start=0.0, duration=320):
+    """Плавное появление окна. Идёт по часам, поэтому заканчивается вовремя, даже если окно занято рисованием."""
+    import time
+
+    stamp = window.jarvis_fade = getattr(window, "jarvis_fade", 0) + 1
+    began = time.monotonic()
+
+    def show():
+        try:
+            if not window.winfo_exists() or window.jarvis_fade != stamp:
+                return
+            part = min(1.0, (time.monotonic() - began) * 1000 / duration)
+            window.attributes("-alpha", 1.0 if part >= 1 else start + (1 - start) * (1 - (1 - part) ** 2))  # быстро в начале, мягко в конце
+            if part < 1:
+                window.after(15, show)
+        except tk.TclError:
+            pass
+
+    def surely():
+        try:
+            if window.winfo_exists() and window.jarvis_fade == stamp:
+                window.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
+
+    try:
+        window.attributes("-alpha", start)
+        window.after(15, show)
+        window.after(duration + 700, surely)  # страховка
+    except tk.TclError:
+        pass
+
+def style_buttons(row, skip=()):
+    """Кнопки нижней панели — одна семья: тёмные, с тонкой янтарной рамкой и подсветкой; «ГОВОРИТЬ» остаётся единственной яркой."""
+    for button in [w for w in row.winfo_children() if isinstance(w, tk.Button) and w not in skip]:
+        primary = str(button.cget("text")).upper() in ("ГОВОРИТЬ", "СЛУШАЮ", "ОТПРАВИТЬ ") or str(button.cget("bg")).lower() in ("#c7802b", "#f1b35e")
+        calm, hover, edge = ("#cf8930", "#f0a441", GLOW) if primary else ("#131920", "#222c37", MID)
+        button.configure(bg=calm, fg="#17100a" if primary else "#ecd3a4", activebackground=hover, activeforeground="#17100a" if primary else "#ffffff",
+                         disabledforeground="#3a2a14" if primary else "#6f6453", relief="flat", bd=0, highlightthickness=1, highlightbackground=edge,
+                         highlightcolor=GLOW, cursor="hand2", pady=7)
+
+        def enter(event, b=button, colour=hover, lit=GLOW):
+            if str(b.cget("state")) != "disabled":
+                b.configure(bg=colour, highlightbackground=lit)
+
+        def leave(event, b=button, colour=calm, dim=edge):
+            b.configure(bg=colour, highlightbackground=dim)
+
+        button.bind("<Enter>", enter, add="+")
+        button.bind("<Leave>", leave, add="+")
+
+
+def soft_messages(app):
+    """Новые реплики в ленте проявляются за треть секунды, а не возникают разом."""
+    history, original = app.history, app.append_message
+    counter = {"n": 0}
+
+    def append(role, text, stamp=None):
+        try:
+            visible = stamp is None and app.root.state() != "iconic"
+            start = history.index("end-1c")
+        except tk.TclError:
+            visible, start = False, None
+        original(role, text, stamp)
+        if not visible:
+            return
+        try:
+            counter["n"] += 1
+            head, body = f"soft_head_{counter['n']}", f"soft_body_{counter['n']}"
+            history.tag_add(head, start, f"{start} lineend")
+            history.tag_add(body, f"{start} lineend", "end-1c")
+            targets = ((head, "#93c8ff" if role == "user" else "#ffcf85"), (body, "#e5dccd"))
+
+            def step(i):
+                try:
+                    if i > 9:
+                        history.tag_delete(head, body)
+                        return
+                    for tag, colour in targets:
+                        history.tag_configure(tag, foreground=blend("#0a0e13", colour, i / 9))
+                    history.after(34, step, i + 1)
+                except tk.TclError:
+                    pass
+
+            step(1)
+        except tk.TclError:
+            pass
+
+    app.append_message = append
+
+
+def style_dialog(app, dialog):
+    """Окно «ТЕКСТ» (история разговора) было белым системным — приводим к виду JARVIS."""
+    from tkinter.scrolledtext import ScrolledText
+
+    dialog.configure(bg=BACK)
+    for area in [w for w in dialog.winfo_children() if isinstance(w, tk.Frame) for w in w.winfo_children() if isinstance(w, ScrolledText)]:
+        area.configure(bg="#0a0e13", fg="#e5dccd", insertbackground="#ffbc66", relief="flat", padx=12, pady=10, selectbackground="#655033", selectforeground="#ffffff")
+    frame_window(app, dialog, around=True)
+    fade(dialog)
+
+
+def doors(app, boot=True, title=""):
+    """Плавный запуск: ядро собирается из колец, системы загораются по очереди, затем экран раскрывается створками.
+
+    boot=True — при запуске (сборка ядра ~1,2 с, раскрытие ~0,75 с). boot=False — короткое раскрытие с надписью title
+    (например, после ввода пароля). Рисуется поверх окна и убирается сам; работе JARVIS не мешает.
+    """
+    import time
+
+    root = app.root
+    if getattr(root, "jarvis_doors", False):
+        return None
+    root.jarvis_doors = True
+    back = "#05070b"
+    top = tk.Canvas(root, bg=back, highlightthickness=0, bd=0)
+    bottom = tk.Canvas(root, bg=back, highlightthickness=0, bd=0)
+    labels = ("ЯДРО", "ГОЛОС", "ПАМЯТЬ", "ЗНАНИЯ", "ОХРАНА")
+    build, hold, slide = (1.2, 0.3, 0.75) if boot else (0.0, 0.55, 0.65)
+    state = {"start": None, "born": time.monotonic(), "frozen": False}
+
+    def put(shift):
+        top.place(relx=0, rely=-shift, relwidth=1, relheight=0.5)
+        bottom.place(relx=0, rely=0.5 + shift, relwidth=1, relheight=0.5, height=2)
+        for canvas in (top, bottom):  # у холста свой lift (для рисунков), поэтому поднимаем сам холст напрямую
+            canvas.tk.call("raise", canvas._w)
+
+    def part(value, start, length):
+        return max(0.0, min(1.0, (value - start) / length))
+
+    def soft(value):  # быстро в начале, мягко в конце
+        return 1 - (1 - value) ** 3
+
+    def paint(canvas, oy, p, now, seam):
+        width, height = root.winfo_width(), root.winfo_height()
+        canvas.delete("all")
+        cx, cy = width / 2, height * 0.42
+        r = max(50, min(width, height) * 0.17)
+        for i, (scale, colour, line) in enumerate(((1.15, DIM, 1), (1.11, MID, 1), (1.075, BRIGHT, 2), (0.98, DEEP, 1), (0.6, DIM, 1))):
+            extent = 359.9 * soft(part(p, i * 0.07, 0.6))  # кольца прочерчиваются одно за другим
+            if extent > 1:
+                rr = r * scale
+                canvas.create_arc(cx - rr, cy - rr - oy, cx + rr, cy + rr - oy, start=90 + (i % 2) * 180, extent=-extent if i % 2 else extent,
+                                  style="arc", outline=colour, width=line)
+        for i in range(int(60 * part(p, 0.2, 0.6))):  # насечки появляются по кругу
+            angle = math.radians(i * 6 - 90)
+            inner, outer = r * (1.0 if i % 5 == 0 else 1.02), r * 1.055
+            canvas.create_line(cx + inner * math.cos(angle), cy + inner * math.sin(angle) - oy, cx + outer * math.cos(angle), cy + outer * math.sin(angle) - oy,
+                               fill=TICK if i % 5 == 0 else TICK_DIM)
+        if p > 0.45:  # вращающиеся дуги, как у ядра
+            lit = part(p, 0.45, 0.3)
+            for i in range(3):
+                rr = r * (1.19 + i * 0.035)
+                canvas.create_arc(cx - rr, cy - rr - oy, cx + rr, cy + rr - oy, start=(now * 70 * (1 if i % 2 else -1) + i * 120) % 360, extent=(43 + i * 13) * lit,
+                                  style="arc", outline=blend(back, GLOW, lit), width=2)
+            rr = r * 0.6
+            for turn in (0, 180):
+                canvas.create_arc(cx - rr, cy - rr - oy, cx + rr, cy + rr - oy, start=(-now * 110 + turn) % 360, extent=70 * lit, style="arc", outline=blend(back, BRIGHT, lit), width=2)
+        core = soft(part(p, 0.0, 0.45))
+        if core > 0:
+            for size, colour in ((0.3, blend(back, "#3a230e", core)), (0.2, blend(back, "#8a5320", core)), (0.115, blend(back, "#ffe2a2", core))):
+                rr = r * size * (0.6 + 0.4 * core)
+                canvas.create_oval(cx - rr, cy - rr - oy, cx + rr, cy + rr - oy, fill=colour, outline="")
+        base = cy + r * 1.3
+        canvas.create_text(cx, base + 34 - oy, text="J A R V I S", fill=blend(back, "#ffcb82", part(p, 0.25, 0.4)), font=("Segoe UI", 24, "bold"))
+        if title:
+            canvas.create_text(cx, base + 76 - oy, text=title, fill="#e6ba7d", font=("Segoe UI", 11))
+        else:
+            step = min(120, width / (len(labels) + 1))
+            for k, label in enumerate(labels):  # системы загораются по очереди
+                lit = part(p, 0.4 + k * 0.1, 0.12)
+                x = cx + (k - (len(labels) - 1) / 2) * step
+                canvas.create_oval(x - 30, base + 73 - oy, x - 24, base + 79 - oy, fill=blend("#2a1f12", GLOW, lit), outline="")
+                canvas.create_text(x - 18, base + 76 - oy, text=label, anchor="w", fill=blend("#3a2c1a", "#e6ba7d", lit), font=("Segoe UI", 9))
+            half = min(210, width * 0.3)
+            canvas.create_line(cx - half, base + 102 - oy, cx + half, base + 102 - oy, fill="#2a1f12")
+            canvas.create_line(cx - half, base + 102 - oy, cx - half + 2 * half * soft(p), base + 102 - oy, fill=BRIGHT, width=2)
+        if seam:  # светящийся шов между створками
+            y = height * 0.5 - oy
+            canvas.create_line(0, y, width, y, fill=MID, width=2)
+            canvas.create_line(width * 0.25, y, width * 0.75, y, fill=GLOW, width=2)
+
+    def both(p, now, seam=False):
+        middle = top.winfo_height() or root.winfo_height() / 2
+        paint(top, 0, p, now, seam)
+        paint(bottom, middle, p, now, seam)
+
+    def finish():
+        root.jarvis_doors = False
+        for canvas in (top, bottom):
+            try:
+                canvas.destroy()
+            except tk.TclError:
+                pass
+
+    def step():
+        try:
+            if app.stop_event.is_set() or not root.winfo_exists():
+                return finish()
+            now = time.monotonic()
+            if state["start"] is None:
+                if root.winfo_viewable() and root.winfo_height() > 100 and top.winfo_height() > 40:
+                    state["start"] = now
+                elif now - state["born"] > 4:  # окно свёрнуто при запуске — заставка не нужна
+                    return finish()
+                else:
+                    put(0)
+                    root.after(30, step)
+                    return
+            t = now - state["start"]
+            if t < build + hold:
+                put(0)
+                both(min(1.0, t / build) if build else 1.0, now)
+                root.after(30, step)  # с запасом, чтобы остальному окну хватало времени
+            elif t < build + hold + slide:
+                if not state["frozen"]:
+                    state["frozen"] = True
+                    both(1.0, now, seam=True)
+                part_done = (t - build - hold) / slide
+                eased = part_done * part_done * (3 - 2 * part_done)  # плавный разгон и плавная остановка
+                put(0.52 * eased)
+                root.update_idletasks()  # створки встают на новое место сразу (root.update() здесь нельзя: анимация встаёт)
+                root.after(14, step)
+            else:
+                finish()
+        except tk.TclError:
+            finish()
+
+    put(0)
+    root.after(10, step)
+    return state
+
+
+def style_buttons_deep(window):
+    """Кнопки второго окна — та же семья."""
+    if getattr(window, "jarvis_buttons", False):
+        return
+    window.jarvis_buttons = True
+    for frame in [w for w in window.winfo_children() if isinstance(w, tk.Frame)]:
+        style_buttons(frame)
+
+
+def style_main(app):
+    """Главное окно: кнопки одной семьёй, тёмные полосы прокрутки, тонкие кольца по краям, плавное появление."""
+    root = app.root
+    if getattr(root, "jarvis_main_style", False):
+        return
+    root.jarvis_main_style = True
+    second = getattr(app, "second_task", None)
+    row = app.button.master
+    style_buttons(row, skip=(second.plus,) if second is not None else ())
+    for child in row.winfo_children():
+        if isinstance(child, tk.Button) and str(child.cget("text")) == "ТЕКСТ":
+            shown = child.cget("command")
+
+            def show(command=shown):
+                before = set(root.winfo_children())
+                root.tk.call(command)
+                for dialog in [w for w in root.winfo_children() if w not in before and isinstance(w, tk.Toplevel)]:
+                    try:
+                        style_dialog(app, dialog)
+                    except Exception as error:
+                        print("Style:", error)
+
+            child.configure(command=show)
+    speeds = {"idle": 1.0, "listening": 2.2, "thinking": 3.2, "speaking": 1.8}
+    frame_window(app, root, around=True, speed=lambda: speeds.get(getattr(app, "mode", "idle"), 1.0))  # блики по краям идут в такт состоянию ядра
+    soft_messages(app)
+    fade(root, 0.85, 100)
+    try:
+        if not getattr(root, "jarvis_intro", False):doors(app, boot=True)  # сборка ядра и раскрытие створок при запуске
+    except Exception as error:
+        print("Style:", error)
+    import time
+
+    last = {"time": time.monotonic()}
+
+    def restored(event):
+        if event.widget is root and time.monotonic() - last["time"] > 1.5:
+            last["time"] = time.monotonic()
+            fade(root, 0.25, 260)
+
+    root.bind("<Map>", restored, add="+")
+
+
+def core_frames(size=64, frames=30):
+    """Кадры значка: ядро JARVIS на прозрачном фоне — свечение в центре, кольца, вращающиеся дуги и орбиты."""
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    try:
+        from PIL import Image, ImageDraw, ImageFilter
+    except Exception:
+        return None
+    scale = 4
+    big, centre = size * scale, size * scale / 2
+    result = []
+    for frame in range(frames):
+        turn = frame / frames
+        image = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        draw.ellipse([centre - big * 0.47, centre - big * 0.47, centre + big * 0.47, centre + big * 0.47], fill=(7, 10, 14, 255))  # тёмный диск, чтобы значок читался и на светлой панели
+
+        def circle(radius, colour, width):
+            r = radius * big
+            draw.ellipse([centre - r, centre - r, centre + r, centre + r], outline=colour, width=max(1, round(width * scale)))
+
+        def arc(radius, start, extent, colour, width):
+            r = radius * big
+            draw.arc([centre - r, centre - r, centre + r, centre + r], start, start + extent, fill=colour, width=max(1, round(width * scale)))
+
+        circle(0.47, MID, 1.2)
+        circle(0.36, DEEP, 1.0)
+        arc(0.47, turn * 360, 95, GLOW, 2.6)
+        arc(0.47, turn * 360 + 180, 95, GLOW, 2.6)
+        arc(0.405, -turn * 720 + 60, 70, BRIGHT, 2.0)
+        arc(0.405, -turn * 720 + 240, 70, BRIGHT, 2.0)
+        for k in range(3):  # три орбиты, как у шара в ядре: эллипсы, которые поворачиваются
+            layer = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+            wide, narrow = big * 0.31, big * (0.11 + 0.05 * k)
+            ImageDraw.Draw(layer).ellipse([centre - wide, centre - narrow, centre + wide, centre + narrow], outline=("#f3a342", "#df963c", "#a76126")[k], width=round(1.3 * scale))
+            layer = layer.rotate(k * 60 + turn * 120, resample=Image.BICUBIC)
+            image.alpha_composite(layer)
+        glow = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+        pulse = 0.115 + 0.02 * math.sin(turn * 2 * math.pi * 2)
+        r = big * pulse * 1.7
+        ImageDraw.Draw(glow).ellipse([centre - r, centre - r, centre + r, centre + r], fill=(255, 170, 70, 150))
+        image.alpha_composite(glow.filter(ImageFilter.GaussianBlur(big * 0.05)))
+        r = big * pulse
+        ImageDraw.Draw(image).ellipse([centre - r, centre - r, centre + r, centre + r], fill="#ffe9b8")
+        small = image.resize((size, size), Image.LANCZOS)
+        buffer = io.BytesIO()
+        small.save(buffer, "PNG")
+        result.append(base64.b64encode(buffer.getvalue()).decode("ascii"))
+    return result
+
+
+def live_icon(app):
+    """Значок окна (он же на панели задач) — движущееся ядро. Ярлык на рабочем столе не меняется."""
+    root = app.root
+    data = core_frames()
+    if not data:
+        return None
+    try:  # своё имя приложения для панели задач: без него Windows показывает значок Python, а не значок окна
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RoqMax.JARVIS.Window")
+    except Exception:
+        pass
+    frames = [tk.PhotoImage(master=root, data=item) for item in data]
+    state = {"frame": 0, "frames": frames}
+    speeds = {"idle": 1, "listening": 2, "thinking": 3, "speaking": 2}
+
+    def tick():
+        if app.stop_event.is_set():
+            return
+        try:
+            state["frame"] = (state["frame"] + speeds.get(getattr(app, "mode", "idle"), 1)) % len(frames)
+            root.iconphoto(True, frames[state["frame"]])  # True — тот же значок у окна второй задачи и окна «ТЕКСТ»
+        except tk.TclError:
+            return
+        root.after(130, tick)
+
+    root.iconphoto(True, frames[0])
+    root.after(130, tick)
+    return state
+
+
+def install(app):
+    """Оформляет кнопку «+» и окно второй задачи, когда оно открывается. Чужой код не меняется."""
+    try:
+        app.live_icon = live_icon(app)
+    except Exception as error:
+        print("Style:", error)
+    try:
+        style_main(app)
+    except Exception as error:
+        print("Style:", error)
+    second = getattr(app, "second_task", None)
+    if second is None or getattr(second, "jarvis_style", False):
+        return
+    second.jarvis_style = True
+    second.style_plus = style_plus(app, second.plus)
+    original = second.open
+
+    def styled_open(event=None):
+        was = second.window is not None and second.window.winfo_exists() and second.window.winfo_viewable()
+        result = original(event)
+        try:
+            if second.window is not None and second.window.winfo_exists():
+                frame_window(app, second.window)
+                style_buttons_deep(second.window)
+                if not was:
+                    fade(second.window)
+        except Exception as error:
+            print("Style:", error)
+        return result
+
+    second.open = styled_open
+    second.plus.configure(command=styled_open)
+    app.root.bind("<Control-n>", styled_open)  # прежняя привязка вела на прежнюю функцию — теперь на ту же, но с оформлением
+
+
+if __name__ == "__main__":
+    import threading
+
+    root = tk.Tk()
+    root.title("Проверка оформления JARVIS")
+    root.configure(bg="#070a0e")
+    root.geometry("520x120+120+120")
+    row = tk.Frame(root, bg=PANEL)
+    row.pack(fill="x", padx=18, pady=30)
+    tk.Button(row, text="ФАЙЛ", bg="#1b211e", fg="#d4c39f", relief="flat", padx=8, pady=8).pack(side="left", padx=(8, 0))
+    app = type("App", (), {})()
+    app.root, app.stop_event = root, threading.Event()
+    plus = tk.Button(row, text="+", width=2)
+    plus.pack(side="left", padx=(5, 0))
+    style_plus(app, plus)
+    window = tk.Toplevel(root)
+    window.configure(bg=BACK)
+    window.geometry("660x650+660+120")
+    tk.Frame(window, bg=BACK, height=40).pack(fill="x", padx=16, pady=(14, 6))
+    tk.Text(window, bg="#080d12", relief="flat").pack(fill="both", expand=True, padx=16, pady=(0, 9))
+    frame_window(app, window)
+    root.after(60000, root.destroy)
+    root.mainloop()

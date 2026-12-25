@@ -1,0 +1,1194 @@
+"""Вид «Созвездие»: окно JARVIS «из 2070 года». Ядро, цвета, голос и прежние модули не меняются.
+
+Что делает (только оформление, в памяти работающего окна):
+  - переписка слева на «стекле», ядро справа; вокруг ядра в объёме медленно кружат модули JARVIS — настоящие,
+    из jarvis_health.MODULES: ближние ярче и подписаны, дальние тусклее; за мышью вид чуть поворачивается;
+  - само ядро рисует прежний код (jarvis_scene.HologramScene.draw) — через «линзу», которая только переносит
+    рисунок в новое место окна; секундная шкала и волны вокруг ядра — прежние, из jarvis_hud;
+  - внизу карточки развития и показатели компьютера — те же числа, что у пульта (jarvis_hud.Gauges);
+  - прежние кнопки остаются теми же кнопками: они спрятаны, а нажимают их новые значки (button.invoke()).
+
+Команды владельца: «Старый вид», «Новый вид». Выбор хранится в Documents\\JARVIS\\вид.json.
+Ошибка в рисунке — окно само возвращается к прежнему виду. Отключить совсем: переименовать этот файл.
+
+Безопасность (не ослаблять): модуль показывает только то, что уже показывал пульт (нагрузка компьютера, числа
+развития, названия модулей); журнал сторожа входов в окно не выводится. На диск пишет только свой выбор вида,
+в сеть не ходит, команд не выполняет: значки нажимают прежние кнопки, поэтому все их проверки остаются.
+Подключается из jarvis_attach.install() после проектов, перед охраной.
+"""
+import datetime
+import json
+import math
+import random
+import re
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+
+HOME = Path.home()
+PACKAGES = Path(__file__).resolve().parent / "packages"
+STORE = HOME / "Documents/JARVIS/вид.json"
+FONTS = Path("C:/Windows/Fonts")
+GLOW, BRIGHT, WARM, SOFT, FAINT, RED, HOT = "#ffbd60", "#e88b2d", "#e6ba7d", "#a38050", "#4c371e", "#ff6a3c", "#ffe2a2"
+NIGHT, GLASS, FIELD, COOL = "#05070b", "#0a0c10", "#10141b", "#8fd0ff"
+R = 120                      # радиус ядра: прежний рисунок ядра рассчитан на него
+BELT, LEAN = 0.72, 65.0     # пояс модулей: синус предельной широты и наклон его оси к зрителю, градусы
+KEEP = 1.62                  # ближе этого к центру (в радиусах ядра) модули не подходят
+PL, PR, PT = 50, 96, 11      # поля вокруг строки ввода: слева «+», справа «отправить» и «говорить»
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+OLD = re.compile(r"^(?:(?:верни|включи|покажи|поставь|сделай)\s+)?(?:старый|прежний|обычный)\s+(?:вид|интерфейс|дизайн)$"
+                 r"|^(?:выключи|убери|отключи)\s+(?:новый\s+(?:вид|интерфейс|дизайн)|вид\s+будущего|(?:вид\s+)?созвездие)$")
+NEW = re.compile(r"^(?:(?:верни|включи|покажи|поставь|сделай)\s+)?(?:новый\s+(?:вид|интерфейс|дизайн)|вид\s+будущего|(?:вид\s+)?созвездие)$")
+DAYS = ("ПОНЕДЕЛЬНИК", "ВТОРНИК", "СРЕДА", "ЧЕТВЕРГ", "ПЯТНИЦА", "СУББОТА", "ВОСКРЕСЕНЬЕ")
+SHORT = {"jarvis_work": "МАСТЕРСКАЯ", "jarvis_icon": "ЗНАЧОК-ЯДРО", "jarvis_doubt": "СОМНЕНИЯ", "jarvis_style": "ОФОРМЛЕНИЕ",
+         "jarvis_guard": "ОХРАНА", "jarvis_resume": "ПРОДОЛЖЕНИЕ", "jarvis_takeover": "ЗАСТАВКА", "jarvis_system": "КОМПЬЮТЕР",
+         "jarvis_hands": "МЫШЬ И КЛАВИШИ", "jarvis_big": "БОЛЬШАЯ РАБОТА", "jarvis_brief": "ГЛАВНОЕ ВСЛУХ", "jarvis_queue": "ОЧЕРЕДЬ",
+         "jarvis_links": "ССЫЛКИ", "jarvis_create": "ВИДЕО И КАРТИНКИ", "jarvis_expert": "ВДУМЧИВЫЕ ОТВЕТЫ", "jarvis_lint": "ПРОВЕРКА КОДА",
+         "jarvis_tests": "ПРОВЕРКА ПРОГРАММ", "jarvis_hud": "ПУЛЬТ", "jarvis_future": "СОЗВЕЗДИЕ", "jarvis_slides": "ПРЕЗЕНТАЦИИ",
+         "jarvis_neon": "СТУДИЯ", "jarvis_health": "САМОКОНТРОЛЬ", "jarvis_docs": "WORD И EXCEL", "jarvis_knowledge": "ЗНАНИЯ",
+         "jarvis_memory": "ПАМЯТЬ", "jarvis_speech": "ОЗВУЧКА", "jarvis_watch": "СТОРОЖ", "jarvis_wit": "ХАРАКТЕР"}
+NOTES = {"НАВЫКИ": "В БИБЛИОТЕКЕ", "ПАМЯТЬ": "ФАКТОВ О ВАС", "УРОКИ": "ПРИНЯТО"}
+TIPS = {"plus": "ВТОРАЯ ЗАДАЧА · CTRL+N", "send": "ОТПРАВИТЬ · ENTER", "mic": "ГОВОРИТЬ · ПРОБЕЛ"}
+
+
+def mix(a, b, part):
+    part = max(0.0, min(1.0, part))
+    return "#" + "".join(f"{round(int(a[i:i + 2], 16) + (int(b[i:i + 2], 16) - int(a[i:i + 2], 16)) * part):02x}" for i in (1, 3, 5))
+
+
+def rgb(colour, alpha=None):
+    value = tuple(int(colour[i:i + 2], 16) for i in (1, 3, 5))
+    return value if alpha is None else value + (alpha,)
+
+
+def wanted():
+    """Включён ли новый вид (по умолчанию — да)."""
+    try:
+        return bool(json.loads(STORE.read_text("utf-8")).get("on", True))
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+def remember(on):
+    try:
+        STORE.parent.mkdir(parents=True, exist_ok=True)
+        STORE.write_text(json.dumps({"on": bool(on)}, ensure_ascii=False), "utf-8")
+    except OSError:
+        pass
+
+
+def plural(number, one, few, many):
+    tail, tens = number % 10, number % 100
+    return one if tail == 1 and tens != 11 else few if 2 <= tail <= 4 and not 12 <= tens <= 14 else many
+
+
+def label(module, title):
+    """Короткая подпись модуля для созвездия."""
+    text = SHORT.get(module) or str(title or module).upper()
+    return text if len(text) <= 20 else text[:19].rstrip() + "…"
+
+
+# ---- линза: прежний рисунок ядра в новом месте ----------------------------------------------------------------
+
+class Lens:
+    """Подставной холст для прежнего рисунка ядра: тот же код рисует то же ядро, но в указанной точке окна.
+
+    Не пропускает только космос (у нового вида он свой), звёзды прежнего фона, подписи и уголки прежнего экрана.
+    """
+
+    SKIP = {"#4c371e", "#b67e36"}  # линия под заголовком и уголки прежнего экрана
+
+    def __init__(self, canvas, scene):
+        self.canvas, self.scene = canvas, scene
+        self.width, self.height, self.dx, self.dy, self.core = 511, 381, 0.0, 0.0, False
+
+    def aim(self, cx, cy, radius):
+        """Прежний код считает радиус ядра от размеров холста — линза называет ему такие размеры, чтобы вышел нужный."""
+        self.width, self.height = max(500, math.ceil(radius / 0.235)), max(380, math.ceil(radius / 0.315))
+        self.dx, self.dy, self.core = cx - self.width * 0.5, cy - self.height * 0.52, False
+
+    def winfo_width(self):
+        return self.width
+
+    def winfo_height(self):
+        return self.height
+
+    def delete(self, *tags):
+        return self.canvas.delete(*tags)
+
+    def shift(self, points):
+        dx, dy = self.dx, self.dy
+        return [value + (dy if index % 2 else dx) for index, value in enumerate(points)]
+
+    def create_image(self, x, y, **options):
+        if options.get("image") is self.scene.background:
+            return None
+        self.core = True  # первым после космоса идёт ореол ядра: всё, что дальше, — само ядро
+        return self.canvas.create_image(x + self.dx, y + self.dy, **options)
+
+    def create_oval(self, *points, **options):
+        if not self.core:  # звёзды прежнего фона
+            return None
+        return self.canvas.create_oval(*self.shift(points), **options)
+
+    def create_line(self, *points, **options):
+        if options.get("fill") in self.SKIP:
+            return None
+        if len(points) == 4:
+            dx, dy = self.dx, self.dy
+            return self.canvas.create_line(points[0] + dx, points[1] + dy, points[2] + dx, points[3] + dy, **options)
+        return self.canvas.create_line(*self.shift(points), **options)
+
+    def create_arc(self, *points, **options):
+        return self.canvas.create_arc(*self.shift(points), **options)
+
+    def create_text(self, *points, **options):
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self.canvas, name)
+
+
+# ---- разметка -------------------------------------------------------------------------------------------------
+
+class Lay:
+    """Где что стоит при данном размере холста."""
+
+    def __init__(self, w, h, gauges=True):
+        self.w, self.h = w, h
+        m = self.m = 24
+        self.rule, top = 84, 100
+        self.top = top
+        chat = int(max(330, min(620, w * 0.40)))
+        if w - chat < 560:
+            chat = int(max(280, w - 560))
+        self.chat = (m, top, m + chat, h - m)
+        self.inner = (m + 9, top + 46, chat - 18, max(120, h - m - top - 46 - 9))
+        self.sx0, self.sx1 = m + chat + 28, w - m
+        span = self.span = max(10, self.sx1 - self.sx0)
+        bottom = h - m
+        self.hint = bottom - 2
+        self.bars = (4 if span >= 560 else 2 if span >= 300 else 0) if gauges else 0
+        rows = {4: 1, 2: 2, 0: 0}[self.bars]
+        self.bars_y = bottom - 24 - rows * 34
+        low = self.bars_y - 14 if rows else bottom - 30
+        self.cx = (self.sx0 + self.sx1) / 2
+        self.wide = min(span, 1120)  # карточки и показатели не растягиваются на всю ширину большого окна
+        self.left = self.cx - self.wide / 2
+        self.cards = min(4, int((span + 12) // 172)) if gauges and h >= 700 and span >= 340 else 0
+        self.card_h, self.gap = 94, 12
+        self.card_w = (self.wide - self.gap * (self.cards - 1)) / self.cards if self.cards else 0
+        self.cards_y = low - self.card_h
+        if self.cards:
+            low = self.cards_y - 10
+        high = top + 40
+        self.cy = (high + low) / 2
+        half_w, half_h = span / 2, (low - high) / 2
+        self.r = max(R, min(170.0, half_w / 3.2, half_h / 2.1))  # в большом окне ядро крупнее — как и у прежнего вида
+        self.oy = half_h - 12  # внешняя граница созвездия
+        self.ox = min(half_w - 82, self.oy * 1.5)
+        self.sky = self.ox > KEEP * self.r + 50 and self.oy > KEEP * self.r + 22  # есть ли место созвездию
+
+    def card(self, number):
+        x = self.left + number * (self.card_w + self.gap)
+        return x, self.cards_y, x + self.card_w, self.cards_y + self.card_h
+
+    def bar(self, number):
+        columns = self.bars if self.bars == 4 else 2
+        wide = (self.wide - 18 * (columns - 1)) / columns
+        x = self.left + (number % columns) * (wide + 18)
+        return x, self.bars_y + (number // columns) * 34, wide
+
+
+# ---- рисунки (Pillow) -----------------------------------------------------------------------------------------
+
+def face(size, weight=400):
+    """Шрифт Bahnschrift нужной толщины; нет его — Segoe UI."""
+    from PIL import ImageFont
+
+    try:
+        font = ImageFont.truetype(str(FONTS / "bahnschrift.ttf"), int(size))
+        try:
+            font.set_variation_by_axes([weight, 100])
+        except Exception:
+            pass
+        return font
+    except OSError:
+        return ImageFont.truetype(str(FONTS / ("segoeuib.ttf" if weight >= 600 else "segoeui.ttf")), int(size))
+
+
+def spaced(pen, x, y, text, font, fill, gap=0.0, anchor="l"):
+    """Текст с разрядкой между буквами. Возвращает его ширину."""
+    widths = [pen.textlength(char, font=font) for char in text]
+    total = sum(widths) + gap * max(0, len(text) - 1)
+    x -= total if anchor == "r" else total / 2 if anchor == "m" else 0
+    for char, wide in zip(text, widths):
+        pen.text((x, y), char, font=font, fill=fill)
+        x += wide + gap
+    return total
+
+
+def cut(box, size=14):
+    """Панель со срезанными углами: левый верхний и правый нижний."""
+    x0, y0, x1, y1 = box
+    return [(x0 + size, y0), (x1, y0), (x1, y1 - size), (x1 - size, y1), (x0, y1), (x0, y0 + size)]
+
+
+def backdrop(source, lay, seed=7):
+    """Неподвижная часть вида одной картинкой: космос, дымка, стекло панелей, шапка, неподвижные кольца."""
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+
+    w, h, k, R = lay.w, lay.h, (2 if lay.w * lay.h <= 2_600_000 else 1.5), lay.r
+    base = ImageOps.fit(source, (w, h), method=Image.Resampling.BICUBIC)
+    base = ImageEnhance.Brightness(base).enhance(0.62)
+    base = Image.blend(base, Image.new("RGB", (w, h), (5, 7, 11)), 0.32)
+    radial = Image.radial_gradient("L")
+    side = int(R * 6.6)  # тёплая дымка за ядром
+    spot = radial.resize((side, side)).point(lambda v: int((max(0, 179 - v) / 179) ** 1.7 * 74))
+    base.paste(Image.new("RGB", (side, side), (255, 128, 36)), (int(lay.cx - side / 2), int(lay.cy - side / 2)), spot)
+    base.paste(Image.new("RGB", (w, h), (2, 3, 5)), (0, 0), radial.resize((w, h)).point(lambda v: int((v / 255) ** 2.3 * 190)))
+    rng, pen = random.Random(seed), ImageDraw.Draw(base)
+    for _ in range(int(w * h / 5200)):  # тихие неподвижные звёзды
+        x, y, b = rng.randrange(w), rng.randrange(h), rng.randint(60, 190)
+        pen.point((x, y), fill=(b, int(b * 0.9), int(b * 0.74)))
+        if b > 170:
+            pen.point((x + 1, y), fill=(b // 2, b // 2, b // 3))
+    glint = radial.resize((13, 13)).point(lambda v: int((max(0, 179 - v) / 179) ** 2 * 230))
+    for _ in range(int(w * h / 70000)):
+        x, y = rng.randrange(w - 13), rng.randrange(h - 13)
+        base.paste(Image.new("RGB", (13, 13), (255, 214, 150)), (x, y), glint)
+
+    plates = [(lay.chat, 16, 0.07)] + [(tuple(round(v) for v in lay.card(n)), 12, 0.16) for n in range(lay.cards)]
+    for box, size, keep in plates:  # стекло: размытый космос под тёмным слоем
+        x0, y0, x1, y1 = box
+        if x1 - x0 < 40 or y1 - y0 < 40:
+            continue
+        body = Image.blend(Image.new("RGB", (x1 - x0, y1 - y0), rgb(GLASS)), base.crop(box).filter(ImageFilter.GaussianBlur(10)), keep)
+        shade = Image.linear_gradient("L").resize((x1 - x0, y1 - y0)).point(lambda v: max(0, 13 - v // 9))
+        body.paste(Image.new("RGB", body.size, (255, 170, 80)), (0, 0), shade)  # лёгкий свет сверху
+        mask = Image.new("L", (int((x1 - x0) * k), int((y1 - y0) * k)), 0)
+        ImageDraw.Draw(mask).polygon([((x - x0) * k, (y - y0) * k) for x, y in cut(box, size)], fill=255)
+        base.paste(body, (x0, y0), mask.resize((x1 - x0, y1 - y0), Image.LANCZOS))
+
+    ink = Image.new("RGBA", (int(w * k), int(h * k)), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(ink)
+
+    def line(points, fill, width=1.0):
+        pen.line([(x * k, y * k) for x, y in points], fill=fill, width=max(1, round(width * k)))
+
+    m = lay.m
+    spaced(pen, (m + 16) * k, 17 * k, "JARVIS", face(31 * k, 300), (255, 203, 130, 255), 15 * k)
+    spaced(pen, (m + 17) * k, 60 * k, "ПЕРСОНАЛЬНЫЙ АССИСТЕНТ · СОЗВЕЗДИЕ", face(9 * k, 500), (170, 134, 86, 255), 3.1 * k)
+    line([(m, lay.rule), (w - m, lay.rule)], (76, 55, 30, 255))
+    line([(m, lay.rule), (m + 170, lay.rule)], (232, 139, 45, 235))
+    for x in range(m, w - m, 44):
+        line([(x, lay.rule), (x, lay.rule + (5 if (x - m) % 220 == 0 else 3))], (118, 80, 38, 255))
+    for box, size, _ in plates:
+        x0, y0, x1, y1 = box
+        if x1 - x0 < 40 or y1 - y0 < 40:
+            continue
+        shape = cut(box, size)
+        line(shape + shape[:1], (112, 74, 34, 235))
+        line([shape[5], shape[0], (min(x1, x0 + size + (x1 - x0) * 0.22), y0)], (255, 196, 110, 255), 1.5)  # яркий срез и начало верхней кромки
+        line([shape[2], shape[3]], (255, 196, 110, 255), 1.5)
+        line([(x1 - size - 34, y1), shape[3]], (232, 139, 45, 220))
+    x0, y0, x1, y1 = lay.chat
+    spaced(pen, (x0 + 24) * k, (y0 + 15) * k, "ДИАЛОГ", face(11 * k, 600), (255, 203, 130, 255), 4.6 * k)
+    line([(x0 + 24, y0 + 37), (x0 + 58, y0 + 37)], (232, 139, 45, 255), 1.5)
+    line([(x0 + 14, y0 + 44), (x1 - 12, y0 + 44)], (58, 43, 24, 255))
+
+    cx, cy = lay.cx, lay.cy  # неподвижные кольца вокруг ядра: круг с делениями и градусами
+    rr = R * 1.45
+    pen.ellipse([(cx - rr) * k, (cy - rr) * k, (cx + rr) * k, (cy + rr) * k], outline=(120, 78, 34, 170), width=round(k))
+    small = face(7 * k, 500)
+    for step in range(72):
+        angle = math.radians(step * 5 - 90)
+        far = R * (1.505 if step % 6 == 0 else 1.475)
+        line([(cx + math.cos(angle) * rr, cy + math.sin(angle) * rr), (cx + math.cos(angle) * far, cy + math.sin(angle) * far)],
+             (216, 148, 68, 230) if step % 6 == 0 else (108, 72, 37, 220))
+        if step % 6 == 0 and lay.sky:
+            pen.text(((cx + math.cos(angle) * R * 1.565) * k, (cy + math.sin(angle) * R * 1.565) * k), f"{step * 5:03d}", font=small, fill=(150, 112, 64, 210), anchor="mm")
+    for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):  # уголки экрана, как у прежнего вида
+        x, y = (16 if sx > 0 else w - 16), (12 if sy > 0 else h - 12)
+        line([(x + 22 * sx, y), (x, y), (x, y + 22 * sy)], (182, 126, 54, 255))
+
+    art = ink.resize((w, h), Image.LANCZOS)
+    glow = art.filter(ImageFilter.GaussianBlur(5))
+    glow.putalpha(glow.getchannel("A").point(lambda v: v * 5 // 10))
+    out = base.convert("RGBA")
+    out.alpha_composite(glow)
+    out.alpha_composite(art)
+    return out.convert("RGB")
+
+
+def spark(size=30):
+    """Мягкое свечение вокруг ближнего модуля."""
+    from PIL import Image
+
+    alpha = Image.radial_gradient("L").resize((size, size)).point(lambda v: int((max(0, 179 - v) / 179) ** 1.8 * 150))
+    image = Image.new("RGBA", (size, size), (255, 160, 60, 0))
+    image.putalpha(alpha)
+    return image
+
+
+def pills_rows(width, pills):
+    """Сколько рядов займут переключатели под строкой ввода."""
+    rows, x = 1, 0.0
+    for text, _ in pills:
+        wide = len(text) * 7.4 + 34
+        if x and x + wide > width:
+            rows, x = rows + 1, 0.0
+        x += wide + 7
+    return rows
+
+
+def dock_art(width, height, box, pills, plus, state):
+    """Строка ввода: «таблетка» с полем, круглые кнопки и ряд переключателей. Возвращает картинку и места нажатий."""
+    from PIL import Image, ImageDraw
+
+    k = 2
+    image = Image.new("RGB", (width * k, height * k), rgb(GLASS))
+    pen = ImageDraw.Draw(image, "RGBA")
+    hover, focus, mode = state.get("hover"), state.get("focus"), state.get("mode")
+    top, bottom = 3, 3 + box
+    pen.rounded_rectangle([0, top * k, width * k - 1, bottom * k], radius=min(22, box // 2) * k, fill=rgb(FIELD),
+                          outline=(232, 139, 45, 255) if focus else (112, 74, 34, 255), width=k)
+    mid, spots = (top + bottom) / 2, []
+
+    def circle(x, radius, **options):
+        pen.ellipse([(x - radius) * k, (mid - radius) * k, (x + radius) * k, (mid + radius) * k], **options)
+
+    def stroke(points, fill, width=1.6):
+        pen.line([(x * k, y * k) for x, y in points], fill=fill, width=max(1, round(width * k)), joint="curve")
+
+    for key, x in (("plus", 26), ("send", width - 70), ("mic", width - 27)):
+        lit = hover == key
+        if key == "mic":  # «ГОВОРИТЬ» — единственная яркая кнопка, как и раньше
+            listening = mode == "listening"
+            circle(x, 20, outline=rgb(COOL, 255) if listening else (255, 226, 162, 255) if lit else (150, 92, 36, 255), width=k)
+            for step, colour in enumerate(((204, 116, 32), (232, 139, 45), (250, 168, 72))):
+                circle(x, 16.5 - step * 3.4, fill=colour)
+            for n, tall in enumerate((5, 10, 14, 10, 5)):
+                stroke([(x - 8 + n * 4, mid - tall / 2), (x - 8 + n * 4, mid + tall / 2)], (48, 26, 6, 255), 2.2)
+        else:
+            circle(x, 16.5, fill=(46, 32, 15, 255) if lit else (16, 19, 25, 255), outline=(255, 189, 96, 255) if lit else (150, 98, 42, 255), width=k)
+            ink = (255, 226, 162, 255) if lit else (255, 189, 96, 255)
+            if key == "send":
+                stroke([(x, mid + 7), (x, mid - 7)], ink)
+                stroke([(x - 5, mid - 2), (x, mid - 7.5), (x + 5, mid - 2)], ink)
+            elif plus.strip() in ("", "+"):
+                stroke([(x - 7, mid), (x + 7, mid)], ink)
+                stroke([(x, mid - 7), (x, mid + 7)], ink)
+            else:  # «…», «✓», «!» — состояние второй задачи
+                try:
+                    pen.text((x * k, mid * k), plus.strip()[:1], font=face(17 * k, 600), fill=ink, anchor="mm")
+                except Exception:
+                    stroke([(x - 6, mid), (x + 6, mid)], ink)
+        spots.append((x - 21, mid - 21, x + 21, mid + 21, key))
+
+    font, small = face(9 * k, 600), face(8 * k, 500)
+    x, y, tall = 0.0, bottom + 10, 26
+    for number, (text, kind) in enumerate(pills):
+        wide = pen.textlength(text, font=font) / k + 1.5 * (len(text) - 1) + (34 if kind != "plain" else 24)
+        if x and x + wide > width:
+            x, y = 0.0, y + tall + 7
+        lit = hover == number
+        off, dead = kind == "off", kind == "dead"
+        edge = (255, 189, 96, 255) if lit else (72, 54, 32, 255) if off or dead else (128, 84, 38, 255)
+        pen.rounded_rectangle([x * k, y * k, (x + wide) * k, (y + tall) * k], radius=tall * k // 2, fill=(40, 28, 14, 255) if lit else (13, 15, 20, 255), outline=edge, width=k)
+        start = x + 12
+        if kind != "plain":
+            dot = (255, 189, 96, 255) if kind == "on" else (84, 66, 44, 255)
+            pen.ellipse([(x + 11) * k, (y + tall / 2 - 2.5) * k, (x + 16) * k, (y + tall / 2 + 2.5) * k], fill=dot)
+            start = x + 22
+        ink = (255, 255, 255, 255) if lit else (118, 100, 76, 255) if off or dead else (236, 211, 164, 255)
+        spaced(pen, start * k, (y + tall / 2) * k - font.size * 0.62, text, font, ink, 1.5 * k)
+        spots.append((x, y, x + wide, y + tall, number))
+        x += wide + 7
+    tip = TIPS.get(hover) if isinstance(hover, str) else None
+    tip = tip or "ENTER — ОТПРАВИТЬ · SHIFT+ENTER — СТРОКА"
+    if width - x > pen.textlength(tip, font=small) / k + 1.2 * len(tip) + 6:
+        spaced(pen, width * k - 2 * k, (y + tall / 2) * k - small.size * 0.62, tip, small, (255, 189, 96, 255) if isinstance(hover, str) else (106, 90, 66, 255), 1.2 * k, "r")
+    return image.resize((width, height), Image.LANCZOS), spots
+
+
+# ---- сам вид --------------------------------------------------------------------------------------------------
+
+class View:
+    def __init__(self, app):
+        from tkinter import font as fonts
+
+        self.app, self.root, self.canvas, self.scene, self.panes = app, app.root, app.canvas, app.scene, app.panes
+        self.panel, self.field, self.row = app.history.frame.master, app.entry.frame, app.button.master
+        self.hud = getattr(app.scene, "jarvis_hud", None)
+        self.gauges = getattr(self.hud, "gauges", None)
+        self.core = type(app.scene).draw
+        self.lens = Lens(app.canvas, app.scene)
+        self.on, self.faults, self.turn, self.dirty = False, 0, 0, True
+        self.size, self.lay, self.photo, self.photo_size, self.job, self.resized, self.failed = None, None, None, None, None, 0.0, 0
+        self.mouse, self.drift, self.power = [0.0, 0.0], [0.0, 0.0], 0.2
+        self.over, self.near, self.shown, self.points = None, None, {}, []
+        self.fade, self.pulses, self.rng = {}, [], random.Random(11)
+        self.meters, self.state = {}, {"good": 0, "total": 0, "bad": [], "project": None, "checked": 0.0}
+        self.done, self.order, self.grown = [], [], None
+        known = set(fonts.families(self.root))
+        pick = lambda *names: next((name for name in names if name in known), "Segoe UI")
+        self.faces = {"light": pick("Bahnschrift Light", "Segoe UI Light"), "text": pick("Bahnschrift", "Segoe UI"), "bold": pick("Bahnschrift SemiBold", "Segoe UI Semibold")}
+        self.tiny = fonts.Font(root=self.root, family=self.faces["text"], size=-11)
+        self.stars()
+        self.dock = tk.Canvas(self.panel, bg=GLASS, highlightthickness=0, bd=0, cursor="arrow")
+        self.dock_photo, self.spots, self.dock_key, self.dock_over, self.focus, self.rows = None, [], None, None, False, 1
+        self.dock.bind("<Motion>", self.dock_motion)
+        self.dock.bind("<Leave>", lambda event: self.dock_hover(None))
+        self.dock.bind("<Button-1>", self.dock_press)
+        self.dock.bind("<Configure>", lambda event: self.dock_draw())
+        app.entry.bind("<FocusIn>", lambda event: self.focused(True), add="+")
+        app.entry.bind("<FocusOut>", lambda event: self.focused(False), add="+")
+        canvas = self.canvas
+        canvas.bind("<Motion>", self.motion, add="+")
+        canvas.bind("<Leave>", self.leave, add="+")
+        for number in range(8):
+            tag = f"fchip{number}"
+            canvas.tag_bind(tag, "<Enter>", lambda event, n=number: self.chip(n))
+            canvas.tag_bind(tag, "<Leave>", lambda event: self.chip(None))
+            canvas.tag_bind(tag, "<Button-1>", lambda event, n=number: self.chip_press(n))
+        self.buttons()
+
+    # ---- прежние кнопки ---------------------------------------------------------------------------------------
+
+    def buttons(self):
+        """Находит прежние кнопки нижней панели: новые значки будут нажимать именно их."""
+        second = getattr(self.app, "second_task", None)
+        self.plus = getattr(second, "plus", None)
+        self.send = next((w for w in self.row.winfo_children() if isinstance(w, tk.Button) and str(w.cget("text")).strip().upper() == "ОТПРАВИТЬ"), None)
+        skip = {self.plus, self.send, self.app.button}
+        self.toggles = [w for w in self.row.pack_slaves() if isinstance(w, tk.Button) and w not in skip]
+
+    def pills(self):
+        out = []
+        for button in self.toggles:
+            try:
+                text = " ".join(str(button.cget("text")).upper().replace(":", " ·").split())
+                dead = str(button.cget("state")) == "disabled"
+            except tk.TclError:
+                continue
+            out.append((text[:30], "dead" if dead else "on" if text.endswith(" ВКЛ") else "off" if text.endswith(" ВЫКЛ") else "plain"))
+        return out
+
+    def press(self, key):
+        """Нажимает прежнюю кнопку — со всеми её проверками."""
+        try:
+            if key == "plus" and self.plus is not None:
+                self.plus.invoke()
+            elif key == "mic":
+                self.app.button.invoke()
+            elif key == "send":
+                self.send.invoke() if self.send is not None else self.app.submit_text()
+            elif isinstance(key, int) and key < len(self.toggles):
+                self.toggles[key].invoke()
+        except Exception as error:
+            print("Future:", type(error).__name__, error)
+        self.dock_draw()
+
+    # ---- строка ввода -----------------------------------------------------------------------------------------
+
+    def dock_at(self, event):
+        return next((key for x0, y0, x1, y1, key in self.spots if x0 <= event.x <= x1 and y0 <= event.y <= y1), None)
+
+    def dock_motion(self, event):
+        self.dock_hover(self.dock_at(event))
+
+    def dock_hover(self, key):
+        if key != self.dock_over:
+            self.dock_over = key
+            self.dock.configure(cursor="hand2" if key is not None else "arrow")
+            self.dock_draw()
+
+    def dock_press(self, event):
+        key = self.dock_at(event)
+        if key is not None:
+            self.press(key)
+        else:
+            self.app.entry.focus_set()
+
+    def focused(self, value):
+        self.focus = value
+        if self.on:
+            self.dock_draw()
+
+    def dock_place(self):
+        """Ставит полосу ввода вокруг поля: само поле остаётся на прежнем месте в панели (к нему привязаны вложения)."""
+        below = 16 + self.rows * 33
+        self.field.pack_configure(padx=(6 + PL, 6 + PR), pady=(PT + 2, below))
+        self.dock.place(in_=self.field, x=-PL, y=-PT, relwidth=1.0, width=PL + PR, relheight=1.0, height=PT + below - 4)
+        self.dock.tk.call("lower", self.dock._w, self.field._w)
+
+    def dock_draw(self):
+        if not self.on:
+            return
+        try:
+            from PIL import ImageTk
+
+            width, height = self.dock.winfo_width(), self.dock.winfo_height()
+            if width < 120 or height < 40:
+                return
+            pills = self.pills()
+            rows = pills_rows(width, pills)
+            if rows != self.rows:
+                self.rows = rows
+                self.dock_place()
+                return
+            plus = str(self.plus.cget("text")) if self.plus is not None else "+"
+            box = self.field.winfo_height() + 2 * PT - 6
+            key = (width, height, box, tuple(pills), plus, self.dock_over, self.focus, self.app.mode == "listening")
+            if key == self.dock_key:
+                return
+            image, self.spots = dock_art(width, height, box, pills, plus, {"hover": self.dock_over, "focus": self.focus, "mode": self.app.mode})
+            self.dock_photo = ImageTk.PhotoImage(image, master=self.dock)
+            self.dock.delete("all")
+            self.dock.create_image(0, 0, image=self.dock_photo, anchor="nw")
+            self.dock_key = key
+        except Exception as error:
+            self.fault(error)
+
+    # ---- включение и возврат ----------------------------------------------------------------------------------
+
+    def set(self, widget, **options):
+        """Меняет настройки вида у прежней детали окна и запоминает прежние — для возврата."""
+        try:
+            old = {name: widget.cget(name) for name in options}
+            widget.configure(**options)
+            self.done.append((widget, old))
+        except tk.TclError:
+            pass
+
+    def apply(self, first=False):
+        if self.on:
+            return
+        app, root, canvas, panel = self.app, self.root, self.canvas, self.panel
+        self.hud = getattr(app.scene, "jarvis_hud", None)
+        self.gauges = getattr(self.hud, "gauges", None)
+        self.buttons()
+        self.previous = self.scene.draw
+        self.done, self.grown = [], None
+        if root.state() == "normal" or first:  # окну нужно место: переписка и ядро теперь стоят рядом
+            wide, tall = min(1500, root.winfo_screenwidth() - 120), min(900, root.winfo_screenheight() - 140)
+            if first or root.winfo_width() < wide or root.winfo_height() < tall:
+                self.grown = root.minsize()
+                root.minsize(min(1000, wide), min(660, tall))
+                root.geometry(f"{wide}x{tall}+{(root.winfo_screenwidth() - wide) // 2}+{max(0, (root.winfo_screenheight() - tall) // 2 - 24)}")
+        canvas.delete("hud", "hudback", "hudslow")  # прежний пульт уступает место; при возврате он рисуется снова сам
+        self.order = [(widget, widget.pack_info()) for widget in panel.pack_slaves()]
+        self.panes.forget(panel)
+        canvas.create_window(0, 0, window=panel, anchor="nw", width=300, height=300, tags="fpanel")
+        panel.lift()
+        for widget, _ in self.order:  # строка состояния и ряд прежних кнопок прячутся; сами кнопки живы
+            if widget is self.row or (isinstance(widget, tk.Label) and str(widget.cget("textvariable")) == str(app.status)):
+                widget.pack_forget()
+        self.set(panel, bg=GLASS, highlightthickness=0)
+        self.set(app.history, bg=GLASS, padx=14, pady=10, spacing1=1, spacing3=1)
+        self.set(app.history.frame, bg=GLASS)
+        for child in app.history.frame.winfo_children():
+            if isinstance(child, tk.Canvas):  # тонкая полоса прокрутки
+                self.set(child, bg=GLASS)
+        self.set(app.entry, bg=FIELD, height=2, padx=4, pady=3, highlightthickness=0, bd=0)
+        self.set(self.field, bg=FIELD)
+        try:
+            app.history.pack_configure(padx=6, pady=(4, 4))
+        except tk.TclError:
+            pass
+        app.history.tag_configure("fut_me", justify="right", lmargin1=64, lmargin2=64, rmargin=6)
+        self.dress()
+        app.history.see("end")
+        self.on, self.faults, self.size, self.photo_size, self.job, self.dock_key, self.sky_size = True, 0, None, None, None, None, None
+        self.dock_place()
+        self.scene.draw = self.draw
+        self.tick()
+
+    def undo(self):
+        """Возвращает прежний вид окна целиком."""
+        if not self.on:
+            return
+        self.on = False
+        app, canvas, panel = self.app, self.canvas, self.panel
+        if self.scene.draw == self.draw:
+            self.scene.draw = self.previous
+        self.scene.canvas = canvas
+        self.scene.background_size = None
+        try:
+            canvas.delete("fbg", "fstar", "fback", "ffront", "fslow", "hud", "scene", "fpanel")
+            canvas.configure(cursor="")
+            self.dock.place_forget()
+            self.panes.add(panel, minsize=300, stretch="always")
+            for widget, _ in self.order:
+                widget.pack_forget()
+            for widget, info in self.order:
+                widget.pack(**info)
+            for widget, old in reversed(self.done):
+                try:
+                    widget.configure(**old)
+                except tk.TclError:
+                    pass
+            app.history.tag_delete("fut_me")
+            if self.grown is not None and self.root.state() == "normal":
+                self.root.minsize(*self.grown)
+                self.root.geometry(f"{min(1060, self.root.winfo_screenwidth() - 80)}x{min(820, self.root.winfo_screenheight() - 100)}")
+        except Exception as error:
+            print("Future:", type(error).__name__, error)
+        self.photo = None
+
+    def switch(self, on):
+        try:
+            self.apply() if on else self.undo()
+        except Exception as error:
+            print("Future:", type(error).__name__, error)
+            self.undo()
+
+    def fault(self, error):
+        self.faults += 1
+        print("Future:", type(error).__name__, error)
+        if self.faults > 5:
+            self.undo()
+
+    def dress(self, start="1.0"):
+        """Сообщения владельца стоят справа. Текст переписки не меняется — только расположение."""
+        history = self.app.history
+        index = start
+        while True:
+            found = history.tag_nextrange("user", index)
+            if not found:
+                break
+            other = history.tag_nextrange("assistant", found[1])
+            history.tag_add("fut_me", found[0], other[0] if other else "end-1c")
+            index = other[0] if other else "end"
+            if not other:
+                break
+
+    def tick(self, turn=None):
+        """Раз в пятую долю секунды: состояние кнопок и оформление новых деталей панели (строка вложений)."""
+        if turn is None:
+            turn = self.round = getattr(self, "round", 0) + 1
+        if not self.on or turn != self.round or self.app.stop_event.is_set():
+            return
+        try:
+            self.dock_draw()
+            room = max(140, int(self.lay.inner[2]) - 150) if self.lay else 300  # сколько места у подписи строки вложений
+            for child in self.panel.winfo_children():
+                if not isinstance(child, tk.Frame) or child in (self.field, self.row, self.app.history.frame):
+                    continue
+                parts = child.winfo_children()
+                if not getattr(child, "jarvis_future", False):
+                    child.jarvis_future = True
+                    self.set(child, bg=GLASS)
+                    for part in parts:
+                        if isinstance(part, tk.Label):
+                            self.set(part, bg=GLASS, wraplength=room, justify="left")
+                        elif isinstance(part, tk.Button):
+                            self.set(part, bg="#17120b", fg=WARM, activebackground="#2a1c0c", activeforeground="#ffffff")
+                            if parts and parts[0] is not part and parts[0].winfo_manager() == "pack":
+                                part.pack_configure(before=parts[0])  # в узкой панели кнопка строки вложений не должна уходить за край
+                for part in parts:  # окно растянули или сжали — подпись переносится по новой ширине
+                    if isinstance(part, tk.Label) and str(part.cget("wraplength")) != str(room):
+                        part.configure(wraplength=room)
+            self.root.after(200, lambda: self.tick(turn))
+        except tk.TclError:
+            pass
+
+    # ---- созвездие --------------------------------------------------------------------------------------------
+
+    def stars(self):
+        """Модули JARVIS поясом вокруг ядра: соседние связаны между собой, каждый третий — с ядром."""
+        try:
+            import jarvis_health
+
+            modules = list(jarvis_health.MODULES)
+        except Exception:
+            modules = []
+        golden, count = math.pi * (3 - math.sqrt(5)), max(1, len(modules))
+        self.nodes = []
+        for number, (prefix, module, title) in enumerate(modules):
+            y = BELT * (1 - 2 * (number + 0.5) / count)
+            wide, angle = math.sqrt(max(0.0, 1 - y * y)), number * golden
+            self.nodes.append({"unit": (wide * math.cos(angle), y, wide * math.sin(angle)), "name": label(module, title), "title": str(title), "bad": False})
+        edges = set()
+        for index, node in enumerate(self.nodes):
+            close = sorted(((sum(a * b for a, b in zip(node["unit"], other["unit"])), number) for number, other in enumerate(self.nodes) if number != index), reverse=True)
+            edges.update((min(index, number), max(index, number)) for _, number in close[:2])
+        self.edges, self.spokes, self.widths = sorted(edges), list(range(0, len(self.nodes), 3)), {}
+
+    def health(self):
+        state, now = self.state, time.monotonic()
+        if now - state["checked"] < 5:
+            return
+        state["checked"] = now
+        try:
+            import jarvis_health
+
+            state["good"], state["total"], bad = jarvis_health.modules()
+            state["bad"] = bad
+            for node in self.nodes:
+                node["bad"] = any(str(entry).startswith(node["title"] + " (") for entry in bad)
+        except Exception:
+            state["good"] = state["total"] = len(self.nodes)
+        try:
+            import jarvis_projects
+
+            state["project"] = jarvis_projects.active()
+        except Exception:
+            state["project"] = None
+
+    def project(self, t):
+        """Где сейчас каждый модуль на экране: (x, y, глубина от −1 до 1).
+
+        Пояс вращается вокруг своей оси, а ось смотрит почти на зрителя: модули идут вокруг ядра, то приближаясь,
+        то уходя вглубь, и никогда не проходят через его середину.
+        """
+        lay = self.lay
+        spin = t * 0.05
+        lean = math.radians(LEAN) + self.drift[1] * 0.16 + math.sin(t * 0.07) * 0.05
+        turn = self.drift[0] * 0.22
+        cs, ss, cl, sl, ct, st = math.cos(spin), math.sin(spin), math.cos(lean), math.sin(lean), math.cos(turn), math.sin(turn)
+        keep, cx, cy, ox, oy = KEEP * lay.r, lay.cx, lay.cy, lay.ox, lay.oy
+
+        def place(x, y, z, spun=True):
+            if spun:
+                x, z = x * cs + z * ss, -x * ss + z * cs
+            y, z = y * cl - z * sl, y * sl + z * cl
+            x, z = x * ct + z * st, -x * st + z * ct
+            far = math.hypot(x, y) or 1e-6
+            ux, uy = x / far, y / far
+            edge = 1.0 / math.sqrt((ux / ox) ** 2 + (uy / oy) ** 2)  # внешняя граница в эту сторону
+            angle = math.atan2(far, z)  # угол между модулем и взглядом: передние и дальние ложатся в одно кольцо
+            part = min(1.0, max(0.0, (min(angle, math.pi - angle) / (math.pi / 2) - 0.12) / 0.88)) ** 0.85
+            reach = keep + part * (edge - keep)  # между ядром и границей: ядро ничто не закрывает
+            return cx + ux * reach, cy + uy * reach, z
+
+        self.place = place
+        return [place(*node["unit"]) for node in self.nodes]
+
+    def motion(self, event):
+        if not self.on:
+            return
+        width, height = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
+        self.mouse[:] = [event.x / width * 2 - 1, event.y / height * 2 - 1]
+        best, found = 18.0, None
+        for index, (x, y, _) in enumerate(self.points):
+            far = math.hypot(event.x - x, event.y - y)
+            if far < best:
+                best, found = far, index
+        if found != self.near:
+            self.near, self.dirty = found, True
+            if found is not None:
+                self.fade.setdefault(found, {"part": 0.0, "want": False})
+
+    def leave(self, event):
+        self.mouse[:] = [0.0, 0.0]
+        self.near = None
+
+    def chip(self, number):
+        if self.on and number != self.over:
+            self.over, self.dirty = number, True
+            self.canvas.configure(cursor="hand2" if number is not None else "")
+
+    def chip_press(self, number):
+        if self.on and self.hud is not None:
+            try:
+                return self.hud.press(number)  # прежнее поведение: только вписать начало команды в пустое поле
+            except Exception as error:
+                print("Future:", type(error).__name__, error)
+        return "break"
+
+    # ---- рисование --------------------------------------------------------------------------------------------
+
+    def font(self, kind, size):
+        return (self.faces[kind], -size)
+
+    def relayout(self, w, h):
+        self.size, self.lay = (w, h), Lay(w, h, gauges=self.gauges is not None)
+        x, y, wide, tall = self.lay.inner
+        self.canvas.coords("fpanel", x, y)
+        self.canvas.itemconfigure("fpanel", width=wide, height=tall)
+        self.resized, self.dirty, self.fade = time.monotonic(), True, {}
+
+    def picture(self):
+        """Неподвижная картинка вида готовится в стороне от окна и ставится, когда готова."""
+        from PIL import ImageTk
+
+        job, lay, canvas = self.job, self.lay, self.canvas
+        size = (lay.w, lay.h)
+        if job is not None and job.get("done"):
+            self.job = None
+            if job.get("image") is None:
+                self.failed += 1
+                if self.failed > 2:
+                    raise RuntimeError("картинка вида не собралась")
+            elif job["size"] == size:
+                self.photo, self.photo_size = ImageTk.PhotoImage(job["image"], master=canvas), size
+                canvas.delete("fbg")
+                canvas.create_image(0, 0, image=self.photo, anchor="nw", tags="fbg")
+                canvas.tag_lower("fbg")
+        elif job is None and self.photo_size != size and (self.photo is None or time.monotonic() - self.resized > 0.25):
+            job = self.job = {"size": size, "done": False, "image": None}
+            source = self.scene.background_source
+
+            def work():
+                try:
+                    job["image"] = backdrop(source, lay)
+                except Exception as error:
+                    print("Future:", type(error).__name__, error)
+                job["done"] = True
+
+            threading.Thread(target=work, daemon=True).start()
+
+    def draw(self, t, mode, enabled=True):
+        if not self.on:
+            return self.previous(t, mode, enabled)
+        try:
+            self.paint(t, mode, enabled)
+        except Exception as error:
+            self.scene.canvas = self.canvas
+            self.fault(error)
+
+    def paint(self, t, mode, enabled):
+        c = self.canvas
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 200 or h < 200:
+            return
+        if (w, h) != self.size:
+            self.relayout(w, h)
+        self.picture()
+        lay, hud = self.lay, self.hud
+        if self.gauges is not None:
+            self.gauges.seen = time.monotonic()
+        for axis in (0, 1):  # вид догоняет мышь плавно
+            self.drift[axis] += (self.mouse[axis] - self.drift[axis]) * 0.08
+        self.power += ({"idle": 0.2, "listening": 0.55, "thinking": 1.0, "speaking": 0.8}.get(mode, 0.2) - self.power) * 0.08
+        c.delete("fback", "ffront", "hud")
+        cx, cy, R = lay.cx, lay.cy, lay.r
+        if self.turn % 4 == 0 or self.sky_size != (w, h):  # мерцающие звёзды прежнего фона — по всему окну; им хватает каждого четвёртого кадра
+            self.sky_size = (w, h)
+            c.delete("fstar")
+            for x, y, size, phase in self.scene.stars:
+                x, y = x * w + math.sin(t * 0.1 + phase) * 2, y * h
+                if lay.chat[0] - 4 < x < lay.chat[2] + 4 and y > lay.chat[1] - 4 or (lay.cards and y > lay.cards_y - 4 and y < lay.cards_y + lay.card_h + 4 and x > lay.sx0 - 4):
+                    continue
+                bright = int(120 + 75 * (0.5 + 0.5 * math.sin(t * 0.3 + phase)))
+                c.create_oval(x - size, y - size, x + size, y + size, fill=f"#{bright:02x}{int(bright * 0.9):02x}{int(bright * 0.75):02x}", outline="", tags="fstar")
+            c.tag_lower("fstar")
+            c.tag_lower("fbg")
+        points = self.points = self.project(t) if lay.sky else []
+        if points:
+            self.behind(t, points)
+        if hud is not None:
+            try:
+                import jarvis_hud
+
+                image, _ = hud.picture(("bloom", round(R / 4) * 4), lambda: jarvis_hud.bloom(round(R / 4) * 4))
+                c.create_image(cx, cy, image=image, tags="fback")
+                hud.power = self.power
+            except Exception:
+                hud = None
+        for turn in (0, 180):  # две медленные дуги между шкалой и кругом с градусами
+            rr = R * 1.375
+            c.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=(t * 9 + turn) % 360, extent=52, style="arc", outline=mix("#1a1208", BRIGHT, 0.45 + 0.4 * self.power), tags="fback")
+        self.lens.aim(cx, cy, R)
+        self.scene.canvas = self.lens  # прежний код рисует прежнее ядро — в новом месте
+        try:
+            self.core(self.scene, t, mode, enabled)
+        finally:
+            self.scene.canvas = c
+        if hud is not None:
+            hud.rings(cx, cy, R, t, mode)
+        if points:
+            self.front(t, mode, points)
+        if self.dirty or self.turn % 6 == 0:
+            self.dirty = False
+            self.slow(t, mode, enabled)
+        else:  # надписи и карточки остаются сверху; двигаются только слои кадра — так окно перерисовывает меньшую часть
+            try:
+                for layer in ("fback", "scene", "hud", "ffront"):
+                    if c.find_withtag(layer):
+                        c.tag_lower(layer, "fslow")
+            except tk.TclError:
+                c.tag_raise("fslow")
+        self.turn += 1
+
+    def behind(self, t, points):
+        """Орбита пояса, связи и дальние модули — позади сияния ядра."""
+        c, lay, nodes = self.canvas, self.lay, self.nodes
+        cx, cy, R = lay.cx, lay.cy, lay.r
+        for high, colour in ((0.0, "#2e1f0f"), (BELT, "#241809"), (-BELT, "#1b130b")):  # экватор пояса и два его края
+            ring, wide = [], math.sqrt(1 - high * high)
+            for step in range(65):
+                angle = step * math.tau / 64
+                x, y, _ = self.place(math.cos(angle) * wide, high, math.sin(angle) * wide, False)
+                ring.extend((x, y))
+            c.create_line(*ring, fill=colour, smooth=True, tags="fback")
+        reach = lay.oy * 0.55  # связь длиннее этого гаснет: через всё небо линии не тянутся
+        for a, b in self.edges:
+            (ax, ay, az), (bx, by, bz) = points[a], points[b]
+            part = min(1.0, (reach * 1.4 - math.hypot(bx - ax, by - ay)) / (reach * 0.4))
+            if part > 0.05:
+                c.create_line(ax, ay, bx, by, fill=mix("#16100a", "#8a5a25", part * (0.12 + 0.88 * ((az + bz) / 2 + 1) / 2)), tags="fback")
+        for index in self.spokes:
+            x, y, z = points[index]
+            far = math.hypot(x - cx, y - cy) or 1.0
+            c.create_line(x, y, cx + (x - cx) / far * R * 1.52, cy + (y - cy) / far * R * 1.52, fill=mix("#16100a", "#9a6428", 0.15 + 0.85 * (z + 1) / 2), tags="fback")
+        for index, node in enumerate(nodes):
+            x, y, z = points[index]
+            if z <= -0.15:
+                size = 1.5 + 1.3 * (z + 1)
+                colour = RED if node["bad"] else mix("#3a2813", "#c98a3e", (z + 1) / 0.85)
+                c.create_oval(x - size, y - size, x + size, y + size, fill=colour, outline="", tags="fback")
+
+    def front(self, t, mode, points):
+        """Ближние модули со свечением и подписями, импульсы по связям."""
+        from PIL import ImageTk
+
+        c, lay, nodes = self.canvas, self.lay, self.nodes
+        if "spark" not in self.shown:
+            self.shown["spark"] = ImageTk.PhotoImage(spark(), master=c)
+        glow = self.shown["spark"]
+        order = sorted((index for index in range(len(nodes)) if points[index][2] > -0.15), key=lambda index: points[index][2])
+        for index in order:
+            x, y, z = points[index]
+            node, near = nodes[index], (points[index][2] + 0.15) / 1.15
+            size = 2.0 + 2.4 * near
+            if near > 0.3:
+                c.create_image(x, y, image=glow, tags="ffront")
+            colour = RED if node["bad"] and int(time.monotonic() * 2) % 2 else mix("#b97a34", HOT, near)
+            c.create_oval(x - size, y - size, x + size, y + size, fill=colour, outline="", tags="ffront")
+            c.create_oval(x - size - 3.5, y - size - 3.5, x + size + 3.5, y + size + 3.5, outline=mix("#3a2813", GLOW, 0.2 + 0.8 * near), tags="ffront")
+        if self.turn % 10 == 0 or not self.fade:
+            self.choose(points)
+        for index, state in list(self.fade.items()):
+            goal = 1.0 if state["want"] or index == self.near else 0.0
+            state["part"] += (goal - state["part"]) * 0.2
+            if state["part"] < 0.04 and not goal:
+                del self.fade[index]
+                continue
+            x, y, z = points[index]
+            node, side = nodes[index], 1 if x >= lay.cx else -1
+            near = index == self.near
+            ink = "#ffffff" if near else RED if node["bad"] else mix("#0b0a0b", WARM, state["part"] * (0.5 + 0.5 * (z + 1) / 2))
+            if near:  # подпись под указателем — на тёмной плашке и поверх соседей
+                wide = self.tiny.measure(node["name"]) + 14
+                left = x + side * 8 if side > 0 else x - 8 - wide
+                c.create_rectangle(left, y - 10, left + wide, y + 23, fill="#090b0f", outline=FAINT, tags=("ffront", "fnear"))
+                c.create_text(x + side * 14, y + 14, text="НЕ ОТВЕЧАЕТ" if node["bad"] else "НА СВЯЗИ", anchor="w" if side > 0 else "e", fill=RED if node["bad"] else GLOW, font=self.font("text", 9), tags=("ffront", "fnear"))
+                c.create_oval(x - 9, y - 9, x + 9, y + 9, outline=HOT, tags=("ffront", "fnear"))
+            c.create_text(x + side * (14 if near else 12), y, text=node["name"], anchor="w" if side > 0 else "e", fill=ink, font=self.font("text", 11), tags=("ffront", "fnear") if near else "ffront")
+        c.tag_raise("fnear")
+        self.sparks(mode, points)
+
+    def choose(self, points):
+        """Какие модули подписать: ближние к зрителю, без наложений на соседние подписи и модули."""
+        lay, taken = self.lay, []
+        for state in self.fade.values():
+            state["want"] = False
+        dots = [(x - 9, y - 9, x + 9, y + 9, index) for index, (x, y, z) in enumerate(points) if z > -0.15]
+        ranked = sorted(range(len(points)), key=lambda index: (index != self.near, index not in self.fade, -points[index][2]))
+        for index in ranked:
+            x, y, z = points[index]
+            if z < -0.3 and index != self.near:
+                continue
+            name = self.nodes[index]["name"]
+            wide = self.widths.get(name)
+            if wide is None:
+                wide = self.widths[name] = self.tiny.measure(name) + 4
+            box = (x + 10, y - 8, x + 14 + wide, y + 8) if x >= lay.cx else (x - 14 - wide, y - 8, x - 10, y + 8)
+            if index != self.near:  # подпись под указателем показывается всегда
+                if box[0] < lay.sx0 - 6 or box[2] > lay.sx1 + 2:
+                    continue
+                if any(box[0] < other[2] and other[0] < box[2] and box[1] < other[3] and other[1] < box[3] for other in taken):
+                    continue
+                if any(box[0] < dot[2] and dot[0] < box[2] and box[1] < dot[3] and dot[1] < box[3] for dot in dots if dot[4] != index):
+                    continue
+            taken.append((box[0] - 4, box[1] - 3, box[2] + 4, box[3] + 3))
+            self.fade.setdefault(index, {"part": 0.0, "want": True})["want"] = True
+            if len(taken) >= 22:
+                break
+
+    def sparks(self, mode, points):
+        """Импульсы бегут по связям: к ядру, когда JARVIS слушает и думает, и от ядра, когда говорит."""
+        c, lay, now, R = self.canvas, self.lay, time.monotonic(), self.lay.r
+        if self.spokes and len(self.pulses) < 3 + int(10 * self.power) and self.rng.random() < 0.05 + 0.3 * self.power:
+            way = ("spoke", self.rng.choice(self.spokes)) if self.rng.random() < 0.6 or not self.edges else ("edge", self.rng.choice(self.edges))
+            self.pulses.append({"way": way, "born": now, "life": 1.2 + self.rng.random()})
+        alive = []
+        for pulse in self.pulses:
+            part = (now - pulse["born"]) / pulse["life"]
+            if part >= 1:
+                continue
+            alive.append(pulse)
+            kind, what = pulse["way"]
+            if kind == "spoke":
+                ax, ay, _ = points[what]
+                far = math.hypot(ax - lay.cx, ay - lay.cy) or 1.0
+                bx, by = lay.cx + (ax - lay.cx) / far * R * 1.52, lay.cy + (ay - lay.cy) / far * R * 1.52
+            else:
+                (ax, ay, _), (bx, by, _) = points[what[0]], points[what[1]]
+            inner = 1 - part if mode == "speaking" else part
+            x, y = ax + (bx - ax) * inner, ay + (by - ay) * inner
+            c.create_oval(x - 2, y - 2, x + 2, y + 2, fill=mix("#5b3618", HOT, math.sin(math.pi * part)), outline="", tags="ffront")
+        self.pulses = alive
+
+    def slow(self, t, mode, enabled):
+        """Надписи и числа — они меняются редко, поэтому рисуются несколько раз в секунду, а не каждый кадр."""
+        c, lay, app, tags = self.canvas, self.lay, self.app, "fslow"
+        c.delete(tags)
+        self.health()
+        now, state = datetime.datetime.now(), self.state
+        c.create_text(lay.w - lay.m - 1, 9, text=now.strftime("%H:%M"), anchor="ne", fill="#ffcc85", font=self.font("light", 40), tags=tags)
+        c.create_text(lay.w - lay.m - 2, 60, text=f"{DAYS[now.weekday()]}  ·  {now:%d.%m.%Y}", anchor="ne", fill="#b99565", font=self.font("text", 11), tags=tags)
+
+        x0, y0, x1, _ = lay.chat  # строка над перепиской: открытый проект и состояние
+        colour = {"listening": COOL, "thinking": GLOW, "speaking": GLOW}.get(mode, SOFT)
+        words = " ".join(str(app.status.get()).upper().split())
+        room = max(6, int((x1 - x0 - 150) / 7.2))
+        project = state["project"]
+        if project:
+            shown = f"ПРОЕКТ · {str(project).upper()[:18]}"
+            c.create_text(x0 + 112, y0 + 23, text=shown, anchor="w", fill=SOFT, font=self.font("text", 10), tags=tags)
+            room = max(6, room - len(shown) - 2)
+        words = words if len(words) <= room else words[:room - 1].rstrip() + "…"
+        item = c.create_text(x1 - 18, y0 + 23, text=words, anchor="e", fill=colour, font=self.font("text", 10), tags=tags)
+        left = c.bbox(item)[0] - 12
+        beat = 0.5 + 0.5 * math.sin(time.monotonic() * (2 if mode == "idle" else 6))
+        c.create_oval(left - 3, y0 + 20, left + 3, y0 + 26, fill=mix("#3a2813", colour, 0.35 + 0.65 * beat), outline="", tags=tags)
+
+        total, bad = state["total"] or len(self.nodes), state["bad"]
+        head = f"{total} {plural(total, 'МОДУЛЬ', 'МОДУЛЯ', 'МОДУЛЕЙ')}"
+        item = c.create_text(lay.sx0, lay.top + 17, text=head, anchor="w", fill=GLOW, font=self.font("bold", 11), tags=tags)
+        c.create_text(c.bbox(item)[2] + 8, lay.top + 17, text=f"·  НЕ ОТВЕЧАЕТ: {len(bad)}" if bad else "·  ВСЕ НА СВЯЗИ", anchor="w", fill=RED if bad else SOFT, font=self.font("text", 11), tags=tags)
+
+        chips = self.chips_list()
+        x = lay.sx1
+        for number in range(len(chips) - 1, -1, -1):  # кнопки-подсказки справа налево
+            name = chips[number][0]
+            wide = self.tiny.measure(name) + 34
+            over = self.over == number
+            calls = name == "УЛУЧШИСЬ" and self.gauges is not None and self.gauges.level.get("waiting")
+            edge = GLOW if over else mix("#6b4520", GLOW, 0.5 + 0.5 * math.sin(time.monotonic() * 3)) if calls else "#6b4520"
+            both = (tags, f"fchip{number}")
+            top = lay.top + 4
+            c.create_polygon(x - wide + 8, top, x, top, x, top + 19, x - 8, top + 27, x - wide, top + 27, x - wide, top + 8, fill="#2a1c0c" if over else "#110d09", outline=edge, tags=both)
+            c.create_text(x - wide / 2, top + 14, text=name, fill="#ffffff" if over else "#ecd3a4", font=self.font("bold", 11), tags=both)
+            x -= wide + 9
+            if x - 120 < lay.sx0 + 230:
+                break
+
+        if self.gauges is not None:
+            self.numbers(tags)
+        hint = "СКАЖИТЕ «ДЖАРВИС»  ·  ДОЖДИТЕСЬ СИГНАЛА  ·  ПРОИЗНЕСИТЕ КОМАНДУ" if enabled else "МИКРОФОН НА ПАУЗЕ  ·  ПИШИТЕ ИЛИ НАЖМИТЕ «ГОВОРИТЬ»"
+        if lay.span > self.tiny.measure(hint) * 0.9 + 20:
+            c.create_text(lay.cx, lay.hint, text=hint, anchor="s", fill="#8f7650", font=self.font("text", 10), tags=tags)
+
+    def chips_list(self):
+        try:
+            import jarvis_hud
+
+            return list(jarvis_hud.CHIPS)[:8] if self.hud is not None else []
+        except Exception:
+            return []
+
+    def numbers(self, tags):
+        """Карточки развития и показатели компьютера — те же числа, что у пульта."""
+        c, lay, gauges = self.canvas, self.lay, self.gauges
+        growth = gauges.level
+        cards = [("УРОВЕНЬ", growth.get("level", 1), "ЕСТЬ ПРЕДЛОЖЕНИЯ" if growth.get("waiting") else f"ДО СЛЕДУЮЩЕГО · {round(100 * (1 - growth.get('part', 0)))}%", growth.get("part", 0.0))]
+        cards += [(str(name), value, NOTES.get(str(name), ""), None) for name, value in growth.get("rows", []) if str(name) != "МОДУЛИ"]
+        for number, (name, value, note, part) in enumerate(cards[:lay.cards]):
+            x0, y0, x1, y1 = lay.card(number)
+            c.create_text(x0 + 17, y0 + 18, text=name, anchor="w", fill=WARM, font=self.font("bold", 11), tags=tags)
+            c.create_text(x0 + 15, y0 + 51, text=str(value), anchor="w", fill=HOT, font=self.font("light", 38), tags=tags)
+            if x1 - x0 > 150:
+                c.create_text(x1 - 15, y0 + 60, text=note, anchor="e", fill=GLOW if "ПРЕДЛОЖЕНИЯ" in note else SOFT, font=self.font("text", 9), tags=tags)
+            cells = max(8, int((x1 - x0 - 32) // 7))
+            step = (x1 - x0 - 32) / cells
+            for cell in range(cells):
+                lit = part is not None and cell < round(part * cells)
+                c.create_rectangle(x0 + 16 + cell * step, y0 + 79, x0 + 16 + (cell + 1) * step - 2, y0 + 81, fill=mix("#8a5320", GLOW, cell / cells) if lit else "#2a1e10", outline="", tags=tags)
+        for number, (name, value) in enumerate(list(gauges.values.items())[:lay.bars]):
+            x, y, wide = lay.bar(number)
+            goal = (value or 0) / 100
+            shown = self.meters[name] = self.meters.get(name, 0.0) + (goal - self.meters.get(name, 0.0)) * 0.45
+            hot = goal > 0.9
+            title = f"{name} · {gauges.heat}°C" if name == "ВИДЕОКАРТА" and gauges.heat and wide > 150 else name
+            c.create_text(x, y + 6, text=title, anchor="w", fill=SOFT, font=self.font("text", 10), tags=tags)
+            c.create_text(x + wide, y + 6, text="—" if value is None else f"{round(shown * 100)} %", anchor="e", fill=RED if hot else WARM, font=self.font("bold", 11), tags=tags)
+            cells = max(10, int(wide // 8))
+            step = wide / cells
+            for cell in range(cells):
+                lit = value is not None and cell < round(shown * cells)
+                c.create_rectangle(x + cell * step, y + 18, x + (cell + 1) * step - 2, y + 21, fill=mix("#8a5320", RED if hot else GLOW, cell / cells) if lit else "#241a0e", outline="", tags=tags)
+
+
+# ---- подключение ----------------------------------------------------------------------------------------------
+
+def install(app=None, auto=None):
+    """Ставит вид «Созвездие» и команды «Старый вид» / «Новый вид». При ошибке остаётся прежний вид окна."""
+    if app is None or getattr(app, "jarvis_future", None) is not None:
+        return None
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    import PIL.Image  # noqa: F401 — без библиотеки картинок вид не включается, окно остаётся прежним
+
+    view = app.jarvis_future = View(app)
+    known = app.append_message
+
+    def append(role, text, stamp=None):
+        try:
+            mark = app.history.index("end-1c")
+        except Exception:
+            mark = None
+        known(role, text, stamp)
+        if view.on and mark and role == "user":
+            try:
+                view.dress(mark)
+            except Exception:
+                pass
+
+    app.append_message = append
+    if auto is not None and not getattr(auto.handle, "jarvis_future", False):
+        original = auto.handle
+
+        def handle(text, files=()):
+            clean = " ".join(NAME.sub("", str(text or "").strip()).strip(" \t.!?…").casefold().replace("ё", "е").split())
+            want = False if OLD.match(clean) else True if NEW.match(clean) else None
+            if files or want is None:
+                return original(text, files)
+            if want == view.on:
+                return "Этот вид уже включён." if want else "Прежний вид уже включён. Новый — словами «Новый вид»."
+            remember(want)
+            app.ui_queue.put(lambda: view.switch(want))
+            return "Включаю вид «Созвездие». Прежний возвращается словами «Старый вид»." if want else "Возвращаю прежний вид окна. Новый включается словами «Новый вид»."
+
+        handle.__dict__.update(getattr(original, "__dict__", {}))
+        handle.jarvis_future = True
+        auto.handle = handle
+    if wanted():
+        try:
+            view.apply(first=True)
+        except Exception as error:
+            print("Future:", type(error).__name__, error)
+            view.on = True  # чтобы возврат прошёл целиком
+            view.undo()
+    return view
+
+
+if __name__ == "__main__":
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    if len(sys.argv) >= 3 and sys.argv[1] == "picture":  # py -3 jarvis_future.py picture файл.png [ширина высота] — неподвижная часть вида
+        from PIL import Image
+
+        wide, tall = (int(sys.argv[3]), int(sys.argv[4])) if len(sys.argv) >= 5 else (1446, 846)
+        with Image.open(PACKAGES.parent / "assets/space.png") as picture:
+            backdrop(picture.convert("RGB"), Lay(wide, tall)).save(sys.argv[2])
+        print("Картинка вида:", sys.argv[2])
+    else:
+        print("Вид «Созвездие»:", "включён" if wanted() else "выключен (прежний вид)", "| выбор хранится в", STORE)
+        print("Команды владельца в окне JARVIS: «Старый вид», «Новый вид».")

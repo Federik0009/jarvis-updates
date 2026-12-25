@@ -1,0 +1,130 @@
+"""Быстрые оценки ответов и напоминание о готовых улучшениях — чтобы «Уроки» и «Уровень» росли без лишних усилий владельца.
+
+Уроки JARVIS растут только из оценок владельца, а полные команды («Плохой ответ: почему») длинные. Теперь:
+— короткие оценки: «лайк», «плюс», «зачёт», «👍» — хороший ответ; «дизлайк», «минус», «незачёт», «👎», «мимо», а также «минус: почему» и «плохо: почему» — плохой.
+  Опечатки в «хороший ответ» / «плохой ответ» понимаются. Слова «хорошо» и «плохо» сами по себе оценкой НЕ считаются — это обычные ответы в разговоре;
+— раз в день, когда JARVIS открыт и свободен, одна текстовая строка без голоса: сколько улучшений и уроков ждут решения владельца.
+
+Безопасность (не ослаблять): модуль ничего не применяет сам — он только превращает короткое слово в прежнюю команду jarvis_growth и напоминает;
+в напоминании нет слов, после которых простое «да» что-то применило бы: принять можно только явной командой «Примени улучшения» / «Прими уроки».
+
+Проверка без окна: `py -3 jarvis_rate.py "минус: слишком длинно"`.
+"""
+import json
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STORE = HOME / "Documents" / "JARVIS" / "Самоанализ" / "напоминание.json"
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+GOOD = re.compile(r"^(?:лайк|плюс|плюсик|зач[её]т|👍|класс(?:ный ответ)?|то что надо|в точку)$", re.I)
+BAD = re.compile(r"^(?:дизлайк|минус|не\s?зач[её]т|👎|мимо|не то|плохо)\s*(?:[:,—–-]\s*(.+))?$", re.I | re.S)
+BARE = re.compile(r"^(?:плохо|не то)$", re.I)
+
+
+def rewrite(text):
+    """Короткая оценка → прежняя команда самоанализа, иначе None."""
+    clean = re.sub(r"\s+", " ", NAME.sub("", str(text or "").strip())).strip(" \t.!…")
+    if GOOD.match(clean):
+        return "Хороший ответ"
+    found = BAD.match(clean)
+    if found and not (BARE.match(clean) and not found[1]):  # «плохо» и «не то» без причины — обычные слова, а не оценка
+        return "Плохой ответ" + (f": {found[1].strip()}" if found[1] else "")
+    try:
+        from jarvis_peak import distance
+    except Exception:
+        return None
+    head, _, tail = clean.partition(":")
+    low = head.strip().casefold().replace("ё", "е")
+    if len(low.split()) == 2 and low not in ("хороший ответ", "плохой ответ"):
+        for phrase, command in (("хороший ответ", "Хороший ответ"), ("плохой ответ", "Плохой ответ")):
+            if 0 < distance(low, phrase) <= 2 and low.split()[0][:1] == phrase[:1]:
+                return command + (f": {tail.strip()}" if tail.strip() and command.startswith("Плохой") else "")
+    return None
+
+
+def waiting():
+    """(сколько улучшений ждёт, сколько уроков ждёт)."""
+    offers = lessons = 0
+    try:
+        import jarvis_evolve
+
+        offers = len(jarvis_evolve.load().get("offers") or [])
+    except Exception:
+        pass
+    try:
+        import jarvis_growth
+
+        lessons = len(jarvis_growth.load().get("proposed") or [])
+    except Exception:
+        pass
+    return offers, lessons
+
+
+def reminder(now=None):
+    """Строка напоминания или '' — не чаще раза в сутки и только когда есть что решать."""
+    now = now or time.time()
+    try:
+        last = float(json.loads(STORE.read_text("utf-8")).get("last") or 0)
+    except (OSError, ValueError, AttributeError, TypeError):
+        last = 0.0
+    offers, lessons = waiting()
+    if now - last < 86400 or not (offers or lessons):
+        return ""
+    parts = []
+    if offers:
+        parts.append(f"готовых улучшений — {offers}: «Покажи улучшения» — посмотреть, «Примени улучшения» — принять")
+    if lessons:
+        parts.append(f"предложенных уроков — {lessons}: «Мои уроки» — посмотреть, «Прими уроки» — принять")
+    try:
+        STORE.parent.mkdir(parents=True, exist_ok=True)
+        STORE.write_text(json.dumps({"last": now}), "utf-8")
+    except OSError:
+        pass
+    return "Сэр, напоминаю: " + "; ".join(parts) + ". Ответ можно оценить одним словом: «лайк» или «минус: почему» — так растут мои уроки."
+
+
+def install(core=None, app=None):
+    import jarvis_agent
+
+    if not getattr(jarvis_agent.Assistant.ask, "jarvis_rate", False):
+        inner = jarvis_agent.Assistant.ask
+
+        def rate_ask(self, question):
+            command = None
+            if not getattr(getattr(self, "extended", None), "pending", None):
+                try:
+                    command = rewrite(question)
+                except Exception as error:
+                    print(f"Rate: {type(error).__name__}")
+            return inner(self, command or question)
+
+        rate_ask.jarvis_rate = True
+        jarvis_agent.Assistant.ask = rate_ask
+    if app is None:
+        return
+
+    def remind():
+        import jarvis_guard
+
+        while not app.stop_event.wait(120):
+            try:
+                if jarvis_guard.locked() or getattr(app, "busy", False):
+                    continue
+                text = reminder()
+                if text:
+                    app.ui_queue.put(lambda: app.append_message("assistant", text))
+            except Exception as error:
+                print(f"Rate: {type(error).__name__}")
+
+    threading.Thread(target=remind, daemon=True).start()
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    phrase = " ".join(sys.argv[1:])
+    print(__doc__ if not phrase else rewrite(phrase) or "не оценка — пойдёт прежним путём")

@@ -1,0 +1,73 @@
+"""The 3D look of the JARVIS desktop core (2026-12-23), look "Maximum".
+
+The pictures are made beforehand by Документы\\JARVIS-Работа\\core-3d\\render_core3d.py and lie in core-look3d.webp next to this
+file; here they are only shown one after another. core_widget.py takes its picture from here. If this file or the
+pictures are missing or broken, the core draws its former flat look by itself.
+"""
+import logging
+import os
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+BASE = Path(__file__).resolve().parent
+ATLAS = BASE / 'core-look3d.webp'
+FRAME, COUNT, COLUMNS = 280, 240, 16      # the pictures in the atlas: size, how many, how many in a row
+FPS = 20                                  # the core redraws 20 times a second: 240 pictures are a loop of 12 seconds
+SCALE = .90                               # the part of the window the picture takes: the core is only a little bigger than before
+_ready = {}
+
+
+def label(size):
+    ss = 2
+    strip = Image.new('RGBA', (size * ss, 20 * ss))
+    try:
+        font = ImageFont.truetype(str(Path(os.environ['WINDIR']) / 'Fonts/segoeuib.ttf'), 11 * ss)
+        ImageDraw.Draw(strip).text((size * ss / 2, 10 * ss), 'J A R V I S', anchor='mm', font=font, fill=(255, 205, 127, 255),
+                                   stroke_width=ss, stroke_fill=(12, 8, 3, 200))
+    except (OSError, KeyError):
+        pass
+    return strip.resize((size, 20), Image.Resampling.LANCZOS)
+
+
+def frames(size):
+    """All pictures of the loop for a window of this size, with the name under the sphere."""
+    if size not in _ready:
+        _ready.clear()
+        atlas = Image.open(ATLAS).convert('RGBA')
+        if atlas.width < COLUMNS * FRAME or atlas.height < -(-COUNT // COLUMNS) * FRAME:
+            raise ValueError('core-look3d.webp is not the atlas this file expects')
+        art = int(size * SCALE)
+        left, top = (size - art) // 2, (size - art) // 2 + 2
+        name = label(size)
+        made = []
+        for i in range(COUNT):
+            x, y = i % COLUMNS * FRAME, i // COLUMNS * FRAME
+            one = atlas.crop((x, y, x + FRAME, y + FRAME)).convert('RGBa').resize((art, art), Image.Resampling.LANCZOS).convert('RGBA')
+            picture = Image.new('RGBA', (size, size + 24))
+            picture.paste(one, (left, top))
+            picture.alpha_composite(name, (0, min(top + art - 1, size + 4)))
+            made.append(picture)
+        _ready[size] = made
+    return _ready[size]
+
+
+def render(size, t):
+    made = frames(size)
+    return made[int(t * FPS) % len(made)]
+
+
+def install(flat):
+    """Returns the function the core draws itself with. `flat`: the former look, used if this one fails."""
+    frames(160)                                           # a broken atlas shows here, before the core relies on it
+    state = dict(failed=False)
+
+    def look(size, t):
+        if not state['failed']:
+            try:
+                return render(size, t)
+            except Exception:
+                state['failed'] = True
+                logging.exception('3D look failed, the flat look is used')
+        return flat(size, t)
+    return look

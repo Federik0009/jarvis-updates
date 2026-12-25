@@ -1,0 +1,453 @@
+# -*- coding: utf-8 -*-
+"""Значки проектов JARVIS: маленький янтарный знак у каждого проекта, чтобы сразу видеть, в каком проекте идёт работа.
+
+Знак — один из готовых рисунков (график, монета, книга, ракета…), одна-две буквы или своя картинка.
+Он виден в «Редакторе проекта», в списке проектов, в плашке над чатом и в окне «Проект» вида «Док».
+
+Команды (проект должен быть открыт):
+  «Значки»                         — какие рисунки есть
+  «Значок проекта: график»         — поставить рисунок
+  «Буквы значка: ФН»               — поставить одну-две буквы
+Свою картинку ставят в «Редакторе проекта», вкладка «Значок».
+
+Безопасность (не ослаблять):
+  — модуль только рисует и хранит выбор: файл «значок.json» (и «значок.png») в закрытой папке проекта;
+  — своя картинка берётся только по выбору владельца в окне, из закрытых папок не берётся, читается как картинка
+    и сохраняется уменьшенной копией в цвете JARVIS; исходный файл не меняется и не запускается;
+  — цвета только янтарные, как у всего JARVIS; команд системе, сети и запуска программ здесь нет.
+"""
+import json
+import math
+import re
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+PACKAGES = Path(__file__).resolve().parent / "packages"
+STORE, PICTURE = "значок.json", "значок.png"
+FONTS = Path(r"C:\Windows\Fonts")
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+PICTURES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+MAX_PICTURE = 20 * 1024 * 1024
+CACHE = {}
+
+# название рисунка → (как называет владелец, другие слова)
+GLYPHS = {
+    "chart": ("график", "свечи биржа трейдинг финансы рынок"), "growth": ("рост", "стрелка прибыль подъём подъем"),
+    "coin": ("монета", "деньги евро бюджет"), "book": ("книга", "учёба учеба знания чтение"),
+    "film": ("видео", "ролик кино канал ютуб"), "camera": ("фото", "камера снимок картинки"),
+    "music": ("музыка", "нота трек звук"), "code": ("код", "программа сайт разработка"),
+    "rocket": ("ракета", "запуск старт стартап"), "star": ("звезда", "избранное"),
+    "heart": ("сердце", "здоровье любимое"), "home": ("дом", "жильё жилье семья быт"),
+    "globe": ("мир", "глобус интернет языки"), "bulb": ("идея", "лампа мысли"),
+    "pen": ("текст", "карандаш письмо статья"), "folder": ("папка", "документы бумаги"),
+    "chat": ("чат", "разговор сообщения"), "shield": ("защита", "щит безопасность"),
+    "gear": ("настройка", "шестерня техника"), "target": ("цель", "мишень"),
+    "bolt": ("энергия", "молния сила"), "clock": ("время", "часы сроки"),
+    "user": ("человек", "я личное профиль"), "cart": ("магазин", "тележка продажи"),
+    "dumbbell": ("спорт", "гантель тренировки"), "plane": ("поездки", "самолёт самолет путешествия"),
+    "flask": ("наука", "колба опыты"), "crown": ("главное", "корона"),
+    "game": ("игры", "джойстик геймпад"), "food": ("еда", "питание кухня рецепты"),
+}
+
+
+def projects():
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import jarvis_projects
+
+    return jarvis_projects
+
+
+def pillow():
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    import PIL  # noqa: F401
+
+    return PIL
+
+
+def initials(name):
+    """Буквы по умолчанию: первые буквы первых двух слов названия."""
+    words = [word for word in re.split(r"[\s_\-.]+", str(name or "")) if word and word[0].isalnum()]
+    letters = "".join(word[0] for word in words[:2]) or str(name or "?")[:1]
+    return letters.upper()[:2] or "?"
+
+
+def find(word):
+    """Рисунок по слову владельца («график», «chart», «биржа») или None."""
+    key = str(word or "").strip(" .!?«»\"'").casefold().replace("ё", "е")
+    if not key:
+        return None
+    for glyph, (title, extra) in GLYPHS.items():
+        if key in (glyph, title.replace("ё", "е")):
+            return glyph
+    for glyph, (title, extra) in GLYPHS.items():
+        if key in extra.replace("ё", "е").split() or (len(key) >= 4 and title.replace("ё", "е").startswith(key[:4])):
+            return glyph
+    return None
+
+
+def spec(name):
+    """Что выбрано для проекта: {'glyph': …} или {'letters': …} или {'picture': True}; без выбора — буквы названия."""
+    api = projects()
+    try:
+        data = json.loads((api.FOLDER / name / STORE).read_text("utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    if data.get("picture") is True and (api.FOLDER / name / PICTURE).is_file():
+        return {"picture": True}
+    if isinstance(data.get("glyph"), str) and data["glyph"] in GLYPHS:
+        return {"glyph": data["glyph"]}
+    if isinstance(data.get("letters"), str) and clean_letters(data["letters"]):
+        return {"letters": clean_letters(data["letters"])}
+    return {"letters": initials(name)}
+
+
+def clean_letters(text):
+    return "".join(char for char in str(text or "") if char.isalnum())[:2].upper()
+
+
+def keep(name, data):
+    api = projects()
+    folder = api.FOLDER / name
+    if name not in api.names():
+        return False
+    temporary = folder / "значок.tmp"
+    temporary.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+    temporary.replace(folder / STORE)
+    CACHE.clear()
+    return True
+
+
+def choose(name, glyph=None, letters=None, picture=None):
+    """Ставит проекту значок. Возвращает слова для владельца."""
+    api = projects()
+    if name not in api.names():
+        return "Сэр, такого проекта нет."
+    if glyph is not None:
+        found = find(glyph)
+        if not found:
+            return f"Сэр, рисунка «{str(glyph)[:30]}» у меня нет. «Значки» — что есть."
+        keep(name, {"glyph": found})
+        return f"У проекта «{name}» теперь значок «{GLYPHS[found][0]}»."
+    if letters is not None:
+        short = clean_letters(letters)
+        if not short:
+            return "Сэр, для значка нужны одна-две буквы или цифры."
+        keep(name, {"letters": short})
+        return f"У проекта «{name}» теперь значок с буквами «{short}»."
+    if picture is not None:
+        path = Path(str(picture).strip().strip('"'))
+        try:
+            import jarvis_pfiles
+
+            if jarvis_pfiles.closed(path):
+                return "Сэр, из этой папки картинки не беру — она закрыта."
+        except ImportError:
+            return "Сэр, свои картинки сейчас недоступны."
+        try:
+            if str(path).startswith(("\\\\", "//")) or path.is_symlink() or not path.is_file() or path.suffix.lower() not in PICTURES:
+                return "Сэр, для значка годится картинка PNG, JPG или WEBP."
+            if path.stat().st_size > MAX_PICTURE:
+                return "Сэр, картинка слишком большая — возьмите до 20 МБ."
+            pillow()
+            from PIL import Image, ImageOps
+
+            with Image.open(path) as source:
+                source.seek(0)
+                image = ImageOps.exif_transpose(source).convert("RGB")
+            side = min(image.size)
+            left, top = (image.width - side) // 2, (image.height - side) // 2
+            image = image.crop((left, top, left + side, top + side)).resize((256, 256), Image.LANCZOS)
+            toned = ImageOps.colorize(ImageOps.autocontrast(ImageOps.grayscale(image), cutoff=1), (10, 8, 6), (255, 206, 132), mid=(196, 118, 40))
+            target = api.FOLDER / name / PICTURE
+            toned.save(target.with_suffix(".tmp.png"), "PNG")
+            target.with_suffix(".tmp.png").replace(target)
+        except Exception as error:
+            return f"Сэр, эту картинку не удалось прочитать ({type(error).__name__})."
+        keep(name, {"picture": True})
+        return f"У проекта «{name}» теперь свой значок. Картинка переведена в цвет JARVIS, исходный файл не тронут."
+    return "Сэр, скажите, какой значок поставить: «Значок проекта: график»."
+
+
+# ---- рисование --------------------------------------------------------------------------------------------------
+def draw_glyph(pen, glyph, box, colour, weight):
+    """Рисунок в квадрате box (x, y, сторона) линиями толщиной weight."""
+    x0, y0, side = box
+    at = lambda x, y: (x0 + x * side / 100.0, y0 + y * side / 100.0)
+    wide = max(1, int(round(weight)))
+
+    def path(points, closed=False, fill=None):
+        dots = [at(x, y) for x, y in points]
+        if fill:
+            pen.polygon(dots, fill=fill)
+        if closed:
+            dots = dots + [dots[0]]
+        pen.line(dots, fill=colour, width=wide, joint="curve")
+        for px, py in dots:
+            pen.ellipse([px - wide / 2, py - wide / 2, px + wide / 2, py + wide / 2], fill=colour)
+
+    def ring(x, y, radius, fill=None, rx=None):
+        cx, cy = at(x, y)
+        ry, rx = radius * side / 100.0, (rx if rx is not None else radius) * side / 100.0
+        pen.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], outline=None if fill else colour, fill=fill, width=wide)
+
+    def block(x1, y1, x2, y2, fill=None, radius=6):
+        (ax, ay), (bx, by) = at(x1, y1), at(x2, y2)
+        pen.rounded_rectangle([ax, ay, bx, by], radius=radius * side / 100.0, outline=colour, fill=fill, width=wide)
+
+    def arc(x, y, radius, start, end):
+        cx, cy = at(x, y)
+        r = radius * side / 100.0
+        pen.arc([cx - r, cy - r, cx + r, cy + r], start, end, fill=colour, width=wide)
+
+    if glyph == "chart":
+        for x, top, bottom, a, b, solid in ((28, 30, 82, 44, 70, True), (50, 22, 72, 34, 58, False), (72, 14, 62, 24, 48, True)):
+            path([(x, top), (x, bottom)])
+            block(x - 8, a, x + 8, b, fill=colour if solid else (12, 10, 8, 255), radius=3)
+    elif glyph == "growth":
+        path([(16, 76), (38, 52), (52, 64), (82, 28)])
+        path([(62, 27), (82, 28), (82, 48)])
+    elif glyph == "coin":
+        ring(50, 50, 35)
+        try:
+            from PIL import ImageFont
+
+            font = ImageFont.truetype(str(FONTS / "bahnschrift.ttf"), int(side * 0.52))
+            left, top, right, bottom = pen.textbbox((0, 0), "€", font=font)
+            cx, cy = at(50, 50)
+            pen.text((cx - (right - left) / 2 - left, cy - (bottom - top) / 2 - top), "€", font=font, fill=colour)
+        except OSError:
+            ring(50, 50, 18)
+    elif glyph == "book":
+        path([(50, 30), (20, 22), (20, 70), (50, 78), (80, 70), (80, 22), (50, 30)])
+        path([(50, 30), (50, 78)])
+    elif glyph == "film":
+        block(16, 26, 84, 74, radius=10)
+        path([(43, 38), (43, 62), (64, 50)], closed=True, fill=colour)
+    elif glyph == "camera":
+        block(14, 32, 86, 76, radius=9)
+        path([(36, 32), (42, 21), (58, 21), (64, 32)])
+        ring(50, 54, 13)
+    elif glyph == "music":
+        path([(40, 70), (40, 28), (74, 20), (74, 62)])
+        ring(31, 70, 9, fill=colour)
+        ring(65, 62, 9, fill=colour)
+    elif glyph == "code":
+        path([(36, 32), (18, 50), (36, 68)])
+        path([(64, 32), (82, 50), (64, 68)])
+        path([(56, 24), (44, 76)])
+    elif glyph == "rocket":
+        path([(50, 12), (65, 36), (65, 62), (35, 62), (35, 36)], closed=True)
+        ring(50, 40, 6, fill=colour)
+        path([(35, 48), (22, 68), (35, 62)])
+        path([(65, 48), (78, 68), (65, 62)])
+        path([(43, 72), (50, 88), (57, 72)])
+    elif glyph == "star":
+        dots = []
+        for step in range(10):
+            radius, angle = (36 if step % 2 == 0 else 15), math.radians(-90 + step * 36)
+            dots.append((50 + radius * math.cos(angle), 52 + radius * math.sin(angle)))
+        path(dots, closed=True)
+    elif glyph == "heart":
+        dots = []
+        for step in range(0, 360, 12):
+            t = math.radians(step)
+            dots.append((50 + 2.05 * 16 * math.sin(t) ** 3, 47 - 2.05 * (13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t))))
+        path(dots, closed=True)
+    elif glyph == "home":
+        path([(16, 50), (50, 20), (84, 50)])
+        path([(26, 44), (26, 80), (74, 80), (74, 44)])
+        path([(43, 80), (43, 60), (57, 60), (57, 80)])
+    elif glyph == "globe":
+        ring(50, 50, 34)
+        ring(50, 50, 34, rx=14)
+        path([(16, 50), (84, 50)])
+    elif glyph == "bulb":
+        arc(50, 42, 24, 140, 400)
+        path([(34, 58), (40, 68), (60, 68), (66, 58)])
+        path([(42, 78), (58, 78)])
+        path([(46, 87), (54, 87)])
+    elif glyph == "pen":
+        path([(24, 78), (28, 60), (64, 24), (78, 38), (42, 74)], closed=True)
+        path([(56, 32), (70, 46)])
+    elif glyph == "folder":
+        path([(14, 28), (40, 28), (47, 38), (86, 38), (86, 76), (14, 76)], closed=True)
+    elif glyph == "chat":
+        block(14, 22, 86, 66, radius=12)
+        path([(32, 66), (28, 82), (48, 66)])
+        for x in (36, 50, 64):
+            ring(x, 44, 4, fill=colour)
+    elif glyph == "shield":
+        path([(50, 14), (82, 26), (80, 54), (50, 86), (20, 54), (18, 26)], closed=True)
+        path([(37, 50), (47, 60), (64, 40)])
+    elif glyph == "gear":
+        ring(50, 50, 24)
+        ring(50, 50, 9)
+        for step in range(8):
+            angle = math.radians(step * 45)
+            path([(50 + 26 * math.cos(angle), 50 + 26 * math.sin(angle)), (50 + 37 * math.cos(angle), 50 + 37 * math.sin(angle))])
+    elif glyph == "target":
+        ring(50, 50, 35)
+        ring(50, 50, 20)
+        ring(50, 50, 6, fill=colour)
+    elif glyph == "bolt":
+        path([(58, 12), (26, 54), (47, 54), (42, 88), (74, 44), (53, 44)], closed=True, fill=colour)
+    elif glyph == "clock":
+        ring(50, 50, 35)
+        path([(50, 28), (50, 50), (66, 60)])
+    elif glyph == "user":
+        ring(50, 34, 14)
+        path([(22, 84), (26, 68), (38, 60), (62, 60), (74, 68), (78, 84)])
+    elif glyph == "cart":
+        path([(12, 24), (26, 24), (36, 62), (74, 62), (82, 36), (30, 36)])
+        ring(42, 76, 6, fill=colour)
+        ring(68, 76, 6, fill=colour)
+    elif glyph == "dumbbell":
+        path([(30, 50), (70, 50)])
+        block(16, 32, 30, 68, radius=4)
+        block(70, 32, 84, 68, radius=4)
+    elif glyph == "plane":
+        path([(12, 50), (88, 18), (62, 86), (46, 58)], closed=True)
+        path([(46, 58), (88, 18)])
+    elif glyph == "flask":
+        path([(42, 16), (42, 42), (22, 80), (78, 80), (58, 42), (58, 16)])
+        path([(36, 16), (64, 16)])
+        path([(32, 62), (68, 62)])
+    elif glyph == "crown":
+        path([(16, 74), (16, 32), (35, 52), (50, 24), (65, 52), (84, 32), (84, 74)], closed=True)
+    elif glyph == "game":
+        block(12, 32, 88, 72, radius=18)
+        path([(32, 44), (32, 60)])
+        path([(24, 52), (40, 52)])
+        ring(62, 56, 4, fill=colour)
+        ring(74, 46, 4, fill=colour)
+    elif glyph == "food":
+        path([(30, 16), (30, 84)])
+        path([(20, 16), (20, 38), (40, 38), (40, 16)])
+        path([(66, 84), (66, 16), (78, 30), (78, 50), (66, 54)])
+    else:
+        ring(50, 50, 30)
+
+
+def badge(what, size=28, hot=False, folder=None):
+    """Круглый значок size×size (PIL RGBA). what — словарь из spec()."""
+    pillow()
+    from PIL import Image, ImageDraw, ImageFont
+
+    k = 4
+    full = size * k
+    image = Image.new("RGBA", (full, full), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(image)
+    edge = max(k, int(round(full * 0.045)))
+    for step in range(12):                                    # тёмное стекло с тёплым светом сверху
+        part = step / 11.0
+        inset = edge / 2 + part * full * 0.34
+        tone = (int(34 - 22 * part), int(23 - 13 * part), int(11 - 3 * part), 255)
+        pen.ellipse([inset, inset * 0.86, full - 1 - inset, full - 1 - inset * 1.1], fill=tone)
+    if what.get("picture") and folder is not None:
+        try:
+            with Image.open(Path(folder) / PICTURE) as source:
+                picture = source.convert("RGB").resize((full, full), Image.LANCZOS)
+            mask = Image.new("L", (full, full), 0)
+            ImageDraw.Draw(mask).ellipse([edge, edge, full - 1 - edge, full - 1 - edge], fill=255)
+            image.paste(picture, (0, 0), mask)
+        except Exception:
+            what = {"letters": "?"}
+    ink = (255, 226, 162, 255) if hot else (255, 196, 108, 255)
+    if what.get("glyph"):
+        inner = full * 0.60
+        draw_glyph(pen, what["glyph"], ((full - inner) / 2, (full - inner) / 2, inner), ink, max(k, full * 0.052))
+    elif what.get("letters"):
+        letters = what["letters"]
+        font = None
+        for file, scale in (("bahnschrift.ttf", 0.46), ("segoeuib.ttf", 0.44), ("arialbd.ttf", 0.44)):
+            try:
+                font = ImageFont.truetype(str(FONTS / file), int(full * (scale if len(letters) > 1 else scale * 1.18)))
+                break
+            except OSError:
+                continue
+        if font is not None:
+            left, top, right, bottom = pen.textbbox((0, 0), letters, font=font)
+            pen.text(((full - (right - left)) / 2 - left, (full - (bottom - top)) / 2 - top), letters, font=font, fill=ink)
+    rim = (255, 206, 128, 255) if hot else (176, 108, 40, 255)
+    pen.ellipse([edge / 2, edge / 2, full - 1 - edge / 2, full - 1 - edge / 2], outline=rim, width=edge)
+    return image.resize((size, size), Image.LANCZOS)
+
+
+def image(name, size=28, hot=False):
+    api = projects()
+    return badge(spec(name), size, hot, api.FOLDER / name)
+
+
+def photo(name, size, master, hot=False, what=None):
+    """Значок как картинка для окна Tk (с памятью: один и тот же не рисуется дважды)."""
+    pillow()
+    from PIL import ImageTk
+
+    api = projects()
+    what = what or spec(name)
+    stamp = 0
+    if what.get("picture"):
+        try:
+            stamp = (api.FOLDER / name / PICTURE).stat().st_mtime_ns
+        except OSError:
+            stamp = 0
+    key = (str(master), name if what.get("picture") else "", json.dumps(what, ensure_ascii=False, sort_keys=True), size, hot, stamp)
+    if key not in CACHE:
+        if len(CACHE) > 400:
+            CACHE.clear()
+        CACHE[key] = ImageTk.PhotoImage(badge(what, size, hot, api.FOLDER / name), master=master)
+    return CACHE[key]
+
+
+def title(name):
+    """Как назвать значок словами."""
+    what = spec(name)
+    return "своя картинка" if what.get("picture") else f"«{GLYPHS[what['glyph']][0]}»" if what.get("glyph") else f"буквы «{what['letters']}»"
+
+
+# ---- команды владельца -----------------------------------------------------------------------------------------
+def handle(text, dry=False):
+    """Ответ на команду о значках или None, если это не она."""
+    if type(text) is not str:
+        return None
+    raw = NAME.sub("", text.strip()).strip(" \t.!?…")
+    low = raw.casefold()
+    if re.fullmatch(r"(?:покажи\s+)?значки(?:\s+проект\w*)?|какие\s+(?:есть\s+)?значки|список\s+значков", low):
+        return ("Значки для проектов: " + ", ".join(title for title, _ in GLYPHS.values()) + ".\n«Значок проекта: график» — поставить рисунок, "
+                "«Буквы значка: ФН» — буквы. Свою картинку ставят в «Редакторе проекта», вкладка «Значок».")
+    found = re.match(r"^(?:поставь\s+|смени\s+|сделай\s+)?значок\s+проекта\s*[:—–-]\s*(.+)$", raw, re.I) or re.match(r"^буквы\s+значка\s*[:—–-]?\s*(.+)$", raw, re.I)
+    if not found:
+        return None
+    api = projects()
+    name = api.active()
+    if not name:
+        return "Сэр, сначала откройте проект: «Открой проект …». Тогда «Значок проекта: график» поставит ему значок."
+    letters = low.startswith("буквы")
+    if dry:
+        return "[проба] поставил бы значок проекту «" + name + "»"
+    return choose(name, letters=found[1]) if letters else choose(name, glyph=found[1])
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) > 2 and sys.argv[1] == "sheet":                       # лист со всеми значками — посмотреть глазами
+        pillow()
+        from PIL import Image
+
+        size, columns = 96, 8
+        names = list(GLYPHS) + ["ФН", "J"]
+        sheet = Image.new("RGBA", (columns * (size + 16) + 16, ((len(names) + columns - 1) // columns) * (size + 16) + 16), (5, 7, 11, 255))
+        for index, glyph in enumerate(names):
+            what = {"glyph": glyph} if glyph in GLYPHS else {"letters": glyph}
+            sheet.alpha_composite(badge(what, size, hot=index % 5 == 0), (16 + (index % columns) * (size + 16), 16 + (index // columns) * (size + 16)))
+        sheet.save(sys.argv[2])
+        print("лист:", sys.argv[2])
+    else:
+        api = projects()
+        print("Значки: " + ", ".join(title for title, _ in GLYPHS.values()))
+        for project in api.names():
+            print(f"  {project}: {title(project)}")

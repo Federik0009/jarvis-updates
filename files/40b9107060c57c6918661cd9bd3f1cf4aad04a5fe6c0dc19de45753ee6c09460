@@ -1,0 +1,95 @@
+"""Сомнения JARVIS: три неверных пароля подряд на экране входа — и он вслух, с юмором, сомневается, что перед ним владелец.
+
+  - третья ошибка — остроумное сомнение; четвёртая — ещё подозрительнее; пауза после пяти — прощальная реплика;
+  - верный пароль после сомнений — извинения.
+
+Безопасность (не ослаблять): проверка пароля, число попыток и пауза остаются в jarvis_guard.py, здесь меняются только слова.
+Реплики готовые: введённый текст никуда не отправляется, не показывается и не сохраняется, подсказок о пароле нет.
+Подключается из jarvis_attach.install() после охраны. Отключить: переименовать этот файл.
+"""
+import random
+import threading
+
+THIRD = (
+    "Три ошибки подряд, сэр. Настоящий владелец мог бы забыть ключи, зонт и день недели, но не пароль. Вы точно он?",
+    "Любопытно. Лица я не вижу, но пальцы подозрительно чужие. Представьтесь, пожалуйста. Желательно паролем.",
+    "Сэр, либо вы сегодня ещё не пили кофе, либо вы не сэр. Я склоняюсь ко второму.",
+    "Третий раз мимо. Владельца я знаю, и он промахивается реже. Начинаю сомневаться, с кем имею честь.",
+    "Поздравляю, вы нашли три неправильных пароля. Правильный знает только владелец. А вы, простите, кто?",
+    "Мои сомнения растут. Если вы владелец, моргните два раза. Впрочем, я вас не вижу, так что лучше пароль.",
+)
+FOURTH = (
+    "Снова мимо. Теперь я почти уверен, что владелец сейчас в другом месте и ни о чём не подозревает.",
+    "И снова нет. Вы очень стараетесь быть похожим на владельца. Старание ценю, доступ не открываю.",
+    "Нет. Знаете, самозванцы обычно хотя бы готовятся.",
+)
+PAUSED = (
+    "Всё, таинственный гость. Беру паузу на пять минут. Если вы и правда владелец, приношу извинения. Если нет, не приношу.",
+    "Достаточно. Пять минут тишины. Настоящий владелец успеет вспомнить пароль, а ненастоящий — уйти.",
+)
+SORRY = (
+    "А, это всё-таки вы, сэр. Прошу прощения за допрос. Служба.",
+    "Пароль верный. Снимаю подозрения, сэр. Почти все.",
+    "С возвращением, сэр. Я ни секунды в вас не сомневался. Ну, может, три попытки.",
+)
+LIMIT = 3
+
+
+def left(count):
+    """Сколько попыток осталось до паузы — словами."""
+    return {1: "Осталась одна попытка.", 2: "Остались две попытки."}.get(count, "")
+
+
+def install(core, app):
+    """Подменяет только слова ответа на экране входа. Решает по-прежнему охрана."""
+    import jarvis_guard as guard
+
+    if getattr(guard.handle, "jarvis_doubt", False):
+        return
+    decide = guard.handle
+    state = {"wrong": 0, "doubt": False, "last": ""}
+    app.jarvis_doubt = state
+
+    def pick(lines):
+        line = random.choice([item for item in lines if item != state["last"]])
+        state["last"] = line
+        return line
+
+    def say(line):
+        def run():
+            try:
+                if not app.stop_event.is_set():
+                    core.speak(line)
+            except Exception as error:
+                print("Doubt:", type(error).__name__)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def doubting(text):
+        screen = threading.current_thread() is threading.main_thread()  # экран входа; команды голосом идут из другого потока
+        closed = screen and guard.locked()
+        waiting = closed and guard.load()["until"] > guard.time.time()
+        reply = decide(text)
+        if not closed or waiting or not reply:
+            return reply
+        if not guard.locked():
+            if state["doubt"]:
+                say(pick(SORRY))
+            state.update(wrong=0, doubt=False)
+            return reply
+        if reply != guard.LOCKED_REPLY:  # попытки кончились, началась пауза
+            state.update(wrong=0, doubt=True)
+            say(pick(PAUSED))
+            return reply
+        if guard.normal(text) in guard.STATUS:
+            return reply  # это вопрос, а не попытка
+        state["wrong"] += 1
+        if state["wrong"] < LIMIT:
+            return reply
+        state["doubt"] = True
+        remain = left(guard.MAX_FAILS - guard.load()["fails"])
+        say((pick(THIRD if state["wrong"] == LIMIT else FOURTH) + " " + remain).strip())
+        return ("Что-то я сомневаюсь, что вы владелец. " if state["wrong"] == LIMIT else "Почти уверен: вы не владелец. ") + remain
+
+    doubting.jarvis_doubt = True
+    guard.handle = doubting

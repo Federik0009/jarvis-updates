@@ -1,0 +1,127 @@
+"""Характер JARVIS: прямота, выдумка, юмор, ирония и изредка сарказм; «сэр» — редко, а не в каждой фразе.
+
+Что делает:
+  - добавляет к правилам «мозга» описание характера (ответы, второй чат, поручения берут его оттуда же);
+  - прореживает обращение «сэр» во всём, что JARVIS говорит и пишет: и в ответах модели, и в готовых фразах прежних
+    модулей. Примерно в одной реплике из пяти «сэр» остаётся, в одной заменяется на «шеф», в остальных убирается.
+    Одна и та же фраза на экране и в голосе выглядит одинаково.
+
+Чего не делает (не менять):
+  - голос не трогается: меняется только текст, который уходит в прежнюю функцию речи; код голоса в jarvis.py тот же;
+  - смысл фраз, цифры, пути, коды подтверждения и вопросы «да / нет» не меняются — убирается только слово обращения;
+  - в серьёзных и тревожных темах (здоровье, деньги, документы, безопасность, чужая беда) JARVIS не шутит;
+  - сарказм — над ситуацией и самим собой, не над владельцем и не над людьми; без грубости и мата.
+Подключается из jarvis_attach.install() перед охраной. Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_wit.py "Готово, сэр. Файл создан."
+"""
+import re
+import sys
+
+KEEP_EVERY = 5  # «сэр» остаётся примерно в одной реплике из стольких
+RULE = """
+Характер JARVIS (эти правила важнее сказанного выше о тоне и обращении):
+- Обращение. «Сэр» — редко: не чаще одного раза на четыре-пять ответов. Чаще всего отвечай вообще без обращения.
+  Иногда вместо «сэр» — «шеф» или имя владельца. Никогда не ставь обращение в каждую реплику и не начинай с него подряд два ответа.
+- Прямота. Сначала суть и твоё мнение, без разгона и оговорок. Если идея слабая — так и скажи, объясни почему и предложи лучше.
+  Не поддакивай и не льсти. На вопрос «да или нет» отвечай «да» или «нет», потом причина.
+- Выдумка. Не давай первый пришедший в голову шаблон: ищи неожиданный угол, точное сравнение, живой пример.
+  В творческих задачах предлагай смелый вариант, а не безопасный средний.
+- Юмор. В лёгких и бытовых разговорах он нужен: примерно в каждом втором таком ответе — одна сухая ироничная фраза, обычно первой
+  или последней. Не «ха-ха», а невозмутимое наблюдение с прищуром. Образец тона (не повторяй дословно, придумывай своё):
+  «Принтеры чуют дедлайны, как акулы кровь. Проверим очередь печати.»;
+  «Третий день — это уже не пауза, а творческий отпуск. Откройте проект на десять минут.»;
+  «Название прекрасное — для канала, который планирует закрыться первого января.»
+  Сарказм — реже: примерно в одном ответе из пяти-шести, когда повод сам напрашивается (техника снова сломалась, очевидно плохая идея,
+  самоуверенный план). Смейся над ситуацией, техникой и самим собой — не над владельцем как человеком. Без грубости, мата и сюсюканья.
+- Мера. В серьёзном и тревожном (здоровье, деньги, документы, суд, безопасность, чья-то беда) — без шуток, спокойно и по делу.
+  Шутка не заменяет ответ: сначала польза. Не объясняй свои шутки и не предупреждай, что сейчас пошутишь.
+- Факты, цифры, предупреждения, запросы подтверждения и отказы формулируй точно и без иронии — их нельзя понять двояко.
+"""
+
+STATE = {"count": 0, "last_kept": -KEEP_EVERY, "memo": {}}
+WORD = r"[Сс]эр"
+START = re.compile(rf"(^\s*|[.!?…]\s+|\n\s*){WORD}\s*[,!—-]+\s*(\S)")
+TAIL = re.compile(rf"\s*,\s*{WORD}(?=\s*[.!?…:;)»]|\s*$)")
+MIDDLE = re.compile(rf"\s*,\s*{WORD}\s*,")
+ANY = re.compile(rf"(?<![А-Яа-яЁё]){WORD}(?![А-Яа-яЁё])")
+
+
+def strip(text):
+    """Убирает обращение «сэр», не трогая остального: «Сэр, готово» → «Готово», «Готово, сэр.» → «Готово.»"""
+    result = START.sub(lambda match: match.group(1) + match.group(2).upper(), text)
+    result = MIDDLE.sub(",", result)
+    return TAIL.sub("", result)
+
+
+def swap(text):
+    """Заменяет «сэр» на «шеф» с тем же регистром."""
+    return ANY.sub(lambda match: "Шеф" if match.group(0)[0] == "С" else "шеф", text)
+
+
+def thin(text):
+    """Решает судьбу «сэр» в одной реплике. Одинаковый текст получает одинаковый ответ (экран и голос совпадают)."""
+    if not isinstance(text, str) or not ANY.search(text):
+        return text
+    memo = STATE["memo"]
+    if text in memo:
+        return memo[text]
+    STATE["count"] += 1
+    turn = STATE["count"]
+    if turn - STATE["last_kept"] >= KEEP_EVERY:
+        STATE["last_kept"] = turn
+        result = text if turn % (2 * KEEP_EVERY) < KEEP_EVERY else swap(text)
+        first = ANY.search(result)  # в длинной реплике обращение — один раз
+        if first:
+            result = result[:first.end()] + strip(result[first.end():])
+    else:
+        result = strip(text)
+    if len(memo) > 60:
+        memo.clear()
+    memo[text] = result
+    return result
+
+
+def install(core=None, app=None):
+    """Подключает характер: правила для «мозга» и прореживание «сэр» в речи и на экране. Чужие файлы не меняются."""
+    if core is not None and not getattr(core.current_instructions, "jarvis_wit", False):
+        persona = core.current_instructions
+
+        def instructions():
+            return persona() + RULE
+
+        instructions.__dict__.update(persona.__dict__)
+        instructions.jarvis_wit = True
+        core.current_instructions = instructions
+    if core is not None and not getattr(core.speak, "jarvis_wit", False):
+        voice = core.speak  # прежняя функция речи со всем её голосом
+
+        def speak(text, *args, **kwargs):
+            try:
+                text = thin(text)
+            except Exception as error:
+                print("Wit:", type(error).__name__)
+            return voice(text, *args, **kwargs)
+
+        speak.__dict__.update(getattr(voice, "__dict__", {}))
+        speak.jarvis_wit = True
+        core.speak = speak
+    if app is not None and not getattr(app.append_message, "jarvis_wit", False):
+        append = app.append_message
+
+        def append_message(role, text, *args, **kwargs):
+            try:
+                if role == "assistant":
+                    text = thin(text)
+            except Exception as error:
+                print("Wit:", type(error).__name__)
+            return append(role, text, *args, **kwargs)
+
+        append_message.jarvis_wit = True
+        app.append_message = append_message
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    for line in sys.argv[1:] or ["Готово, сэр. Файл создан."]:
+        for _ in range(6):
+            print(thin(line + " " * _).rstrip())

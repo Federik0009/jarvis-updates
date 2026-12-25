@@ -1,0 +1,360 @@
+"""Говорит главное и кнопка «ГОЛОС» — управление тем, ЧТО JARVIS произносит. Сам голос не меняется.
+
+Раньше JARVIS читал вслух весь текст, который писал: длинный отчёт или разбор звучал несколько минут. Теперь:
+  - короткий ответ звучит целиком, как раньше;
+  - в длинном или сложном ответе вслух идёт только главное: суть (первая строка), задача или план, результат, плюсы и минусы,
+    итог, то, что не сделано или не проверено, и любой вопрос к владельцу. Таблицы, код, длинные списки и подробности остаются
+    на экране, а в конце звучит «Подробности — на экране»;
+  - кнопка «ГОЛОС: ВКЛ / ВЫКЛ» рядом с кнопкой микрофона: при «ВЫКЛ» JARVIS отвечает только текстом (и не тратит озвучку);
+  - слова: «без голоса», «молчи», «только текст» — выключить; «говори», «с голосом» — включить; «читай всё» — снова читать
+    весь текст; «говори главное» — вернуть краткую речь; «режим голоса» — что сейчас включено.
+
+Безопасность (не ослаблять):
+  - голос, его ключ и код озвучки в jarvis.py не затрагиваются: меняется только текст перед прежней функцией речи;
+  - на экране текст всегда полный — сокращается только то, что звучит;
+  - просьбы о подтверждении («да» / «нет», «подтверждаю …») и вопросы к владельцу вслух не вырезаются;
+  - настройка хранится в Documents\\JARVIS\\речь.json; модуль никуда не обращается и ничего больше не пишет.
+Подключается из jarvis_attach.install() перед охраной. Отключить: переименовать этот файл — вернётся чтение всего текста.
+Проверка без окна:  py -3 jarvis_brief.py "путь к текстовому файлу"   (покажет, что прозвучит)
+"""
+import json
+import re
+import sys
+import threading
+from pathlib import Path
+
+STORE = Path.home() / "Documents" / "JARVIS" / "речь.json"
+STATE = {"muted": False, "full": False}
+LOCK = threading.RLock()
+SHORT = 320  # знаков: ответ короче звучит целиком
+PROSE = 700  # знаков: обычный текст без списков, таблиц и кода до этой длины тоже звучит целиком
+LONG = 700  # знаков: если главное выходит длиннее, разделы звучат короче
+SHAPED = re.compile(r"(?m)^\s*(?:[-*•–]|\d{1,2}[.)])\s+|^\s*\||```|^#{1,4}\s")
+TAIL = "Подробности — на экране."
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+KEY = (r"итог\w*|вывод\w*|результат\w*|плюсы|минусы|преимуществ\w*|недостат\w*|риск\w*|рекомендац\w*|рекомендую|что дальше|следующ\w+ шаг\w*|"
+       r"не сделано|не проверено|не выполнено|не получилось|важно|внимание|вердикт|решение|задача")
+LABEL = re.compile(r"^[\s#>*•–\-]*(?:\d{1,2}[.)]\s*)?\**\s*(?:((?:" + KEY + r")(?:\s+[^:—–\n*]{1,40})?)\**\s*(?:[:—–]|\s-\s)|(" + KEY + r")\**\s*$)"
+                   r"\s*\**\s*(.*)$", re.I)  # «Итог: …», «Плюсы CapCut: …» или заголовок из одного слова
+ASK = re.compile(r"подтвержда|ответьте|скажите «|«да»|да или нет|\?\s*$", re.I)
+BULLET = re.compile(r"^\s*(?:[-*•–]|\d{1,2}[.)])\s+")
+RULE = ("\nГолос: в длинном ответе вслух звучит только главное, остальное владелец читает на экране. Поэтому длинный или сложный ответ строй так: "
+        "первая строка — суть в одном-двух предложениях; дальше подробности; если сравниваешь, оцениваешь или советуешь выбор — отдельные "
+        "строки, которые начинаются словами «Плюсы: …» и «Минусы: …» (для нескольких вариантов — «Плюсы CapCut: …», «Минусы CapCut: …»); "
+        "в конце отдельной строкой «Итог: …». Не прячь главное в середину текста. Короткие ответы пиши как обычно.\n")
+MISSION = ("\nОтчёт о поручении вслух звучит не весь: первая строка, строки «Не проверено: …» / «Не сделано: …» и последняя строка «Итог: …». "
+           "Поэтому первая строка — что получилось и где лежит результат, а всё, что владелец обязан услышать, пиши в этих строках.\n")
+ON = {"без голоса", "не озвучивай", "молчи", "помолчи", "только текст", "только текстом", "отвечай текстом", "выключи голос", "отключи голос",
+      "выключи озвучку", "отключи озвучку", "голос выключи", "режим тишины"}
+OFF = {"с голосом", "озвучивай", "говори", "говори вслух", "включи голос", "включи озвучку", "голос включи", "верни голос", "отвечай голосом"}
+FULL = {"читай всё", "читай все", "читай полностью", "озвучивай всё", "озвучивай все", "говори всё", "говори все", "читай весь текст"}
+MAIN = {"говори главное", "только главное", "читай главное", "говори коротко", "озвучивай главное", "говори кратко"}
+ABOUT = {"режим голоса", "режим озвучки", "что с голосом", "настройки голоса"}
+
+
+def load():
+    try:
+        data = json.loads(STORE.read_text("utf-8"))
+        STATE.update({key: bool(data.get(key)) for key in ("muted", "full")})
+    except (OSError, ValueError, AttributeError):
+        pass
+    return STATE
+
+
+def keep():
+    try:
+        STORE.parent.mkdir(parents=True, exist_ok=True)
+        fresh = STORE.with_name(STORE.name + ".new")
+        fresh.write_text(json.dumps({"muted": STATE["muted"], "full": STATE["full"]}, ensure_ascii=False), "utf-8")
+        fresh.replace(STORE)
+    except OSError as error:
+        print("Brief:", type(error).__name__)
+
+
+def sentences(text, limit, count=2):
+    """Первые предложения текста — не больше count и не длиннее limit знаков."""
+    parts, result = re.split(r"(?<=[.!?…])\s+", " ".join(text.split())), ""
+    for part in parts[:count]:
+        if result and len(result) + len(part) + 1 > limit:
+            break
+        result = (result + " " + part).strip()
+    if len(result) > limit:
+        cut = result[:limit].rsplit(" ", 1)[0].rstrip(",;:—– ")
+        result = cut + "…"
+    return result
+
+
+def plain(line):
+    return re.sub(r"\s+", " ", re.sub(r"[*_`#]+", "", BULLET.sub("", line))).strip()
+
+
+def plan(text):
+    """«План поручения» вслух: коротко, по пунктам."""
+    items = [plain(line) for line in text.split("\n")[1:] if line.strip()]
+    said = "; ".join(sentences(item, 110, 1).rstrip(".") for item in items[:6])
+    return "План. " + said + "." if said else text
+
+
+def digest(text):
+    """Что прозвучит вместо длинного текста: суть, ключевые строки, вопрос к владельцу."""
+    raw = str(text).replace("\r", "").strip()
+    if len(raw) <= SHORT and raw.count("\n") <= 4:
+        return raw
+    if raw.casefold().startswith("план поручения"):
+        return plan(raw)
+    if len(raw) <= PROSE and not SHAPED.search(raw) and not any(LABEL.match(line) for line in raw.split("\n")[1:]):
+        return raw  # обычный связный ответ средней длины — как раньше
+    body = re.sub(r"```.*?(?:```|$)", "\n", raw, flags=re.S)
+    lines = [line for line in body.split("\n") if not line.strip().startswith("|")]  # таблицы вслух не читаются
+    said, used, index, blocks = [], set(), 0, []
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    lead = []
+    while index < len(lines) and lines[index].strip() and not BULLET.match(lines[index]) and not (lead and LABEL.match(lines[index])):
+        lead.append(plain(lines[index]))
+        index += 1
+        if len(" ".join(lead)) > 200:
+            break
+    if lead:
+        said.append(sentences(" ".join(lead), 260))
+        used.update(range(index))
+    position = index
+    while position < len(lines):
+        found = LABEL.match(lines[position])
+        if not found or position in used:
+            position += 1
+            continue
+        name = plain(found[1] or found[2])
+        name, items, cursor = name[:1].upper() + name[1:], [plain(found[3])] if found[3].strip() else [], position + 1
+        while cursor < len(lines) and lines[cursor].strip() and not LABEL.match(lines[cursor]) and not lines[cursor].lstrip().startswith("#"):
+            items.append(plain(lines[cursor]))
+            cursor += 1
+        used.update(range(position, cursor))
+        if items:
+            blocks.append((len(said), name, items))
+            said.append("")
+        position = cursor
+    for most, limit in ((3, 150), (2, 110), (1, 90)):  # много разделов — каждый звучит короче
+        for place, name, items in blocks:
+            shown = [sentences(item, limit, 2).rstrip(".;") for item in items if item][:most]
+            said[place] = f"{name}: " + "; ".join(shown) + ("" if len(items) <= most else " и ещё") + "."
+        if sum(len(part) for part in said) <= LONG:
+            break
+    for number, line in enumerate(lines):  # вопросы и просьбы о подтверждении владелец обязан услышать
+        if number not in used and line.strip() and ASK.search(line):
+            said.append(sentences(plain(line), 300, 3))
+            used.add(number)
+    if len(said) == 1:  # ключевых строк нет — добавим последнюю мысль текста
+        last = next((plain(line) for line in reversed(lines) if line.strip() and not BULLET.match(line)), "")
+        tail = sentences(re.split(r"(?<=[.!?…])\s+", last)[-1], 220, 1) if last else ""
+        if tail and tail not in said[0]:
+            said.append(tail)
+    if not said:
+        return sentences(plain(raw), 260) + " " + TAIL
+    result = " ".join(part for part in said if part)
+    heard = sum(1 for number in range(len(lines)) if number in used and lines[number].strip())
+    total = sum(1 for line in lines if line.strip())
+    if heard >= total and len(result) >= 0.85 * len(plain(body)) and body == raw:
+        return raw  # сократить нечего — пусть звучит как написано
+    return result + " " + TAIL
+
+
+def spoken(text):
+    """Текст для голоса с учётом настройки."""
+    return str(text) if STATE["full"] else digest(text)
+
+
+def control(text):
+    """Команда владельца о голосе: ('muted', True/False), ('full', True/False), ('about', None) или None."""
+    clean = " ".join(NAME.sub("", str(text or "").strip()).casefold().split()).strip(" .!?,")
+    if clean in ON:
+        return "muted", True
+    if clean in OFF:
+        return "muted", False
+    if clean in FULL:
+        return "full", True
+    if clean in MAIN:
+        return "full", False
+    if clean in ABOUT:
+        return "about", None
+    return None
+
+
+def describe():
+    if STATE["muted"]:
+        return "Голос выключен: отвечаю только текстом. Вернуть — кнопка «ГОЛОС» или слово «говори»."
+    if STATE["full"]:
+        return "Голос включён, читаю вслух весь текст. Сказать только главное — «говори главное»."
+    return "Голос включён. В длинных ответах говорю главное: суть, плюсы, минусы, итог. Остальное — на экране."
+
+
+def change(kind, value):
+    with LOCK:
+        if kind in STATE:
+            STATE[kind] = bool(value)
+            if kind == "full" and value:
+                STATE["muted"] = False  # «читай всё» подразумевает, что голос нужен
+            keep()
+    return describe()
+
+
+def dress(button, quiet):
+    """Кнопка той же семьи, что остальные в нижней панели; выключенный голос — приглушённый цвет."""
+    try:
+        import jarvis_style
+
+        edge, glow = jarvis_style.MID, jarvis_style.GLOW
+    except Exception:
+        edge, glow = "#875424", "#ffbd60"
+    calm, hover = "#131920", "#222c37"
+    button.configure(text="ГОЛОС: ВЫКЛ" if quiet else "ГОЛОС: ВКЛ", bg=calm, fg="#8f8573" if quiet else "#ecd3a4", activebackground=hover,
+                     activeforeground="#ffffff", relief="flat", bd=0, highlightthickness=1, highlightbackground=edge, highlightcolor=glow,
+                     cursor="hand2", padx=12, pady=7)
+    if not getattr(button, "jarvis_brief", False):
+        button.jarvis_brief = True
+        button.bind("<Enter>", lambda event: button.configure(bg=hover, highlightbackground=glow), add="+")
+        button.bind("<Leave>", lambda event: button.configure(bg=calm, highlightbackground=edge), add="+")
+
+
+def add_button(app):
+    import tkinter as tk
+
+    row = app.button.master
+    button = tk.Button(row)
+
+    def refresh():
+        try:
+            dress(button, STATE["muted"])
+        except Exception:
+            pass
+
+    def toggle():
+        change("muted", not STATE["muted"])
+        if STATE["muted"]:
+            try:  # речь, которая звучит прямо сейчас, тоже замолкает
+                import jarvis_speech
+
+                jarvis_speech.SKIP.set()
+            except Exception:
+                pass
+        refresh()
+
+    button.configure(command=toggle)
+    refresh()
+    try:
+        button.pack(side="left", padx=(8, 0), after=app.pause_button)
+    except Exception:
+        button.pack(side="left", padx=(8, 0))
+    for label in row.winfo_children():  # подсказка справа уступает место кнопкам
+        if isinstance(label, tk.Label) and label.winfo_manager() == "pack":
+            label.pack_forget()
+            label.pack(side="right", fill="x", expand=True)
+    app.voice_button, app.voice_refresh = button, refresh
+    return button
+
+
+def install(core=None, app=None):
+    """Ставит краткую речь и кнопку «ГОЛОС». Прежние файлы не меняются — дополнения только в памяти."""
+    load()
+    try:  # все пути озвучки сходятся в jarvis_speech.Speaker.say: ответы, отчёты поручений, студия, план
+        import jarvis_speech
+
+        if not getattr(jarvis_speech.Speaker.say, "jarvis_brief", False):
+            say = jarvis_speech.Speaker.say
+
+            def brief_say(self, text, interrupted=None):
+                if STATE["muted"]:
+                    return True
+                try:
+                    text = spoken(text)
+                except Exception as error:
+                    print("Brief:", type(error).__name__)
+                return say(self, text, interrupted)
+
+            brief_say.jarvis_brief = True
+            jarvis_speech.Speaker.say = brief_say
+    except Exception as error:
+        print("Brief: озвучка —", error)
+    if core is not None and not getattr(core.speak, "jarvis_brief", False):  # запасной путь, если быстрой озвучки нет
+        voice = core.speak
+
+        def speak(text, *args, **kwargs):
+            if STATE["muted"]:
+                return True
+            if not hasattr(sys.modules.get("jarvis_speech"), "Speaker"):  # иначе текст уже сокращается в Speaker.say
+                try:
+                    text = spoken(text)
+                except Exception as error:
+                    print("Brief:", type(error).__name__)
+            return voice(text, *args, **kwargs)
+
+        speak.__dict__.update(getattr(voice, "__dict__", {}))
+        speak.jarvis_brief = True
+        core.speak = speak
+    try:  # фраза заставки «Беру управление на себя» при выключенном голосе тоже молчит
+        import jarvis_takeover
+
+        if not getattr(jarvis_takeover.Takeover.voice, "jarvis_brief", False):
+            ready = jarvis_takeover.Takeover.voice
+
+            def voice_file(self, *args, **kwargs):
+                return None if STATE["muted"] else ready(self, *args, **kwargs)
+
+            voice_file.jarvis_brief = True
+            jarvis_takeover.Takeover.voice = voice_file
+    except Exception as error:
+        print("Brief: заставка —", error)
+    if core is not None and not getattr(core.current_instructions, "jarvis_brief", False):
+        persona = core.current_instructions
+
+        def instructions():
+            return persona() + RULE
+
+        instructions.__dict__.update(persona.__dict__)
+        instructions.jarvis_brief = True
+        core.current_instructions = instructions
+    try:
+        import jarvis_auto
+
+        if MISSION not in jarvis_auto.RULES:
+            jarvis_auto.RULES += MISSION
+    except Exception as error:
+        print("Brief: поручения —", error)
+    if core is not None and not getattr(core.process_command, "jarvis_brief", False):  # слова «без голоса», «говори», «читай всё»
+        process = core.process_command
+
+        def command(text, *args, **kwargs):
+            try:
+                wish = control(text) if type(text) is str else None
+            except Exception:
+                wish = None
+            if wish is None:
+                return process(text, *args, **kwargs)
+            reply = describe() if wish[0] == "about" else change(*wish)
+            refresh = getattr(app, "voice_refresh", None)
+            if refresh:
+                try:
+                    app.ui_queue.put(refresh)
+                except Exception:
+                    pass
+            core.speak(reply)
+            return True
+
+        command.__dict__.update(getattr(process, "__dict__", {}))
+        command.jarvis_brief = True
+        core.process_command = command
+    if app is not None and not getattr(app, "voice_button", None):
+        try:
+            add_button(app)
+        except Exception as error:
+            print("Brief: кнопка —", error)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) < 2:
+        print(__doc__)
+    else:
+        source = Path(sys.argv[1]).read_text("utf-8") if Path(sys.argv[1]).is_file() else " ".join(sys.argv[1:])
+        heard = digest(source)
+        print(f"на экране {len(source)} знаков → вслух {len(heard)} знаков\n\n{heard}")

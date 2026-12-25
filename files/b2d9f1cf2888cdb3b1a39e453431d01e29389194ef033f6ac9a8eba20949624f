@@ -1,0 +1,638 @@
+"""Документы Word (.docx) и таблицы Excel (.xlsx) для поручений JARVIS — без сторонних библиотек и без установленного Office.
+
+В режиме «Поручение» (jarvis_auto.py) появляются два инструмента:
+- make_word  — документ из простого текста: «# Заголовок», «## Подзаголовок», «- пункт», «1. пункт», **жирный**, *курсив*,
+  таблица строками «| a | b |»;
+- make_excel — таблица: листы, строки, первая строка — шапка; числа распознаются сами; формулы — только простые (=SUM(B2:B9)).
+Правила те же, что у записи текстовых файлов (не ослаблять):
+- в рабочей зоне поручений файл создаётся сразу; вне зоны — после «да» владельца; запретные папки закрыты;
+- существующий файл не пропадает: прежняя версия сначала копируется в Documents\\JARVIS\\Копии документов;
+- путь проверяется правилами «мозга» (системные каталоги, файлы ключей и паролей — нельзя);
+- формулы вне короткого списка безопасных функций записываются как обычный текст (защита от формул-команд).
+Подключается из jarvis_attach.install(). Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_docs.py word "C:\\путь\\Файл.docx" "Заголовок" текст.md
+                    py -3 jarvis_docs.py excel "C:\\путь\\Файл.xlsx" таблица.csv
+"""
+import os
+import re
+import shutil
+import sys
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+HOME = Path.home()
+COPIES = HOME / "Documents" / "JARVIS" / "Копии документов"
+MAX_TEXT, MAX_SHEETS, MAX_ROWS, MAX_COLUMNS, MAX_CELL = 300_000, 20, 5000, 60, 32000
+FUNCTIONS = {"SUM", "AVERAGE", "MIN", "MAX", "COUNT", "COUNTA", "ROUND", "ABS", "PRODUCT", "IF", "SUMIF", "COUNTIF", "MEDIAN"}
+BAD = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")  # знаки, которых не может быть в XML
+
+
+def xml(text):
+    return escape(BAD.sub("", str(text)), {'"': "&quot;"})
+
+
+# ---------------------------------------------------------------------------------------------------- Word
+
+W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+DOCX_TYPES = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+              '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+              '<Default Extension="xml" ContentType="application/xml"/>'
+              '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+              '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+              '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>'
+              '</Types>')
+ROOT_RELS = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+             '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="{target}"/>'
+             '</Relationships>')
+DOCX_RELS = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+             '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+             '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>'
+             '</Relationships>')
+
+
+def style(ident, name, size, bold=False, before=0, after=160, based="Normal", color=None, default=False, extra=""):
+    return (f'<w:style w:type="paragraph" {"w:default=\"1\" " if default else ""}w:styleId="{ident}"><w:name w:val="{name}"/>'
+            + (f'<w:basedOn w:val="{based}"/><w:next w:val="Normal"/>' if not default else "") + "<w:qFormat/>"
+            + f'<w:pPr>{"<w:keepNext/>" if bold else ""}<w:spacing w:before="{before}" w:after="{after}"/>{extra}</w:pPr>'
+            + f'<w:rPr>{"<w:b/><w:bCs/>" if bold else ""}{f"<w:color w:val=\"{color}\"/>" if color else ""}'
+            + f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/></w:rPr></w:style>')
+
+
+STYLES = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + f"<w:styles {W}>"
+          '<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Calibri" w:cs="Calibri"/>'
+          '<w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="ru-RU" w:eastAsia="ru-RU" w:bidi="ar-SA"/></w:rPr></w:rPrDefault>'
+          '<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>'
+          + style("Normal", "Normal", 22, default=True)
+          + style("Title", "Title", 52, bold=True, after=240, color="1F2A44")
+          + style("Heading1", "heading 1", 34, bold=True, before=320, after=120, color="1F2A44", extra='<w:outlineLvl w:val="0"/>')
+          + style("Heading2", "heading 2", 28, bold=True, before=240, after=100, color="2E4374", extra='<w:outlineLvl w:val="1"/>')
+          + style("Heading3", "heading 3", 24, bold=True, before=200, after=80, color="2E4374", extra='<w:outlineLvl w:val="2"/>')
+          + style("ListParagraph", "List Paragraph", 22, after=60, extra='<w:ind w:left="720"/><w:contextualSpacing/>')
+          + '<w:style w:type="table" w:default="1" w:styleId="TableNormal"><w:name w:val="Normal Table"/><w:uiPriority w:val="99"/>'
+          '<w:semiHidden/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/>'
+          '<w:left w:w="108" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>'
+          "</w:styles>")
+
+
+def runs(text, bold=False):
+    """Строка с **жирным** и *курсивом* → прогоны Word."""
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    result = []
+    for piece in re.split(r"(\*\*[^*]+\*\*|__[^_]+__|(?<![\w*])\*[^*\s][^*]*\*(?![\w*]))", text):
+        if not piece:
+            continue
+        strong = italic = False
+        if (piece.startswith("**") and piece.endswith("**") or piece.startswith("__") and piece.endswith("__")) and len(piece) > 4:
+            piece, strong = piece[2:-2], True
+        elif piece.startswith("*") and piece.endswith("*") and len(piece) > 2:
+            piece, italic = piece[1:-1], True
+        marks = ("<w:b/><w:bCs/>" if bold or strong else "") + ("<w:i/><w:iCs/>" if italic else "")
+        result.append(f'<w:r>{f"<w:rPr>{marks}</w:rPr>" if marks else ""}<w:t xml:space="preserve">{xml(piece)}</w:t></w:r>')
+    return "".join(result)
+
+
+def paragraph(text, look="", numbering="", bold=False):
+    properties = (f'<w:pStyle w:val="{look}"/>' if look else "") + numbering
+    return f'<w:p>{f"<w:pPr>{properties}</w:pPr>" if properties else ""}{runs(text, bold)}</w:p>'
+
+
+def table(rows):
+    width = max(len(row) for row in rows)
+    share = 9000 // width
+    border = "".join(f'<w:{side} w:val="single" w:sz="4" w:space="0" w:color="8A8A8A"/>' for side in ("top", "left", "bottom", "right", "insideH", "insideV"))
+    parts = [f'<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders>{border}</w:tblBorders>'
+             '<w:tblCellMar><w:top w:w="60" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/>'
+             f'<w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>{f"<w:gridCol w:w=\"{share}\"/>" * width}</w:tblGrid>']
+    for index, row in enumerate(rows):
+        cells = "".join(f'<w:tc><w:tcPr><w:tcW w:w="{share}" w:type="dxa"/>'
+                        + ('<w:shd w:val="clear" w:color="auto" w:fill="E8ECF4"/>' if index == 0 else "")
+                        + f'</w:tcPr><w:p><w:pPr><w:spacing w:after="0"/></w:pPr>{runs(cell, bold=index == 0)}</w:p></w:tc>'
+                        for cell in row + [""] * (width - len(row)))
+        parts.append(f'<w:tr>{"<w:trPr><w:tblHeader/></w:trPr>" if index == 0 else ""}{cells}</w:tr>')
+    return "".join(parts) + '</w:tbl><w:p><w:pPr><w:spacing w:after="0"/></w:pPr></w:p>'
+
+
+def word_parts(title, content):
+    """Текст в простой разметке → (document.xml, numbering.xml, число абзацев, число таблиц)."""
+    body, numbered, tables, count = [], 0, 0, 0
+    if str(title).strip():
+        body.append(paragraph(str(title).strip(), "Title"))
+        count += 1
+    lines = str(content).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    index, in_numbers = 0, False
+    while index < len(lines):
+        line = lines[index].rstrip()
+        stripped = line.strip()
+        index += 1
+        if stripped.startswith("|") and stripped.count("|") >= 2:  # таблица: подряд идущие строки с «|»
+            block = [stripped]
+            while index < len(lines) and lines[index].strip().startswith("|"):
+                block.append(lines[index].strip())
+                index += 1
+            rows = [[cell.strip() for cell in row.strip("|").split("|")] for row in block
+                    if not re.fullmatch(r"\|?[\s:|\-–—]+\|?", row)]
+            if rows:
+                body.append(table([row[:20] for row in rows]))
+                tables += 1
+            in_numbers = False
+            continue
+        number = re.match(r"^\s*\d{1,3}[.)]\s+(.*)$", line)
+        if number:
+            if not in_numbers:
+                numbered += 1  # каждый новый нумерованный список начинается с единицы
+            in_numbers = True
+            body.append(paragraph(number[1], "ListParagraph", f'<w:numPr><w:ilvl w:val="0"/><w:numId w:val="{numbered + 1}"/></w:numPr>'))
+            count += 1
+            continue
+        if not stripped:
+            continue
+        in_numbers = False
+        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        bullet = re.match(r"^[-*•–]\s+(.*)$", stripped)
+        if re.fullmatch(r"[-*_=]{3,}", stripped):
+            continue
+        if heading:
+            body.append(paragraph(heading[2].strip("# "), f"Heading{min(len(heading[1]), 3)}"))
+        elif bullet:
+            body.append(paragraph(bullet[1], "ListParagraph", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'))
+        else:
+            body.append(paragraph(stripped))
+        count += 1
+    if not body:
+        raise ValueError("Документ пуст: нет ни заголовка, ни текста.")
+    document = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + f"<w:document {W}><w:body>" + "".join(body)
+                + '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1418" '
+                'w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>')
+    level = lambda kind, text: (f'<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{kind}"/><w:lvlText w:val="{text}"/>'
+                                '<w:lvlJc w:val="left"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl>')
+    numbering = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + f"<w:numbering {W}>"
+                 + f'<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="hybridMultilevel"/>{level("bullet", "•")}</w:abstractNum>'
+                 + f'<w:abstractNum w:abstractNumId="1"><w:multiLevelType w:val="hybridMultilevel"/>{level("decimal", "%1.")}</w:abstractNum>'
+                 + '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'
+                 + "".join(f'<w:num w:numId="{n + 1}"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/>'
+                           '</w:lvlOverride></w:num>' for n in range(1, numbered + 1))
+                 + "</w:numbering>")
+    return document, numbering, count, tables
+
+
+def write_word(path, title, content):
+    if len(str(content)) > MAX_TEXT:
+        raise ValueError(f"Текст слишком длинный для одного документа (больше {MAX_TEXT} знаков).")
+    document, numbering, count, tables = word_parts(title, content)
+    pack(path, {"[Content_Types].xml": DOCX_TYPES, "_rels/.rels": ROOT_RELS.format(target="word/document.xml"),
+                "word/document.xml": document, "word/styles.xml": STYLES, "word/numbering.xml": numbering,
+                "word/_rels/document.xml.rels": DOCX_RELS})
+    return {"paragraphs": count, "tables": tables}
+
+
+# ---------------------------------------------------------------------------------------------------- Excel
+
+S = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+XLSX_STYLES = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + f"<styleSheet {S}>"
+               '<fonts count="2"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font>'
+               '<font><b/><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts>'
+               '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
+               '<fill><patternFill patternType="solid"><fgColor rgb="FFE8ECF4"/><bgColor indexed="64"/></patternFill></fill></fills>'
+               '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border>'
+               '<border><left/><right/><top/><bottom style="thin"><color rgb="FF8A8A8A"/></bottom><diagonal/></border></borders>'
+               '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+               '<cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+               '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">'
+               '<alignment vertical="center" wrapText="1"/></xf>'
+               '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>'
+               '</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>')
+
+
+def column(index):
+    name = ""
+    while index >= 0:
+        name = chr(65 + index % 26) + name
+        index = index // 26 - 1
+    return name
+
+
+def formula(text):
+    """Формула, если она простая и безопасная; иначе None — тогда значение пишется обычным текстом."""
+    body = text[1:].strip()
+    if not body or len(body) > 400 or body.count('"') % 2:
+        return None
+    pieces = re.split(r'("[^"]*")', body)          # текст в кавычках безвреден — правила применяются к остальному
+    bare = "".join(piece for piece in pieces if not piece.startswith('"'))
+    if not re.fullmatch(r"[A-Za-z0-9+\-*/^().,:;$<>=%&\s]*", bare):
+        return None
+    if any(name.upper() not in FUNCTIONS for name in re.findall(r"([A-Za-z_][A-Za-z0-9_.]*)\s*\(", bare)):
+        return None
+    if re.search(r"[A-Za-z_]{2,}(?![A-Za-z0-9_]*\s*\()", re.sub(r"\$?[A-Za-z]{1,3}\$?\d{1,7}", "", bare)):
+        return None  # имена без скобок (ссылки на другие книги, DDE и прочее) не пропускаем
+    return "".join(piece if piece.startswith('"') else piece.replace(";", ",") for piece in pieces)
+
+
+def number(text):
+    """Число, если строка выглядит как число (и не как код или телефон); иначе None."""
+    value = text.strip().replace("\u00a0", "").replace(" ", "")
+    if not re.fullmatch(r"-?(?:0|[1-9]\d{0,14})(?:[.,]\d{1,10})?", value):
+        return None
+    return value.replace(",", ".")
+
+
+def compute(cells):
+    """Считает простые формулы листа, чтобы в файле сразу лежали готовые значения (их показывают просмотрщики без пересчёта).
+    cells: {(строка, столбец): ("n", число) | ("f", формула) | ("s", текст)} → {(строка, столбец): число}. Что не посчиталось — пропускается."""
+    import math
+
+    done, active = {}, set()
+    token = re.compile(r"\s*(?:(\d+(?:\.\d+)?)|(\$?[A-Za-z]{1,3}\$?\d{1,7})|([A-Za-z]+)|(.))")
+
+    def key(ref):
+        letters, digits = re.fullmatch(r"\$?([A-Za-z]{1,3})\$?(\d+)", ref).groups()
+        col = 0
+        for letter in letters.upper():
+            col = col * 26 + ord(letter) - 64
+        return int(digits) - 1, col - 1
+
+    def cell(position, strict=True):
+        kind, content = cells.get(position, ("n", 0.0) if strict else ("s", ""))
+        if kind == "n":
+            return content
+        if kind == "s":
+            if strict:
+                raise ValueError("текст в расчёте")
+            return None
+        if position not in done:
+            if position in active:
+                raise ValueError("формулы ссылаются друг на друга по кругу")
+            active.add(position)
+            try:
+                done[position] = evaluate(content)
+            finally:
+                active.discard(position)
+        if done[position] is None:
+            raise ValueError("зависит от непосчитанной ячейки")
+        return done[position]
+
+    def evaluate(text):
+        tokens = [match.groups() for match in token.finditer(text) if match.group(0).strip()]
+        spot = [0]
+
+        def peek():
+            return tokens[spot[0]] if spot[0] < len(tokens) else (None, None, None, None)
+
+        def take(sign=None):
+            item = peek()
+            if sign is not None and item[3] != sign:
+                raise ValueError("непонятная формула")
+            spot[0] += 1
+            return item
+
+        def expression():
+            value = term()
+            while peek()[3] in ("+", "-"):
+                value = value + term() if take()[3] == "+" else value - term()
+            return value
+
+        def term():
+            value = power()
+            while peek()[3] in ("*", "/"):
+                value = value * power() if take()[3] == "*" else value / power()
+            return value
+
+        def power():
+            value = unary()
+            while peek()[3] == "^":
+                take()
+                value = value ** unary()
+            return value
+
+        def unary():
+            if peek()[3] in ("-", "+"):
+                return -unary() if take()[3] == "-" else unary()
+            value = primary()
+            if peek()[3] == "%":
+                take()
+                value /= 100
+            return value
+
+        def argument():
+            first = peek()
+            following = tokens[spot[0] + 1] if spot[0] + 1 < len(tokens) else (None,) * 4
+            if first[1] and following[3] == ":":  # диапазон A1:B9
+                take(), take()
+                (r1, c1), (r2, c2) = key(first[1]), key(take()[1] or "?")
+                return [cell((r, c), strict=False) for r in range(min(r1, r2), max(r1, r2) + 1) for c in range(min(c1, c2), max(c1, c2) + 1)]
+            return [expression()]
+
+        def primary():
+            number_, ref, name, sign = take()
+            if number_:
+                return float(number_)
+            if ref:
+                return cell(key(ref))
+            if sign == "(":
+                value = expression()
+                take(")")
+                return value
+            if not name:
+                raise ValueError("непонятная формула")
+            take("(")
+            groups = [argument()]
+            while peek()[3] == ",":
+                take()
+                groups.append(argument())
+            take(")")
+            numbers = [value for group in groups for value in group if value is not None]
+            name = name.upper()
+            if name == "SUM":
+                return math.fsum(numbers)
+            if name == "COUNT":
+                return float(len(numbers))
+            if name == "PRODUCT":
+                return math.prod(numbers) if numbers else 0.0
+            if name in ("AVERAGE", "MIN", "MAX") and numbers:
+                return math.fsum(numbers) / len(numbers) if name == "AVERAGE" else (min(numbers) if name == "MIN" else max(numbers))
+            if name == "ABS" and len(numbers) == 1:
+                return abs(numbers[0])
+            if name == "ROUND" and len(groups) == 2 and len(numbers) == 2:
+                scale = 10 ** int(numbers[1])
+                return math.floor(abs(numbers[0]) * scale + 0.5) / scale * (1 if numbers[0] >= 0 else -1)
+            raise ValueError("эта функция считается только в Excel")
+
+        try:
+            value = expression()
+            if spot[0] != len(tokens) or not math.isfinite(value):
+                return None
+            return round(value, 10)
+        except (ValueError, ZeroDivisionError, OverflowError, TypeError, AttributeError, IndexError, RecursionError):
+            return None
+
+    for position, (kind, content) in cells.items():
+        if kind == "f" and position not in done:
+            try:
+                cell(position)
+            except (ValueError, RecursionError):
+                done.setdefault(position, None)
+    return {position: value for position, value in done.items() if value is not None}
+
+
+def sheet_name(name, used):
+    clean = re.sub(r"[\[\]:*?/\\]", " ", BAD.sub("", str(name))).strip().strip("'")[:31] or "Лист"
+    base, attempt = clean, 2
+    while clean.casefold() in used:
+        clean = f"{base[:28]} {attempt}"
+        attempt += 1
+    used.add(clean.casefold())
+    return clean
+
+
+def write_excel(path, sheets, header=True):
+    if not sheets:
+        raise ValueError("Нужен хотя бы один лист.")
+    if len(sheets) > MAX_SHEETS:
+        raise ValueError(f"Слишком много листов (больше {MAX_SHEETS}).")
+    strings, order, used, books, summary = {}, [], set(), [], []
+
+    def shared(text):
+        if text not in strings:
+            strings[text] = len(order)
+            order.append(text)
+        return strings[text]
+
+    for position, sheet in enumerate(sheets, 1):
+        rows = [[("" if cell is None else str(cell)) for cell in row] for row in (sheet.get("rows") or [])]
+        if len(rows) > MAX_ROWS or any(len(row) > MAX_COLUMNS for row in rows):
+            raise ValueError(f"Лист слишком большой: не больше {MAX_ROWS} строк и {MAX_COLUMNS} столбцов.")
+        name = sheet_name(sheet.get("name") or f"Лист{position}", used)
+        width = max((len(row) for row in rows), default=0)
+        widths, lines, grid, looks = [8.0] * width, [], {}, {}
+        for r, row in enumerate(rows):
+            for c, text in enumerate(row):
+                text = BAD.sub("", text)[:MAX_CELL]
+                if not text.strip():
+                    continue
+                looks[r, c] = 1 if header and r == 0 else (2 if "\n" in text or len(text) > 60 else 0)
+                longest = max(len(part) for part in text.split("\n"))
+                widths[c] = max(widths[c], min(60.0, longest * 1.15 + 2))
+                safe = formula(text) if text.startswith("=") and not (header and r == 0) else None
+                value = None if safe or (header and r == 0) else number(text)
+                grid[r, c] = ("f", safe) if safe else (("n", float(value)) if value is not None else ("s", text))
+        ready = compute(grid)  # готовые значения формул — для программ, которые сами не пересчитывают
+        for r in range(len(rows)):
+            cells = []
+            for c in range(width):
+                if (r, c) not in grid:
+                    continue
+                kind, content = grid[r, c]
+                ref, tag = f"{column(c)}{r + 1}", f' s="{looks[r, c]}"' if looks[r, c] else ""
+                if kind == "f":
+                    cached = f"<v>{ready[r, c]:.15g}</v>" if (r, c) in ready else ""
+                    cells.append(f'<c r="{ref}"{tag}><f>{xml(content)}</f>{cached}</c>')
+                elif kind == "n":
+                    cells.append(f'<c r="{ref}"{tag}><v>{content:.15g}</v></c>')
+                else:
+                    cells.append(f'<c r="{ref}"{tag} t="s"><v>{shared(content)}</v></c>')
+            if cells:
+                lines.append(f'<row r="{r + 1}">{"".join(cells)}</row>')
+        formulas = [position for position, (kind, _) in grid.items() if kind == "f"]
+        freeze = ('<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+                  '</sheetView></sheetViews>') if header and len(rows) > 1 else '<sheetViews><sheetView workbookViewId="0"/></sheetViews>'
+        columns = "<cols>" + "".join(f'<col min="{i + 1}" max="{i + 1}" width="{w:.1f}" customWidth="1"/>' for i, w in enumerate(widths)) + "</cols>" if width else ""
+        area = f"A1:{column(max(width, 1) - 1)}{max(len(rows), 1)}"
+        filter_ = f'<autoFilter ref="{area}"/>' if header and len(rows) > 1 and width else ""
+        books.append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + f'<worksheet {S}><dimension ref="{area}"/>{freeze}'
+                     f'<sheetFormatPr defaultRowHeight="15"/>{columns}<sheetData>{"".join(lines)}</sheetData>{filter_}</worksheet>')
+        summary.append({"name": name, "rows": len(rows), "columns": width, "formulas": len(formulas),
+                        "formula_results": {f"{column(c)}{r + 1}": (f"{ready[r, c]:.15g}" if (r, c) in ready else "посчитает Excel при открытии")
+                                            for r, c in sorted(formulas)[:40]}})
+    count = len(books)
+    types = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+             '<Default Extension="xml" ContentType="application/xml"/>'
+             '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+             + "".join(f'<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                       for n in range(1, count + 1))
+             + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+             '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>')
+    relation = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    workbook = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + f'<workbook {S} xmlns:r="{relation}"><sheets>'
+                + "".join(f'<sheet name="{xml(item["name"])}" sheetId="{n}" r:id="rId{n}"/>' for n, item in enumerate(summary, 1))
+                + '</sheets><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>')
+    links = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+             + "".join(f'<Relationship Id="rId{n}" Type="{relation}/worksheet" Target="worksheets/sheet{n}.xml"/>' for n in range(1, count + 1))
+             + f'<Relationship Id="rId{count + 1}" Type="{relation}/styles" Target="styles.xml"/>'
+             f'<Relationship Id="rId{count + 2}" Type="{relation}/sharedStrings" Target="sharedStrings.xml"/></Relationships>')
+    table_ = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + f'<sst {S} count="{len(order)}" uniqueCount="{len(order)}">'
+              + "".join(f'<si><t xml:space="preserve">{xml(text)}</t></si>' for text in order) + "</sst>")
+    files = {"[Content_Types].xml": types, "_rels/.rels": ROOT_RELS.format(target="xl/workbook.xml"), "xl/workbook.xml": workbook,
+             "xl/_rels/workbook.xml.rels": links, "xl/styles.xml": XLSX_STYLES, "xl/sharedStrings.xml": table_}
+    files.update({f"xl/worksheets/sheet{n}.xml": book for n, book in enumerate(books, 1)})
+    pack(path, files)
+    return {"sheets": summary}
+
+
+# ---------------------------------------------------------------------------------------------------- запись
+
+def pack(path, files):
+    """Собирает архив документа рядом с целью и только потом ставит его на место — недописанного файла не остаётся."""
+    from xml.dom import minidom
+
+    for name, text in files.items():
+        if name.endswith((".xml", ".rels")):
+            minidom.parseString(text.encode("utf-8"))  # каждая часть должна быть правильным XML — иначе файл не создаётся
+    path = Path(path)
+    draft = path.with_name(f"~{path.stem}.{os.getpid()}.tmp")
+    try:
+        with zipfile.ZipFile(draft, "w", zipfile.ZIP_DEFLATED) as box:
+            for name, text in files.items():
+                box.writestr(zipfile.ZipInfo(name, date_time=datetime.now().timetuple()[:6]), text.encode("utf-8"), zipfile.ZIP_DEFLATED)
+        os.replace(draft, path)
+    finally:
+        if draft.exists():
+            draft.unlink()
+
+
+def target(value, suffix, results):
+    """Куда писать: абсолютный путь или имя файла (тогда — в папку результатов поручений); расширение ставится нужное."""
+    import jarvis_extended
+
+    text = str(value).strip().strip('"')
+    if not text:
+        raise ValueError("Не указано имя файла.")
+    path = Path(text)
+    if not path.is_absolute():
+        if len(path.parts) > 3 or ".." in path.parts:
+            raise ValueError("Укажите полный путь или просто имя файла.")
+        path = Path(results) / path
+    if path.suffix.lower() != suffix:
+        path = path.with_name(path.name + suffix) if path.suffix.lower() not in {".doc", ".docx", ".xls", ".xlsx", ".txt", ".md", ".csv"} else path.with_suffix(suffix)
+    if re.search(r'[<>:"|?*]', path.name) or path.stem.strip(". ").upper() in {"CON", "PRN", "AUX", "NUL", "COM1", "LPT1"} or len(str(path)) > 240:
+        raise ValueError("В имени файла есть недопустимые знаки или путь слишком длинный.")
+    return jarvis_extended.local_path(str(path))  # те же запреты, что у «мозга»: системные каталоги, ключи и пароли
+
+
+def keep_old(path):
+    """Прежняя версия файла не пропадает: копия в Documents\\JARVIS\\Копии документов."""
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError("По этому пути уже есть папка.")
+    COPIES.mkdir(parents=True, exist_ok=True)
+    copy = COPIES / f"{path.stem} {datetime.now():%Y-%m-%d %H-%M-%S}{path.suffix}"
+    shutil.copy2(path, copy)
+    return copy
+
+
+def check(path):
+    """Перечитывает готовый файл: это правильный архив и текст из него достаётся."""
+    import jarvis_attach
+
+    with zipfile.ZipFile(path) as box:
+        broken = box.testzip()
+    if broken:
+        raise ValueError(f"Файл записан с ошибкой: {broken}")
+    return jarvis_attach.office_text(Path(path))
+
+
+# ---------------------------------------------------------------------------------------------------- поручения
+
+LABELS = {"make_word": "пишу документ Word", "make_excel": "составляю таблицу Excel"}
+RULE = ("\nДокумент Word (.docx) создавай инструментом make_word, таблицу Excel (.xlsx) — make_excel: это настоящие файлы Office. "
+        "Старые .doc и .xls, PDF и PowerPoint создавать нечем — скажи об этом в отчёте, если просили именно их.\n")
+
+
+def tools(schema, text, strings):
+    rows = {"type": "array", "items": strings}
+    sheet = {"type": "object", "additionalProperties": False, "required": ["name", "rows"], "properties": {"name": text, "rows": rows}}
+    return [
+        schema("make_word", "Создать документ Word (.docx). content — простой текст: «# Заголовок», «## Подзаголовок», «- пункт», "
+               "«1. пункт», **жирный**, *курсив*, таблица строками «| a | b |». title — крупный заголовок сверху (можно пустой); в content его не повторяй. "
+               "Названия разделов обязательно начинай с «## », иначе они останутся обычным текстом. "
+               "path — полный путь или просто имя файла (тогда файл ляжет в папку результатов).", {"path": text, "title": text, "content": text}),
+        schema("make_excel", "Создать таблицу Excel (.xlsx). sheets — листы; rows — строки, каждая строка — список ячеек-строк. "
+               "Числа пиши цифрами («1250.5»), они станут числами. Формулы — только простые, по-английски: «=SUM(B2:B9)», "
+               "«=B2*C2», «=AVERAGE(C2:C9)». header=true — первая строка каждого листа это шапка (жирная, закреплена, с фильтром). "
+               "path — полный путь или просто имя файла.", {"path": text, "sheets": {"type": "array", "items": sheet}, "header": {"type": "boolean"}}),
+    ]
+
+
+def make(pilot, name, args):
+    """Инструмент поручения: проверить путь и разрешение, сохранить прежнюю версию, записать файл, перечитать его."""
+    import jarvis_auto
+
+    suffix = ".docx" if name == "make_word" else ".xlsx"
+    try:
+        path = target(args.get("path", ""), suffix, jarvis_auto.RESULTS)
+    except ValueError as error:
+        return {"error": str(error)}
+    blocked = pilot.refused({"path": str(path)})
+    if blocked:
+        return {"error": blocked}
+    if not jarvis_auto.inside(path, jarvis_auto.ZONE):
+        if not path.parent.is_dir():
+            return {"error": f"Папки {path.parent} нет. Вне рабочей зоны папки не создаются — выбери существующую папку или рабочую зону."}
+        answer = re.sub(r"^\W+", "", pilot.ask(f"Сэр, можно записать файл вне рабочей папки: {path}? Ответьте «да» или «нет».") or "")
+        if not jarvis_auto.YES.match(answer):
+            return {"declined": "Владелец не разрешил писать сюда. Не повторяй: сохрани файл в рабочей зоне или заверши поручение с отчётом."}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        copy = keep_old(path)
+        if name == "make_word":
+            result = write_word(path, args.get("title", ""), args.get("content", ""))
+        else:
+            result = write_excel(path, args.get("sheets") or [], bool(args.get("header", True)))
+        text = check(path)
+    except PermissionError:
+        return {"error": f"Файл {path} сейчас открыт в другой программе или защищён от записи. Выбери другое имя."}
+    except (ValueError, OSError) as error:
+        return {"error": f"{type(error).__name__}: {str(error)[:300]}"}
+    result.update({"file": str(path), "size_bytes": path.stat().st_size, "readback_start": text[:600],
+                   "verification": "Файл перечитан, текст на месте." + (" Формулы записаны формулами; их значения — в formula_results." if name == "make_excel" else "")})
+    if copy:
+        result["previous_version_saved"] = str(copy)
+    return result
+
+
+def install():
+    """Добавляет инструменты в режим «Поручение». Файл jarvis_auto.py не меняется — дополнения только в памяти."""
+    import jarvis_auto
+
+    if getattr(jarvis_auto.Autopilot.tool, "jarvis_docs", False):
+        return
+    jarvis_auto.OWN_TOOLS.extend(tools(jarvis_auto.schema, jarvis_auto.TEXT, jarvis_auto.LIST))
+    jarvis_auto.ACTING.update(LABELS)
+    jarvis_auto.LABELS.update(LABELS)
+    jarvis_auto.RULES += RULE
+    original = jarvis_auto.Autopilot.tool
+
+    def tool(self, name, args):
+        if name not in LABELS:
+            return original(self, name, args)
+        blocked = self.refused(args)
+        if blocked:
+            return {"error": blocked}, None
+        self.engage()
+        return make(self, name, args), None
+
+    tool.jarvis_docs = True
+    jarvis_auto.Autopilot.tool = tool
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    for extra in (Path(__file__).resolve().parent,):
+        sys.path.insert(0, str(extra))
+    if sys.argv[1:2] == ["word"] and len(sys.argv) == 5:
+        print(write_word(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]).read_text("utf-8-sig")), "→", sys.argv[2])
+    elif sys.argv[1:2] == ["excel"] and len(sys.argv) == 4:
+        import csv
+
+        with open(sys.argv[3], encoding="utf-8-sig", newline="") as source:
+            sample = source.read(4000)
+            source.seek(0)
+            rows = list(csv.reader(source, delimiter=";" if sample.count(";") > sample.count(",") else ","))
+        print(write_excel(Path(sys.argv[2]), [{"name": Path(sys.argv[3]).stem, "rows": rows}]), "→", sys.argv[2])
+    else:
+        print(__doc__)

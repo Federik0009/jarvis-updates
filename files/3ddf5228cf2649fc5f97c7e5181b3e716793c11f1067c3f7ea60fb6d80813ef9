@@ -1,0 +1,120 @@
+"""Local Windows accessibility adapter; no shell, screenshots or password fields."""
+import ctypes
+from ctypes import wintypes
+import json
+from pathlib import Path
+import sys
+import time
+
+BLOCKED = ('windows powershell', 'command prompt', 'windows terminal',
+           'безопасность windows', 'windows security', 'user account control',
+           'контроль учетных записей', 'keepass', 'bitwarden', '1password')
+
+def automation():
+    import comtypes
+    import comtypes.client
+    comtypes.CoInitialize()
+    cache = Path.home() / "Documents" / "JARVIS" / "Данные" / 'uia-cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    comtypes.client.gen_dir = str(cache)
+    api = comtypes.client.GetModule('UIAutomationCore.dll')
+    return comtypes.client.CreateObject(api.CUIAutomation, interface=api.IUIAutomation), api
+
+def main(request):
+    ui, api = automation()
+    condition = ui.CreateTrueCondition()
+    if request['action'] == 'windows':
+        elements = ui.GetRootElement().FindAll(2, condition)
+        result = []
+        for i in range(min(elements.Length, 150)):
+            el = elements.GetElement(i)
+            try:
+                title = el.CurrentName or ''
+                if el.CurrentNativeWindowHandle and title and not el.CurrentIsOffscreen:
+                    result.append({'window': el.CurrentNativeWindowHandle, 'title': title[:200],
+                                   'available': not any(x in title.casefold() for x in BLOCKED)})
+            except Exception:
+                continue
+        return {'windows': result}
+    handle = int(request['window'])
+    root = ui.ElementFromHandle(handle)
+    title = root.CurrentName or ''
+    if not title or any(x in title.casefold() for x in BLOCKED):
+        raise ValueError('Это окно требует ручного управления.')
+    if request.get('title') and title != request['title']:
+        raise ValueError('Окно изменилось. Сначала прочитайте его заново.')
+    if request['action'] in ('focus', 'minimize'):
+        user = ctypes.WinDLL('user32', use_last_error=True)
+        user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user.ShowWindow(handle, 6 if request['action'] == 'minimize' else 9)
+        if request['action'] == 'focus' and not user.SetForegroundWindow(handle):
+            raise ValueError('Windows не разрешила переключение. Выберите окно вручную.')
+        return {'action': request['action'], 'title': title}
+    walker = ui.ControlViewWalker
+    stack = [root]
+    results = []
+    deadline = time.monotonic() + 6
+    count = 0
+    while stack and count < 800 and time.monotonic() < deadline:
+        el = stack.pop(); count += 1
+        try:
+            # Skip password controls and their entire subtree.
+            if el.CurrentIsPassword:
+                continue
+            runtime = list(el.GetRuntimeId())
+            name = (el.CurrentName or '')[:500]
+            role = int(el.CurrentControlType)
+            if request['action'] == 'inspect':
+                if not el.CurrentIsOffscreen and (name or role == 50004):
+                    results.append({'element': runtime, 'name': name, 'role': role,
+                                    'enabled': bool(el.CurrentIsEnabled)})
+                    if len(results) >= 250:
+                        break
+            elif runtime == request['element']:
+                if name != request['name'] or role != request['role']:
+                    raise ValueError('Элемент изменился. Прочитайте окно заново.')
+                if el.CurrentIsOffscreen or not el.CurrentIsEnabled:
+                    raise ValueError('Элемент скрыт или недоступен.')
+                if request['action'] == 'set_text':
+                    pattern = el.GetCurrentPattern(10002).QueryInterface(api.IUIAutomationValuePattern)
+                    if pattern.CurrentIsReadOnly:
+                        raise ValueError('Поле доступно только для чтения.')
+                    pattern.SetValue(request['text'])
+                    return {'done': True, 'action': 'set_text', 'target': name,
+                            'verified': pattern.CurrentValue == request['text']}
+                if request['action'] == 'invoke':
+                    for number, interface, method in (
+                        (10000, api.IUIAutomationInvokePattern, 'Invoke'),
+                        (10010, api.IUIAutomationSelectionItemPattern, 'Select'),
+                        (10005, api.IUIAutomationExpandCollapsePattern, 'Expand')):
+                        try:
+                            pattern = el.GetCurrentPattern(number).QueryInterface(interface)
+                        except Exception:
+                            continue
+                        getattr(pattern, method)()
+                        return {'requested': True, 'target': name,
+                                'verification': 'Прочитайте окно заново: вызов не доказывает завершение действия.'}
+                    raise ValueError('Этот элемент не поддерживает управление через доступность Windows.')
+            child = walker.GetFirstChildElement(el)
+            children = []
+            while child and len(children) < 300:
+                children.append(child)
+                child = walker.GetNextSiblingElement(child)
+            stack.extend(reversed(children))
+        except (ValueError,):
+            raise
+        except Exception:
+            continue
+    if request['action'] == 'inspect':
+        return {'window': handle, 'title': title, 'elements': results,
+                'limits': 'До 250 видимых элементов. Содержимое картинок и защищённых полей не читается.'}
+    raise ValueError('Элемент больше не найден. Прочитайте окно заново.')
+
+if __name__ == '__main__':
+    try:
+        request = json.loads(sys.stdin.buffer.read().decode('utf-8'))
+        result = main(request)
+    except Exception as error:
+        result = {'error': str(error)[:400], 'type': type(error).__name__}
+    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode('utf-8'))

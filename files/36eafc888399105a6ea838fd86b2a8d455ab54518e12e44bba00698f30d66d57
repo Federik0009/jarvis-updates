@@ -1,0 +1,324 @@
+"""Быстрая озвучка JARVIS: вслух звучит ВСЁ, что он пишет, тем же голосом, и звук начинается почти сразу.
+
+Раньше длинный текст уходил в Fish Audio одним куском (ждать до 15 секунд, риск запасного голоса), а в разборе файлов,
+студии и поручениях вслух шла только первая строка. Теперь текст режется на части: короткая первая фраза синтезируется
+за секунду и сразу звучит, а следующие части готовятся, пока играет предыдущая.
+- Голос тот же: используются те же функции JARVIS (_fish_wav + _voice_fx) — сам jarvis.py не меняется.
+- Речь можно оборвать клавишей Esc в окне JARVIS; фоновые сообщения (студия, поручение) замолкают и от нового сообщения.
+- План поручения тоже звучит вслух (раньше только писался).
+- Если Fish Audio не ответил на первую же фразу — работает прежняя озвучка JARVIS как раньше (с её запасным голосом и журналом).
+- Ссылки и длинные пути к файлам вслух заменяются коротким названием; на экране текст остаётся полным.
+Подключается первой строкой jarvis_attach.install(). Отключить: переименовать этот файл — всё вернётся к прежней озвучке.
+Проверка без окна:  py -3 jarvis_speech.py "текст"   (добавить --silent — только замер, без звука)
+"""
+import io
+import os
+import queue
+import re
+import sys
+import tempfile
+import threading
+import time
+import wave
+from datetime import datetime
+from pathlib import Path
+
+FIRST, SECOND, CHUNK = 80, 110, 220  # длина первой, второй и следующих частей (символов): начало короткое — звук сразу
+RETRIES, WORKERS = 3, 2              # попытки на часть; сколько частей синтезируется одновременно
+LOCK = threading.RLock()             # одновременно звучит только одна речь
+SKIP = threading.Event()             # Esc в окне JARVIS: замолчать сейчас
+LOG = Path.home() / "Documents" / "JARVIS" / "voice.log"
+TIMES = Path.home() / "Documents" / "JARVIS" / "speech.log"  # замеры: когда начался звук и чем кончилось (без текста ответов)
+
+
+def clean(text):
+    """Текст для голоса: без разметки, ссылок и длинных путей. На экране текст остаётся как был."""
+    text = str(text).replace("\r", "")
+    text = re.sub(r"https?://\S+", " ссылка ", text)
+
+    def name(match):  # C:\папка\ещё папка\Файл.md → Файл.md
+        path = match[0]
+        cut = re.match(r"^(.*?\.[A-Za-zА-Яа-я0-9]{1,5})(?=[\s,;:.)»\"]|$)", path)
+        rest = ""
+        if cut:
+            path, rest = cut[1], match[0][len(cut[1]):]
+        else:
+            stop = re.search(r"[,;]| — | - ", path)
+            if stop:
+                path, rest = path[:stop.start()], match[0][stop.start():]
+        return path.rstrip("\\ ").rsplit("\\", 1)[-1] + rest
+
+    text = re.sub(r"[A-Za-z]:\\[^\n\"«»<>|*?]+", name, text)
+    text = re.sub(r"[*_`#]+", "", text)
+    text = re.sub(r"(?m)^\s*[-•–]\s+", "", text)
+    text = text.replace("→", " — ").replace(" · ", ", ").replace("№", "номер ")
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
+def pieces(text):
+    """Части для синтеза: короткая первая фраза (быстрый старт), дальше — по нескольку предложений."""
+    sentences = []
+    for line in clean(text).split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        if line[-1] not in ".!?…:;":
+            line += "."
+        sentences.extend(part for part in re.split(r"(?<=[.!?…])\s+", line) if part.strip())
+
+    def cut(sentence, limit):  # слишком длинное предложение делится по запятым, потом по пробелам
+        parts = []
+        while len(sentence) > limit:
+            spot = max(sentence.rfind(mark, 0, limit) for mark in (", ", "; ", " — ", ": "))
+            spot = spot + 1 if spot > limit // 3 else sentence.rfind(" ", 0, limit)
+            if spot <= 0:
+                spot = limit
+            parts.append(sentence[:spot].strip())
+            sentence = sentence[spot:].strip()
+        return parts + ([sentence] if sentence else [])
+
+    if not sentences:
+        return []
+    head = cut(sentences[0], FIRST)[0]  # только начало первой фразы — короткое; остальное режется уже крупно, по запятым
+    if len(sentences[0]) > 45:  # быстрый старт: первая часть — до первой естественной паузы (запятая, тире, двоеточие)
+        pause = re.search(r"(?<=[,;:—])\s", sentences[0][12:FIRST])
+        if pause and re.search(r"\w", sentences[0][12 + pause.end():]):
+            head = sentences[0][:12 + pause.start()]
+    result, rest = [head], [sentences[0][len(head):].strip()] + sentences[1:]
+    current = ""
+    for sentence in rest:
+        for part in cut(sentence, SECOND if len(result) == 1 and not current else CHUNK):
+            limit = SECOND if len(result) == 1 else CHUNK  # вторая часть средняя: успевает, пока звучит первая
+            if current and len(current) + 1 + len(part) > limit:
+                result.append(current)
+                current = part
+            else:
+                current = f"{current} {part}".strip()
+    if current:
+        result.append(current)
+    return [part for part in result if re.search(r"\w", part)]
+
+
+def note(message):
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a", encoding="utf-8") as file:
+            file.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}\n")
+    except OSError:
+        pass
+
+
+def measure(timing, outcome):
+    try:
+        TIMES.parent.mkdir(parents=True, exist_ok=True)
+        if TIMES.exists() and TIMES.stat().st_size > 200_000:
+            TIMES.write_text("", "utf-8")
+        with TIMES.open("a", encoding="utf-8") as file:
+            file.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {outcome}: частей {timing.get('parts')}, знаков {timing.get('chars')}, "
+                       f"звук через {timing.get('first_sound', 0):.2f} с, речь {timing.get('speech', 0):.1f} с, всего {timing.get('total', 0):.1f} с, "
+                       f"паузы между частями {timing.get('gaps', 0):.1f} с, повторов {timing.get('retries', 0)}\n")
+    except OSError:
+        pass
+
+
+class Speaker:
+    def __init__(self, core, original, interrupted=lambda: False, play=True):
+        self.core, self.original, self.interrupted, self.play = core, original, interrupted, play
+        self.timing = {}
+
+    def synth(self, text, key):
+        return self.core._voice_fx(self.core._fish_wav(text, key))  # тот же голос и тот же эффект, что в jarvis.py
+
+    def say(self, text, interrupted=None):
+        if getattr(self.core, "_JARVIS_VIDEO_LOCAL", False):  # видео-команды говорят локальным голосом — так задумано
+            return self.original(text)
+        parts = pieces(text)
+        if not parts:
+            return True
+        try:
+            key = self.core._fish_key()
+        except Exception:
+            key = ""
+        if not key:
+            return self.original(text)
+        with LOCK:
+            if interrupted:
+                self.interrupted = interrupted
+            SKIP.clear()
+            return self.stream(text, parts, key)
+
+    def stream(self, text, parts, key):
+        import winsound
+
+        started, cancel = time.perf_counter(), threading.Event()
+        ready, order, turn = [queue.Queue() for _ in parts], iter(enumerate(parts)), threading.Lock()
+        self.timing = timing = {"parts": len(parts), "chars": sum(map(len, parts)), "retries": 0, "gaps": 0.0}
+
+        def prepare():  # следующие части синтезируются заранее, пока звучит текущая
+            while not cancel.is_set():
+                with turn:
+                    index, part = next(order, (None, None))
+                if index is None:
+                    return
+                error = None
+                for attempt in range(RETRIES):
+                    if cancel.is_set():
+                        return
+                    try:
+                        ready[index].put((self.synth(part, key), None))
+                        break
+                    except Exception as problem:
+                        error = problem
+                        timing["retries"] += 1
+                        time.sleep(0.4 * (attempt + 1))
+                else:
+                    ready[index].put((None, error))
+                    cancel.set()  # без этой части дальше говорить нечего
+                    return
+
+        for _ in range(min(WORKERS, len(parts))):
+            threading.Thread(target=prepare, daemon=True).start()
+        end = None  # когда отзвучала предыдущая часть
+        folder = Path(tempfile.gettempdir())
+        outcome = "сказано полностью"
+        try:
+            for index in range(len(parts)):
+                audio = None
+                while audio is None:
+                    if self.interrupted():
+                        outcome = f"оборвано до части {index + 1}"
+                        return True
+                    try:
+                        audio, error = ready[index].get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if audio is None:
+                        if index == 0:  # Fish Audio недоступен — прежняя озвучка JARVIS целиком, как было раньше
+                            cancel.set()
+                            outcome = "Fish Audio не ответил — прежняя озвучка"
+                            return self.original(text)
+                        outcome = f"Fish Audio не ответил на части {index + 1} — остаток не озвучен"
+                        note(f"Fish Audio не ответил на часть {index + 1} из {len(parts)}, остаток текста не озвучен: {error!r}")
+                        return True
+                if index == 0:
+                    self.timing["first_sound"] = time.perf_counter() - started
+                with wave.open(io.BytesIO(audio), "rb") as reader:
+                    seconds = reader.getnframes() / reader.getframerate()
+                self.timing["speech"] = self.timing.get("speech", 0) + seconds
+                now = time.perf_counter()
+                if end is not None and now > end:
+                    timing["gaps"] += now - end  # тишина между частями: следующая не успела приготовиться
+                if not self.play:
+                    end = max(now, end or now) + seconds
+                    continue
+                path = folder / f"jarvis_speech_{os.getpid()}_{index % 2}.wav"
+                path.write_bytes(audio)
+                try:
+                    winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+                    finish = time.perf_counter() + seconds + 0.06
+                    while time.perf_counter() < finish:
+                        if self.interrupted():
+                            winsound.PlaySound(None, winsound.SND_PURGE)  # перебили — замолкаем сразу
+                            outcome = f"оборвано на части {index + 1}"
+                            return True
+                        time.sleep(0.03)
+                    end = time.perf_counter()
+                finally:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            return True
+        finally:
+            cancel.set()
+            self.timing["total"] = time.perf_counter() - started
+            if self.play:
+                measure(self.timing, outcome)
+
+
+def install(core, app):
+    """Ставит быструю озвучку в окно JARVIS. Файлы прежних обновлений не меняются — подмены только в памяти."""
+    if getattr(core.speak, "jarvis_speech", False):
+        return
+    original = core.speak
+
+    speaker = Speaker(core, original)
+
+    def fast(text):
+        answering = bool(getattr(app, "busy", False))  # True — ответ на команду хозяина; False — фоновое сообщение
+
+        def interrupted():
+            try:
+                if SKIP.is_set() or app.stop_event.is_set() or not app.typed_commands.empty() or app.listen_event.is_set():
+                    return True  # Esc, новое сообщение или кнопка «ГОВОРИТЬ»
+                return not answering and app.busy  # фоновое сообщение замолкает, когда хозяин заговорил с JARVIS
+            except Exception:
+                return False
+
+        if len(str(text)) > 400:  # долгая речь: подсказать, как её оборвать
+            try:
+                app.set_mode("speaking", "ГОВОРЮ · ESC — ЗАМОЛЧАТЬ")
+            except Exception:
+                pass
+        return speaker.say(text, interrupted)
+
+    def aside(text):  # сообщение, которое раньше только писалось (план поручения): сказать, не задерживая работу
+        def run():
+            for _ in range(240):
+                if not app.busy or app.stop_event.is_set():
+                    break
+                time.sleep(.25)
+            if not app.stop_event.is_set():
+                fast(text)
+        threading.Thread(target=run, daemon=True).start()
+
+    fast.jarvis_speech = True
+    core.speak = fast
+    try:
+        app.root.bind("<Escape>", lambda event: SKIP.set(), add="+")
+    except Exception as error:
+        print("Speech/escape:", error)
+    try:  # поручения: план показывается и звучит
+        import jarvis_auto
+        start = jarvis_auto.Autopilot.__init__
+        if not getattr(start, "jarvis_speech", False):
+            def voiced(self, *args, **kwargs):
+                start(self, *args, **kwargs)
+                show = self.show
+                if show and show is not self.announce:  # announce и так говорит вслух
+                    self.show = lambda message: (show(message), aside(message))[0]
+            voiced.jarvis_speech = True
+            jarvis_auto.Autopilot.__init__ = voiced
+    except Exception as error:
+        print("Speech/auto:", error)
+    try:  # разбор файлов, студия и поручения: вслух весь ответ, а не только первая строка
+        import jarvis_attach
+        jarvis_attach.spoken = lambda answer: str(answer)
+    except Exception as error:
+        print("Speech/attach:", error)
+    try:  # фраза заставки «Беру управление на себя» не перебивает речь и не перебивается ею
+        import jarvis_takeover
+        show = jarvis_takeover.Takeover.show
+        if not getattr(show, "jarvis_speech", False):
+            def quiet_show(self):
+                with LOCK:
+                    return show(self)
+            quiet_show.jarvis_speech = True
+            jarvis_takeover.Takeover.show = quiet_show
+    except Exception as error:
+        print("Speech/takeover:", error)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    home = Path.home()
+    for extra in (Path(__file__).resolve().parent,):
+        sys.path.insert(0, str(extra))
+    import jarvis as core
+
+    words = " ".join(a for a in sys.argv[1:] if not a.startswith("--")) or "Проверка быстрой озвучки. Голос прежний, сэр."
+    speaker = Speaker(core, core.speak, play="--silent" not in sys.argv)
+    for number, part in enumerate(pieces(words), 1):
+        print(f"{number}. [{len(part)}] {part}")
+    print("результат:", speaker.say(words))
+    print({k: round(v, 2) if isinstance(v, float) else v for k, v in speaker.timing.items()})

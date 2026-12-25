@@ -1,0 +1,242 @@
+"""Bounded Google review through an explicitly installed local Chrome extension."""
+import datetime
+import hmac
+import json
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parent
+DATA = Path.home() / 'Documents' / 'JARVIS' / 'Данные' / 'google'
+STATE = DATA / 'private-state'
+PORT = 18743
+BASE = f'http://127.0.0.1:{PORT}'
+EXTENSION = DATA / 'jarvis-chrome'      # копия расширения со своим ключом сопряжения
+TEMPLATE = ROOT / 'chrome-extension'    # образец расширения без ключа
+ACTIVE = {'waiting_extension', 'running'}
+TITLES = {'security':'Безопасность Google', 'devices':'Устройства', 'activity':'Недавние события',
+          'connections':'Сторонние подключения', 'forwarding':'Пересылка Gmail',
+          'filters':'Фильтры Gmail', 'delegation':'Доступ к почте'}
+LIMITS = ('Прочитаны только доступные тексты заданных страниц аккаунта 0 в выбранном профиле Chrome. '
+          'captured означает прочитано, а не безопасно. Принадлежность устройств подтверждает пользователь. '
+          'Раскрываемые детали, другие аккаунты и скрытые настройки не проверены. '
+          'Тексты сохраняются локально; модель получает только статусы разделов.')
+_lock = threading.Lock()
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def key():
+    return (STATE / 'extension-key.txt').read_text(encoding='ascii').strip()
+
+def save(result):
+    result['updated_at'] = now()
+    tmp = STATE / 'extension-latest.tmp'
+    tmp.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(STATE / 'extension-latest.json')
+
+def read_status():
+    try:
+        result = json.loads((STATE / 'extension-latest.json').read_text(encoding='utf-8'))
+        age = time.time() - datetime.datetime.fromisoformat(result['updated_at']).timestamp()
+        if result['status'] in ACTIVE and age > 90:
+            result['status'] = 'interrupted'
+            result['message'] = 'Связь прервалась. Аккаунт не проверен полностью; запустите проверку снова.'
+        return result
+    except (OSError, ValueError, KeyError):
+        return {'status':'not_started', 'message':'Проверка через расширение ещё не запускалась.', 'pages':[]}
+
+def request(route, data=None):
+    raw = None if data is None else json.dumps(data).encode()
+    req = Request(BASE + route, data=raw, headers={'X-Jarvis-Key':key(), 'Content-Type':'application/json'})
+    with urlopen(req, timeout=2) as response:
+        return json.load(response)
+
+def public(result):
+    return {'status':result['status'], 'started_at':result.get('started_at'),
+            'message':result.get('message',''),
+            'pages':[{'section':p['id'], 'status':p['status']} for p in result.get('pages',[])],
+            'limits':LIMITS}
+
+def prepare():
+    """Первый раз: копия расширения в данных владельца и новый случайный ключ сопряжения (нигде больше не хранится)."""
+    import shutil
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        EXTENSION.mkdir(parents=True, exist_ok=True)
+        for item in TEMPLATE.iterdir():
+            if item.is_file():
+                shutil.copyfile(item, EXTENSION / item.name)
+        pair = secrets.token_urlsafe(32)
+        (STATE / 'extension-key.txt').write_text(pair, encoding='ascii')
+        (EXTENSION / 'pairing.js').write_text('const JARVIS_PAIR_KEY = "%s";\n' % pair, encoding='ascii')
+    except OSError:
+        return {'status':'error', 'message':'Не удалось подготовить расширение. Аккаунт не проверен.'}
+    return {'status':'setup_required', 'message':'Расширение JARVIS подготовлено в папке ' + str(EXTENSION) +
+            '. Установите его в Chrome по инструкции «Как подключить.txt» из этой папки и повторите просьбу.'}
+
+def run(action):
+    if action not in {'start','status','report'}:
+        return {'error':'Неизвестное действие.'}
+    with _lock:
+        if action == 'start':
+            if not (EXTENSION/'manifest.json').is_file() or not (STATE/'extension-key.txt').is_file():
+                return prepare()
+            try:
+                result = request('/start', {})
+            except Exception:
+                try:
+                    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--serve'],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                    for _ in range(20):
+                        time.sleep(0.15)
+                        try:
+                            result = request('/start', {})
+                            break
+                        except Exception:
+                            continue
+                    else:
+                        return {'status':'error', 'message':'Не удалось связаться с локальным расширением. Аккаунт не проверен.'}
+                except OSError:
+                    return {'status':'error', 'message':'Не удалось запустить локальную связь. Аккаунт не проверен.'}
+            return result
+        result = read_status()
+        if action == 'status':
+            return public(result)
+        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+        report = DATA / f'Отчёт Google {stamp}.txt'
+        lines = ['ПРОВЕРКА GOOGLE', 'Состояние: '+result['status'], 'Время: '+result.get('started_at','не запускалась'),
+                 LIMITS, result.get('message',''), '',
+                 'Проверьте: узнаёте ли вы устройства и события; нужны ли сторонние подключения; '
+                 'нет ли незнакомой пересылки, фильтров удаления/пересылки или делегатов. '
+                 'Название устройства и город сами по себе не доказывают взлом.']
+        for page in result.get('pages', []):
+            lines += ['', TITLES[page['id']]+' — '+page['status'], page.get('reason',''), page.get('text','')]
+            if page.get('truncated'):
+                lines.append('[Текст сокращён; раздел прочитан не полностью.]')
+        with report.open('x', encoding='utf-8-sig') as output:
+            output.write('\n'.join(lines))
+        opened = webbrowser.open(report.as_uri())
+        return {'status':result['status'], 'report':str(report), 'opened':opened, 'limits':LIMITS}
+
+class Bridge(HTTPServer):
+    def __init__(self, address):
+        super().__init__(address, Handler)
+        self.report = {'status':'idle', 'pages':[]}
+        self.expires = time.monotonic()+900
+        self.progress = time.monotonic()
+        self.timeout = 1
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def reply(self, code, value):
+        body = json.dumps(value, ensure_ascii=False).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type','application/json; charset=utf-8')
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Content-Length',str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authorized(self):
+        origin = self.headers.get('Origin','')
+        return (self.headers.get('Host') == f'127.0.0.1:{PORT}' and
+                (not origin or origin.startswith('chrome-extension://')) and
+                hmac.compare_digest(self.headers.get('X-Jarvis-Key',''), key()))
+
+    def do_GET(self):
+        if not self.authorized():
+            return self.reply(403, {'error':'forbidden'})
+        if self.path != '/job':
+            return self.reply(404, {})
+        report = self.server.report
+        if report['status'] != 'waiting_extension':
+            return self.reply(200, {})
+        report.update(status='running', message='Расширение читает заданные страницы Google в обычном Chrome.')
+        self.server.progress = time.monotonic()
+        save(report)
+        self.reply(200, {'run_id':report['run_id']})
+
+    def do_POST(self):
+        if not self.authorized():
+            return self.reply(403, {'error':'forbidden'})
+        try:
+            size = int(self.headers.get('Content-Length','0'))
+            if size < 1 or size > 150000:
+                return self.reply(413, {})
+            self.connection.settimeout(3)
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError()
+        except (ValueError, OSError):
+            return self.reply(400, {})
+        report = self.server.report
+        if self.path == '/start':
+            if report['status'] not in ACTIVE:
+                self.server.report = report = {'run_id':secrets.token_hex(16), 'started_at':now(),
+                    'status':'waiting_extension', 'pages':[], 'limits':LIMITS,
+                    'message':'Ожидаю расширение JARVIS в обычном Chrome до 15 минут. Если оно установлено, сбор начнётся автоматически. Вход в отдельное окно больше не нужен.'}
+                self.server.expires = time.monotonic()+900
+                self.server.progress = time.monotonic()
+                save(report)
+            return self.reply(200, public(report))
+        if report['status'] != 'running' or data.get('run_id') != report.get('run_id'):
+            return self.reply(409, {})
+        if self.path == '/page':
+            page_id, status, text = data.get('id'), data.get('status'), data.get('text','')
+            if page_id not in TITLES or status not in {'captured','unavailable'} or not isinstance(text,str):
+                return self.reply(400, {})
+            if any(p['id'] == page_id for p in report['pages']):
+                return self.reply(409, {})
+            if status == 'captured' and len(text.strip()) < 100:
+                return self.reply(400, {})
+            item = {'id':page_id, 'status':status, 'text':text[:16000] if status == 'captured' else '',
+                    'truncated':bool(data.get('truncated')) or len(text)>16000}
+            if status == 'unavailable':
+                item['reason'] = 'Нужен вход/подтверждение либо страница не распознана. Не проверено.'
+            report['pages'].append(item)
+            self.server.progress = time.monotonic()
+        elif self.path == '/done':
+            seen = {p['id'] for p in report['pages']}
+            for page_id in TITLES.keys()-seen:
+                report['pages'].append({'id':page_id, 'status':'unavailable', 'text':'', 'reason':'Не получено.'})
+            report['status'] = 'collected' if all(p['status']=='captured' and not p.get('truncated') for p in report['pages']) else 'partial'
+            report['message'] = 'Сбор завершён. Скажите: открой отчёт проверки Google. Это не заключение об отсутствии взлома.'
+        else:
+            return self.reply(404, {})
+        save(report)
+        self.reply(200, {'ok':True})
+
+def serve():
+    STATE.mkdir(parents=True, exist_ok=True)
+    try:
+        server = Bridge(('127.0.0.1', PORT))
+    except OSError:
+        return
+    last_save = time.monotonic()
+    try:
+        while time.monotonic() < server.expires:
+            server.handle_request()
+            if server.report['status']=='running' and time.monotonic()-server.progress > 90:
+                server.report.update(status='interrupted', message='Расширение перестало отвечать. Проверка неполная; запустите заново.')
+                save(server.report)
+            if server.report['status'] in ACTIVE and time.monotonic()-last_save > 10:
+                save(server.report)
+                last_save = time.monotonic()
+    finally:
+        if server.report['status'] in ACTIVE:
+            server.report.update(status='incomplete', message='Истекло время ожидания. Аккаунт не проверен полностью.')
+            save(server.report)
+        server.server_close()
+
+if __name__ == '__main__' and '--serve' in sys.argv:
+    serve()

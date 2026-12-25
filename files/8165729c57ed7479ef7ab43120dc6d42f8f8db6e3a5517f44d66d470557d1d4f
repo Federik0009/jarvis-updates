@@ -1,0 +1,103 @@
+"""Ключи владельца в Диспетчере учётных данных Windows (Credential Manager).
+
+Зачем: JARVIS не привозит с собой ничьих ключей. Новый владелец вводит свои ключи в окне настройки, и они хранятся
+средствами Windows — зашифрованными под его учётную запись, не в файлах программы и не в переменных среды всей системы.
+
+  jarvis_secrets.get("openai") / set("openai", "…") / delete("openai") / has("openai")
+  jarvis_secrets.apply_env() — кладёт сохранённые ключи в память ЭТОГО процесса (OPENAI_API_KEY, FISH_API_KEY),
+                               чтобы прежний код JARVIS работал без изменений. На диск и в систему ничего не пишется.
+
+Безопасность (не ослаблять): ключи не печатаются, не пишутся в журналы и не уходят никуда, кроме сервиса, которому принадлежат.
+Проверка без окна:  python jarvis_secrets.py        (только «задан / не задан», без самих ключей)
+"""
+import ctypes
+import os
+from ctypes import wintypes
+
+NAMES = {"openai": ("JARVIS/OpenAI", "OPENAI_API_KEY"), "fish": ("JARVIS/FishAudio", "FISH_API_KEY")}
+CRED_TYPE_GENERIC, CRED_PERSIST_LOCAL_MACHINE = 1, 2
+
+
+class _Credential(ctypes.Structure):
+    _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
+                ("LastWritten", wintypes.FILETIME), ("CredentialBlobSize", wintypes.DWORD), ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD), ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR)]
+
+
+def _api():
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    api.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.POINTER(_Credential))]
+    api.CredReadW.restype = wintypes.BOOL
+    api.CredWriteW.argtypes = [ctypes.POINTER(_Credential), wintypes.DWORD]
+    api.CredWriteW.restype = wintypes.BOOL
+    api.CredDeleteW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+    api.CredDeleteW.restype = wintypes.BOOL
+    api.CredFree.argtypes = [ctypes.c_void_p]
+    return api
+
+
+def get(name):
+    """Сохранённый ключ или пустая строка."""
+    target = NAMES[name][0]
+    try:
+        api = _api()
+        found = ctypes.POINTER(_Credential)()
+        if not api.CredReadW(target, CRED_TYPE_GENERIC, 0, ctypes.byref(found)):
+            return ""
+        try:
+            item = found.contents
+            return ctypes.string_at(item.CredentialBlob, item.CredentialBlobSize).decode("utf-8", "replace").strip()
+        finally:
+            api.CredFree(found)
+    except (OSError, AttributeError):
+        return ""
+
+
+def set(name, value):
+    """Сохранить ключ (пустое значение — удалить). Возвращает True, если получилось."""
+    target, variable = NAMES[name]
+    value = "".join(str(value or "").split())
+    if not value:
+        return delete(name)
+    if len(value) > 500:
+        return False
+    data = value.encode("utf-8")
+    blob = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    item = _Credential(Type=CRED_TYPE_GENERIC, TargetName=target, Comment="JARVIS", CredentialBlobSize=len(data),
+                       CredentialBlob=ctypes.cast(blob, ctypes.POINTER(ctypes.c_ubyte)), Persist=CRED_PERSIST_LOCAL_MACHINE, UserName="JARVIS")
+    try:
+        done = bool(_api().CredWriteW(ctypes.byref(item), 0))
+    except OSError:
+        done = False
+    if done:
+        os.environ[variable] = value
+    return done
+
+
+def delete(name):
+    target, variable = NAMES[name]
+    os.environ.pop(variable, None)
+    try:
+        _api().CredDeleteW(target, CRED_TYPE_GENERIC, 0)
+    except OSError:
+        return False
+    return True
+
+
+def has(name):
+    return bool(os.environ.get(NAMES[name][1]) or get(name))
+
+
+def apply_env():
+    """Сохранённые ключи — в память этого процесса. Уже заданную переменную среды не трогаем."""
+    for name, (_, variable) in NAMES.items():
+        if not os.environ.get(variable):
+            value = get(name)
+            if value:
+                os.environ[variable] = value
+
+
+if __name__ == "__main__":
+    for key in NAMES:
+        print(key, "— задан" if has(key) else "— не задан")

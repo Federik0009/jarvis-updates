@@ -1,0 +1,403 @@
+# -*- coding: utf-8 -*-
+"""Отдельный чат у каждого проекта JARVIS — как отдельные проекты с перепиской у Claude.
+
+Вошли в проект — в окне разговор только этого проекта, и JARVIS помнит в ответах только его.
+Вышли — на месте прежний общий разговор. Над чатом — плашка со значком и названием проекта:
+видно, в каком проекте идёт работа; щелчок по ней открывает «Редактор проекта», крестик — выход в общий чат.
+Без проекта на её месте маленькая плашка «Проекты»: она открывает редактор — там список проектов и вход в их чаты.
+
+Команды:
+  «Открой проект Финансы» / «Войди в проект Финансы» / «Чат проекта Финансы»  — войти в чат проекта
+  «Закрой проект» / «Общий чат»                                               — вернуться в общий разговор
+  «Какой чат»                                                                 — где я сейчас
+  «Новый разговор» внутри проекта начинает чистый лист только в этом проекте.
+
+Как устроено. Архив разговоров JARVIS и раньше вёл разговоры по номерам («Новый разговор» — следующий номер).
+У каждого проекта свой номер разговора; при входе архив переключается на него, при выходе — обратно на общий.
+Записи не переносятся и не стираются; поиск «Найди в разговорах: …» по-прежнему ищет везде.
+
+Безопасность (не ослаблять):
+  — модуль не читает переписку для себя и никуда её не отправляет: он меняет только номер текущего разговора
+    в архиве (то же делает «Новый разговор») и заново показывает последние сообщения этого разговора в окне;
+  — под замком ничего не переключается и не показывается, плашка скрыта; обёртка команд стоит под охраной (jarvis_guard — снаружи);
+  — «Забудь всё» по-прежнему стирает всю переписку, включая чаты проектов;
+  — устройство архива не меняется; прежние файлы JARVIS не правятся — дополнения только в памяти.
+"""
+import json
+import re
+import sys
+import threading
+from contextlib import closing
+from pathlib import Path
+
+HOME = Path.home()
+PACKAGES = Path(__file__).resolve().parent / "packages"
+FONTS = Path(r"C:\Windows\Fonts")
+BASE, BLOCK = 1_000_000, 1000                  # номера разговоров проектов начинаются здесь; у каждого проекта своя тысяча
+STATE, GENERAL = "чат.json", "общий чат.json"   # в папке проекта; в папке проектов
+SHOWN = 40
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+ENTER = re.compile(r"^(?:(?:войди|войти|зайди|вход|иди|пойд[её]м|перейди)\s+в\s+(?:чат\s+)?проект\w*|(?:открой\s+|включи\s+|покажи\s+)?чат\s+проекта)\s*[:—–-]?\s*(.+)$", re.I)
+LEAVE = re.compile(r"^(?:(?:открой|включи|покажи|верни)\s+)?общий\s+(?:чат|разговор)$|^(?:вернись|выйди|вернуться|выйти|перейди)\s+в\s+общий\s+(?:чат|разговор)$|^выйди\s+из\s+чата\s+проекта$", re.I)
+WHERE = re.compile(r"^какой\s+(?:сейчас\s+|это\s+)?чат$|^в\s+каком\s+я\s+(?:сейчас\s+)?(?:чате|проекте)$|^(?:где|что\s+за)\s+чат$", re.I)
+LOCK = threading.RLock()
+UNKNOWN = object()
+
+
+def projects():
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import jarvis_projects
+
+    return jarvis_projects
+
+
+def stored(path):
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def put(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+    temporary.replace(path)
+
+
+def current(archive):
+    with closing(archive.connect()) as db:
+        row = db.execute("SELECT session FROM current_session WHERE id=1").fetchone()
+    return int(row[0]) if row and isinstance(row[0], int) else 1
+
+
+def point(archive, session):
+    with closing(archive.connect()) as db, db:
+        db.execute("UPDATE current_session SET session=? WHERE id=1", (int(session),))
+
+
+def top(archive, below=None):
+    """Самый большой номер разговора в архиве (below — только среди номеров меньше этого)."""
+    with closing(archive.connect()) as db:
+        row = (db.execute("SELECT MAX(session) FROM chat WHERE session<?", (below,)) if below else db.execute("SELECT MAX(session) FROM chat")).fetchone()
+    return int(row[0]) if row and isinstance(row[0], int) else 0
+
+
+def valid(data):
+    base, session = data.get("base"), data.get("session")
+    return type(base) is int and type(session) is int and base >= BASE and base % BLOCK == 0 and base <= session < base + BLOCK
+
+
+def room(name, archive, general):
+    """Номер разговора проекта: {'base', 'session'}. Нового проекта — выдаётся свободная тысяча."""
+    api = projects()
+    path = api.FOLDER / name / STATE
+    data = stored(path)
+    if valid(data):
+        return {"base": data["base"], "session": data["session"]}
+    taken = [top(archive), current(archive)]
+    for folder in list(api.FOLDER.glob(f"*/{STATE}")) + list(api.FOLDER.glob(f"*/*/{STATE}")):     # и проекты из архива: их номера не выдаём заново
+        other = stored(folder)
+        if valid(other):
+            taken.append(other["base"])
+    free = max([BASE, general.get("next") if type(general.get("next")) is int else BASE] + [(number // BLOCK + 1) * BLOCK for number in taken if number >= BASE])
+    general["next"] = free + BLOCK
+    put(api.FOLDER / GENERAL, general)
+    put(path, {"base": free, "session": free})
+    return {"base": free, "session": free}
+
+
+def sync(archive):
+    """Ставит архив на разговор открытого проекта (или на общий). Возвращает (сменился ли разговор, проект или None)."""
+    api = projects()
+    name = api.active()
+    with LOCK:
+        now = current(archive)
+        if name:
+            general = stored(api.FOLDER / GENERAL)
+            state = room(name, archive, general)
+            if state["base"] <= now < state["base"] + BLOCK:
+                if now != state["session"]:                      # «Новый разговор» внутри проекта
+                    put(api.FOLDER / name / STATE, {"base": state["base"], "session": now})
+                return False, name
+            if now < BASE and general.get("session") != now:     # уходим из общего разговора — запоминаем его номер
+                general["session"] = now
+                put(api.FOLDER / GENERAL, general)
+            point(archive, state["session"])
+            return True, name
+        if now < BASE:
+            return False, None
+        general = stored(api.FOLDER / GENERAL) if api.FOLDER.is_dir() else {}
+        target = general.get("session") if type(general.get("session")) is int and 0 < general["session"] < BASE else (top(archive, BASE) or 1)
+        point(archive, target)
+        return True, None
+
+
+def count(archive):
+    with closing(archive.connect()) as db:
+        row = db.execute("SELECT COUNT(*) FROM chat WHERE session=(SELECT session FROM current_session)").fetchone()
+    return int(row[0]) if row else 0
+
+
+class Chat:
+    """Показывает в окне чат открытого проекта и плашку с его значком."""
+
+    def __init__(self, core=None, app=None, auto=None):
+        self.core, self.app, self.auto, self.shown, self.chip, self.key, self.picture, self.hot = core, app, auto, UNKNOWN, None, None, None, False
+
+    def locked(self):
+        try:
+            import jarvis_guard
+
+            return bool(jarvis_guard.locked())
+        except Exception:
+            return True
+
+    # -- лента --
+    def render(self, name):
+        """Заново показывает последние сообщения текущего разговора архива."""
+        app = self.app
+        history = app.history
+        rows = app.archive.recent(SHOWN)
+        history.configure(state="normal")
+        history.delete("1.0", "end")
+        if name:
+            history.tag_configure("pchat", foreground="#a38050", spacing1=2, spacing3=8, rmargin=170)   # справа — место под плашку
+            words = f"Чат проекта «{name}»\n"
+            if not rows:
+                words += ("Это отдельный разговор проекта: здесь JARVIS помнит только его и работает по главному промту, промтам, плагинам и файлам проекта.\n"
+                          "«Промты» — готовые просьбы, «Редактор проекта» — настройки, «Общий чат» — выйти.\n")
+            history.insert("end", words + "\n", "pchat")
+        history.configure(state="disabled")
+        base = type(app).append_message                           # как при запуске окна: без озвучки и без побочных действий
+        for stamp, question, answer in rows:
+            base(app, "user", question, stamp)
+            base(app, "assistant", answer, stamp)
+        try:
+            import jarvis_links
+
+            jarvis_links.mark(history)
+        except Exception:
+            pass
+        try:
+            view = getattr(app, "jarvis_future", None)
+            if view is not None and getattr(view, "on", False):
+                view.dress("1.0")
+        except Exception:
+            pass
+        history.see("end")
+        for brain in (getattr(self.core, "_assistant", None), getattr(self.auto, "brain", None)):   # короткая память «мозга» — тоже с чистого листа
+            try:
+                brain.turns.clear()
+            except Exception:
+                pass
+        self.shown = name
+
+    def swap(self, name, question=None):
+        """Смена чата прямо перед вопросом: показать нужный разговор и вернуть в ленту сам вопрос."""
+        self.render(name)
+        if question:
+            self.app.append_message("user", question)
+        self.draw_chip(name)
+
+    # -- плашка над чатом --
+    def chip_image(self, name, hot):
+        if str(PACKAGES) not in sys.path:
+            sys.path.insert(0, str(PACKAGES))
+        from PIL import Image, ImageDraw, ImageFont, ImageTk
+        import jarvis_picons
+
+        k, tall = 3, 30
+        font = None
+        for file in ("bahnschrift.ttf", "segoeuib.ttf", "arialbd.ttf"):
+            try:
+                font = ImageFont.truetype(str(FONTS / file), 12 * k)
+                break
+            except OSError:
+                continue
+        label = (name.upper() if len(name) <= 22 else name.upper()[:21] + "…") if name else "ПРОЕКТЫ"   # коротко: плашка лежит поверх ленты
+        wide_text = int(font.getlength(label)) if font is not None else len(label) * 8 * k
+        wide = 6 * k + 24 * k + 8 * k + wide_text + 12 * k + (22 * k if name else 2 * k)
+        image = Image.new("RGBA", (wide, tall * k), (0, 0, 0, 0))
+        pen = ImageDraw.Draw(image)
+        rim = (150, 96, 40, 255) if hot == "close" else (232, 139, 45, 255) if name or hot else (112, 72, 32, 255)
+        pen.rounded_rectangle([0, 0, wide - 1, tall * k - 1], radius=tall * k // 2, fill=(22, 15, 8, 255), outline=rim, width=k)
+        badge = jarvis_picons.image(name, 24 * k, hot=True) if name else jarvis_picons.badge({"glyph": "chat"}, 24 * k, hot=bool(hot))
+        image.alpha_composite(badge, (3 * k, 3 * k))
+        if font is not None:
+            left, top, right, bottom = pen.textbbox((0, 0), label, font=font)
+            pen.text((35 * k, (tall * k - (bottom - top)) / 2 - top), label, font=font, fill=(255, 255, 255, 255) if hot == "open" else (255, 214, 148, 255) if name else (200, 150, 92, 255))
+        if name:                                                      # крестик — выход в общий чат
+            cx, cy, arm = wide - 15 * k, tall * k / 2, 4 * k
+            cross = (255, 255, 255, 255) if hot == "close" else (190, 132, 66, 255)
+            pen.line([cx - arm, cy - arm, cx + arm, cy + arm], fill=cross, width=int(1.6 * k))
+            pen.line([cx - arm, cy + arm, cx + arm, cy - arm], fill=cross, width=int(1.6 * k))
+        return ImageTk.PhotoImage(image.resize((wide // k, tall), Image.LANCZOS), master=self.app.root), wide // k
+
+    def zone(self, event):
+        return "close" if self.key and self.key[0] and event.x >= self.chip.winfo_width() - 28 else "open"
+
+    def press(self, event):
+        if self.locked():
+            return
+        try:
+            if self.zone(event) == "close":
+                projects().activate(None)
+            else:
+                editor = getattr(self.app, "jarvis_pkit", None)
+                if editor is not None:
+                    editor.show()
+        except Exception as error:
+            print("Chat:", type(error).__name__, str(error)[:160])
+
+    def hover(self, hot):
+        if hot != self.hot:
+            self.hot = hot
+            self.key = None
+            self.draw_chip(projects().active())
+
+    def draw_chip(self, name):
+        """Плашка в правом верхнем углу чата: значок и название открытого проекта; без проекта — «общий чат» (если проекты есть)."""
+        import tkinter as tk
+
+        app = self.app
+        if self.locked() or (not name and not projects().names()):
+            if self.chip is not None and self.key is not None:
+                self.chip.place_forget()
+                self.key = None
+            return
+        try:
+            import jarvis_picons
+
+            what = json.dumps(jarvis_picons.spec(name), ensure_ascii=False, sort_keys=True) if name else ""
+        except Exception:
+            what = ""
+        key = (name, what, self.hot, app.history["bg"])
+        if key == self.key:
+            return
+        if self.chip is None:
+            self.chip = tk.Label(app.history, bd=0, padx=0, pady=0, cursor="hand2")
+            self.chip.bind("<ButtonRelease-1>", self.press)
+            self.chip.bind("<Motion>", lambda event: self.hover(self.zone(event)))
+            self.chip.bind("<Leave>", lambda event: self.hover(False))
+        try:
+            self.picture, _ = self.chip_image(name, self.hot)
+            self.chip.configure(image=self.picture, text="", bg=app.history["bg"])
+        except Exception:
+            self.chip.configure(image="", text=f"  {name.upper()}   ✕ " if name else "  ПРОЕКТЫ  ", bg="#1a1208", fg="#ffd694")
+        self.chip.place(relx=1.0, x=-10, y=8, anchor="ne")
+        self.key = key
+
+    # -- слежение --
+    def poll(self):
+        app = self.app
+        try:
+            if app.stop_event.is_set():
+                return
+            if self.locked():
+                self.draw_chip(None)
+            elif not getattr(app, "busy", False):
+                changed, name = sync(app.archive)
+                if changed or (self.shown is not UNKNOWN and name != self.shown):
+                    self.render(name)
+                self.shown = name
+                self.draw_chip(name)
+            else:
+                self.draw_chip(self.shown if self.shown is not UNKNOWN else None)
+        except Exception as error:
+            print("Chat:", type(error).__name__, str(error)[:200])
+        try:
+            app.root.after(600, self.poll)
+        except Exception:
+            pass
+
+
+def handle(text, dry=False):
+    """Ответ на команду о чате проекта или None, если это не она."""
+    if type(text) is not str:
+        return None
+    raw = NAME.sub("", text.strip()).strip(" \t.!?…")
+    api = projects()
+    now = api.active()
+    found = ENTER.match(raw)
+    if found:
+        name = api.find(found[1].strip(" «»\"'"))
+        if not name:
+            return f"Сэр, проекта «{api.slug(found[1]) or found[1][:30]}» у меня нет. «Проекты» — список, «Редактор проекта» — завести."
+        if not dry:
+            api.activate(name)
+        return ("[проба] " if dry else "") + f"Вы в чате проекта «{name}». Здесь я помню только его разговор и работаю по его главному промту, промтам и файлам. «Общий чат» — выйти."
+    if LEAVE.match(raw):
+        if not now:
+            return "Сэр, вы и так в общем чате. Войти в проект — «Открой проект …»."
+        if not dry:
+            api.activate(None)
+        return ("[проба] " if dry else "") + f"Вы в общем чате. Разговор проекта «{now}» сохранён: «Открой проект {now}» — вернуться."
+    if WHERE.match(raw):
+        return f"Сэр, вы в чате проекта «{now}». «Общий чат» — выйти." if now else "Сэр, вы в общем чате. Проекты — «Проекты», войти — «Открой проект …»."
+    return None
+
+
+def install(core=None, app=None, auto=None):
+    """Подключает отдельные чаты проектов. Прежние файлы не меняются — дополнения только в памяти."""
+    projects()
+    if app is not None and getattr(app, "jarvis_pchat", None) is not None:
+        return app.jarvis_pchat
+    chat = None
+    if app is not None and getattr(app, "archive", None) is not None:
+        chat = app.jarvis_pchat = Chat(core, app, auto)
+    if auto is not None and not getattr(auto.handle, "jarvis_pchat", False):
+        original = auto.handle
+
+        def handle_chat(text, files=()):
+            if not files:
+                try:
+                    reply = handle(text)
+                except Exception as error:
+                    print("Chat:", type(error).__name__, str(error)[:200])
+                    reply = None
+                if reply is not None:
+                    return reply
+            reply = original(text, files)
+            if chat is not None and isinstance(reply, str) and reply.startswith("Открыл проект «"):
+                reply += " У проекта свой чат — сейчас покажу его; общий разговор на месте: «Общий чат»."
+            return reply
+
+        handle_chat.__dict__.update(getattr(original, "__dict__", {}))
+        handle_chat.jarvis_pchat = True
+        auto.handle = handle_chat
+    if chat is not None and core is not None and not getattr(core.process_command, "jarvis_pchat", False):
+        process = core.process_command    # вопрос, заданный сразу после входа в проект (или из очереди), попадает уже в чат проекта
+
+        def process_chat(command):
+            try:
+                if not chat.locked():
+                    changed, name = sync(app.archive)
+                    if changed:
+                        asked = command if type(command) is str else None
+                        app.ui_queue.put(lambda: chat.swap(name, asked))
+            except Exception as error:
+                print("Chat:", type(error).__name__, str(error)[:200])
+            return process(command)
+
+        process_chat.__dict__.update(getattr(process, "__dict__", {}))
+        process_chat.jarvis_pchat = True
+        core.process_command = process_chat
+    if chat is not None:
+        app.root.after(900, chat.poll)
+    return chat
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) > 2 and sys.argv[1] == "say":
+        print(handle(" ".join(sys.argv[2:]), dry=True) or "не команда о чате проекта — пойдёт прежним путём")
+    else:
+        api = projects()
+        opened = api.active()
+        print("Сейчас: " + (f"чат проекта «{opened}»" if opened else "общий чат"))
+        for project in api.names():
+            data = stored(api.FOLDER / project / STATE)
+            print(f"  {project}: " + (f"свой разговор № {data['session']}" if valid(data) else "чат ещё не открывали"))

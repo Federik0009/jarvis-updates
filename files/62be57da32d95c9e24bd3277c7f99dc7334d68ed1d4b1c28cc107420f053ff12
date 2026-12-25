@@ -1,0 +1,1332 @@
+"""Финансовый стол JARVIS: точные расчёты трейдера, журнал сделок проекта и поиск по сокращениям.
+
+Зачем: модель хорошо объясняет, но считает «в уме» и ошибается в арифметике, а сделки владельца нигде не копились.
+Теперь числа считает сама программа (бесплатно, мгновенно, одинаково каждый раз), а у проекта есть журнал сделок со статистикой.
+
+Расчёты (в любом чате; отвечает сама программа, модель не нужна):
+  «Размер позиции: счёт 10000, риск 1%, вход 1.0850, стоп 1.0820, EURUSD»   (можно «цель 1.0910», «плечо 30», «счёт в EUR»)
+  «Риск-прибыль: вход 100, стоп 95, цель 115»        «Матожидание: винрейт 45%, прибыль 2R, убыток 1R»
+  «Просадка 30%»                                      «Серия убытков: винрейт 40%, 6 подряд, 100 сделок»
+  «Келли: винрейт 55%, R 1.5»                         «Безубыточный винрейт: R 2»
+  «Цена пункта: EURUSD, лот 0.5»                      «Маржа: 1 лот EURUSD, курс 1.10, плечо 30»
+  «Ликвидация: вход 60000, плечо 10, лонг»            «Средняя цена: 10 по 100, 5 по 90»
+  «Сложный процент: 10000, 8% годовых, 10 лет, взнос 200»   «Годовой рост: с 10000 до 18000 за 4 года»   «Изменение: с 80 до 100»
+  «Расчёты» — этот список.
+
+Журнал сделок (проект должен быть открыт; у каждого проекта свой журнал):
+  «Мой счёт: 10000 EUR, риск 1%, дневной предел 2%» · «Мой счёт» — показать
+  «Сделка: EURUSD лонг, вход 1.0850, стоп 1.0820, цель 1.0910, сетап: снятие ликвидности»
+  «Закрой сделку 3: 1.0895» (или «Сделка 3: стоп», «Сделка 3: цель», «Сделка 3: безубыток»)
+  «Заметка к сделке 3: вошёл рано» · «Сделки» · «Статистика сделок» (можно «за неделю», «за месяц», «по EURUSD»)
+  «Убери сделку 3» · «Верни сделку» · «Выгрузи сделки» — таблица .csv в рабочей папке проекта.
+
+«Мозг» получает два инструмента только для чтения: fin_calc (те же расчёты) и trade_journal (список и статистика), а в открытом
+проекте — короткую сводку журнала, чтобы разбор шёл по настоящим числам владельца. Поиск по файлам проекта понимает сокращения
+трейдера (FVG, OB, BOS, «фвг», «ликва»…): к запросу добавляются полные слова; найденные места упорядочены по весу слов (редкое слово и
+слово из названия файла важнее), а отрывки главного файла, который и так целиком перед «мозгом», не дублируются. Это дополнения в
+памяти для поиска по файлам любого проекта; файл jarvis_pfiles.py не меняется, при сбое работает прежний поиск.
+
+Безопасность (не ослаблять)
+- Журнал — записи владельца, а не сделки у брокера: модуль не подключается к биржам, брокерам и счетам, ничего не покупает и не
+  продаёт, в сеть не ходит вовсе. Расчёты — арифметика; это обучение и анализ, а не инвестиционная рекомендация и не обещание прибыли.
+- Записывать, закрывать и убирать сделки и менять счёт может только владелец командой в окне (охрана стоит снаружи). У «мозга» и
+  поручений — только чтение журнала и расчёты.
+- Данные лежат в папке проекта (закрыта для поручений): «счёт.json», «сделки.json». Номера карт, пароли и подобное не записываются.
+- Выгрузка пишет один файл .csv в рабочую папку проекта; программ и ярлыков модуль не создаёт и ничего не запускает.
+
+Подключается из jarvis_attach.install() после чата проекта, перед охраной. Отключить: переименовать этот файл.
+Проверка без окна: `py -3 jarvis_fin.py say "Просадка 30%"` (как понята фраза и что ответит; журнал не меняется).
+"""
+import json
+import math
+import re
+import sys
+import threading
+from datetime import datetime, timedelta
+from pathlib import Path
+
+HOME = Path.home()
+ACCOUNT, TRADES, REMOVED = "счёт.json", "сделки.json", "сделки — убранные.json"
+MOST = 3000                                   # сделок в журнале проекта
+LOCK = threading.RLock()
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+SPACE = re.compile(r"\s+")
+SEP = r"\s*[:—–-]\s*"
+CURRENCIES = {"usd", "eur", "gbp", "jpy", "chf", "aud", "nzd", "cad", "sek", "nok", "dkk", "pln", "czk", "huf", "try", "mxn", "zar", "sgd", "hkd", "cnh", "cny"}
+MONEY_WORDS = {"$": "USD", "долл": "USD", "бакс": "USD", "usd": "USD", "usdt": "USD", "€": "EUR", "евро": "EUR", "eur": "EUR", "£": "GBP", "фунт": "GBP", "gbp": "GBP",
+               "франк": "CHF", "chf": "CHF", "иен": "JPY", "йен": "JPY", "jpy": "JPY"}
+CRYPTO = {"btc", "eth", "sol", "xrp", "bnb", "ada", "doge", "ltc", "avax", "trx", "matic"}
+CRYPTO_NAMES = {"биткоин": "BTC", "биткойн": "BTC", "bitcoin": "BTC", "эфир": "ETH", "эфириум": "ETH", "ethereum": "ETH", "солана": "SOL"}
+GOLD = {"xauusd": "XAUUSD", "gold": "XAUUSD", "золото": "XAUUSD", "xau": "XAUUSD"}
+NUMBER = r"[-+]?(?:\d{1,3}(?:[ \u00a0]\d{3})+|\d+)(?:[.,]\d+)?"
+SCALE = r"(?:\s*(?:тыс\w*|к\b|k\b|млн\w*|миллион\w*|m\b))?"
+
+HELP = ("Финансовый стол — считаю сам, точно и бесплатно:\n"
+        "— «Размер позиции: счёт 10000, риск 1%, вход 1.0850, стоп 1.0820, EURUSD»\n"
+        "— «Риск-прибыль: вход 100, стоп 95, цель 115»\n"
+        "— «Матожидание: винрейт 45%, прибыль 2R, убыток 1R»\n"
+        "— «Просадка 30%» · «Серия убытков: винрейт 40%, 6 подряд, 100 сделок»\n"
+        "— «Келли: винрейт 55%, R 1.5» · «Безубыточный винрейт: R 2»\n"
+        "— «Цена пункта: EURUSD, лот 0.5» · «Маржа: 1 лот EURUSD, курс 1.10, плечо 30»\n"
+        "— «Ликвидация: вход 60000, плечо 10, лонг» · «Средняя цена: 10 по 100, 5 по 90»\n"
+        "— «Сложный процент: 10000, 8% годовых, 10 лет, взнос 200» · «Годовой рост: с 10000 до 18000 за 4 года» · «Изменение: с 80 до 100»\n"
+        "Журнал сделок (в открытом проекте): «Мой счёт: 10000 EUR, риск 1%», «Сделка: EURUSD лонг, вход 1.0850, стоп 1.0820, цель 1.0910», "
+        "«Закрой сделку 1: 1.0895», «Сделки», «Статистика сделок», «Выгрузи сделки».\n"
+        "Это расчёты и записи, а не сделки у брокера и не совет, что покупать.")
+NOTE = "Расчёт — арифметика по введённым числам; это не совет и не обещание результата. Решение о сделке принимает владелец."
+FIN = re.compile(r"позици|лот[аеуы]?\b|стоп|риск|сделк|трейд|форекс|forex|акци[яйию]|крипт|биткоин|плеч[оа]|марж|просадк|винрейт|ожидани|доходност|инвест|пункт|пипс|тейк|"
+                 r"ликвидн|ордер|имбаланс|smart money|smc|\bfvg\b|wyckoff|вайкофф|сетап|рынок|рынк|валют|опцион|фьючерс", re.I)
+
+# сокращения трейдера → полные слова, которые есть в справочнике (поиск по файлам проекта не видит слова короче 4 букв)
+ABBR = {
+    "fvg": "fair value имбаланс разрыв справедливой стоимости", "фвг": "fair value имбаланс разрыв справедливой стоимости", "имб": "имбаланс разрыв справедливой стоимости fair value",
+    "ob": "order block ордер-блок ордер блок",
+    "bos": "break structure слом структуры", "бос": "break structure слом структуры", "choch": "change character смена характера", "чоч": "change character смена характера choch",
+    "mss": "market structure shift сдвиг структуры", "мсс": "market structure shift сдвиг структуры",
+    "smc": "smart money concept структура ликвидность", "смк": "smart money concept структура ликвидность", "смарт": "smart money concept", "мани": "smart money concept",
+    "вайкофф": "wyckoff накопление распределение", "вайкоф": "wyckoff накопление распределение", "киллзона": "killzones торговые окна сессии", "киллзоны": "killzones торговые окна сессии",
+    "киллзон": "killzones торговые окна сессии", "ордерблок": "order block ордер-блок", "ордерблоки": "order block ордер-блок", "имбаланс": "fair value разрыв справедливой стоимости",
+    "ict": "smart money модель входа ликвидность", "ote": "optimal trade entry оптимальная зона входа", "оте": "optimal trade entry оптимальная зона входа",
+    "idm": "inducement приманка ликвидность", "идм": "inducement приманка ликвидность", "smt": "дивергенция связанных инструментов", "смт": "дивергенция связанных инструментов",
+    "amd": "power three накопление манипуляция распределение", "амд": "power three накопление манипуляция распределение", "po3": "power three накопление манипуляция распределение",
+    "bsl": "buy-side liquidity ликвидность над максимумами", "ssl": "sell-side liquidity ликвидность под минимумами",
+    "eqh": "equal highs равные максимумы ликвидность", "eql": "equal lows равные минимумы ликвидность",
+    "pdh": "previous high максимум вчерашнего ликвидность", "pdl": "previous минимум вчерашнего ликвидность",
+    "htf": "старший таймфрейм higher timeframe", "ltf": "младший таймфрейм lower timeframe", "тф": "таймфрейм", "кз": "killzones торговые окна сессии",
+    "sl": "стоп-лосс stop loss", "сл": "стоп-лосс stop loss", "tp": "тейк-профит take profit", "тп": "тейк-профит take profit",
+    "rr": "соотношение прибыли риску risk reward", "рр": "соотношение прибыли риску risk reward", "бу": "безубыток перевод стопа",
+    "dxy": "индекс доллара", "nfp": "занятость отчёт payrolls", "cpi": "инфляция индекс потребительских цен", "фрс": "ставка центробанк заседание", "ецб": "ставка центробанк заседание",
+    "atr": "средний истинный диапазон average true range волатильность", "rsi": "индекс относительной силы relative strength", "ema": "экспоненциальная скользящая средняя",
+    "sma": "простая скользящая средняя", "poc": "точка контроля профиль объёма", "дд": "просадка drawdown", "ликва": "ликвидность liquidity", "свип": "снятие ликвидности sweep",
+    "etf": "биржевой фонд индексный", "eps": "прибыль акцию отчётность", "dca": "усреднение стоимости регулярные взносы", "cfd": "контракт разницу плечо",
+    "iv": "подразумеваемая волатильность implied volatility", "бтк": "биткоин bitcoin", "btc": "биткоин bitcoin",
+}
+
+
+def projects():
+    import jarvis_projects
+
+    return jarvis_projects
+
+
+def norm(text):
+    return SPACE.sub(" ", NAME.sub("", str(text or "").strip())).strip().rstrip(" .!?…").strip()
+
+
+# ---- числа ----
+def value(raw):
+    """Число из записи владельца: «10 000», «1,0850», «2.5», «10к», «1,5 млн»."""
+    found = re.match(rf"\s*({NUMBER})\s*(тыс\w*|к\b|k\b|млн\w*|миллион\w*|m\b)?", str(raw), re.I)
+    if not found:
+        return None
+    number = float(found[1].replace(" ", "").replace("\u00a0", "").replace(",", "."))
+    scale = (found[2] or "").casefold()
+    return number * (1_000_000 if scale[:1] in {"м", "m"} else 1000 if scale else 1)
+
+
+def decimals(raw):
+    """Сколько знаков после запятой было в числе, как его ввели (чтобы цены показывать так же)."""
+    found = re.search(r"[.,](\d+)\s*$", str(raw).strip())
+    return len(found[1]) if found else 0
+
+
+def show(number, digits=2, trim=True):
+    """Число по-русски: пробел между тысячами, запятая перед дробью."""
+    if number is None or isinstance(number, bool):
+        return "—"
+    if abs(number) >= 1e15 or math.isnan(number) or math.isinf(number):
+        return "слишком большое число"
+    text = f"{number:,.{max(0, digits)}f}".replace(",", " ")
+    if trim and "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text.replace(".", ",").replace("-", "−") if text not in {"-0", "−0"} else "0"
+
+
+def price(number, digits):
+    return show(number, max(0, min(8, digits)), trim=False)
+
+
+def grab(text, names, tail=""):
+    """Число после слова-ключа («вход 1.0850», «риск: 1%») и то, что стоит сразу за числом."""
+    found = re.search(rf"(?<![а-яёa-z])(?:{names})\w*{tail}\s*[:=]?\s*({NUMBER}{SCALE})\s*([%$€£]|[a-zа-яё]+)?", text, re.I)
+    if not found:
+        return None, "", ""
+    return value(found[1]), (found[2] or "").casefold(), found[1]
+
+
+def percent(text, names):
+    number, unit, _ = grab(text, names)
+    return number if number is not None else None, unit
+
+
+def currency_of(word):
+    word = str(word or "").casefold()
+    for key, code in MONEY_WORDS.items():
+        if word.startswith(key):
+            return code
+    return word.upper() if word in CURRENCIES else ""
+
+
+def symbol_of(text):
+    """Инструмент из фразы: («EURUSD», вид) — вид: forex, gold, crypto или ''."""
+    low = text.casefold()
+    for key, code in GOLD.items():
+        if re.search(rf"(?<![a-zа-яё]){key}(?![a-zа-яё])", low):
+            return code, "gold"
+    for found in re.finditer(r"(?<![a-zа-яё])([a-z]{3})/?([a-z]{3})(?![a-zа-яё])", low):
+        if found[1] in CURRENCIES and found[2] in CURRENCIES and found[1] != found[2]:
+            return (found[1] + found[2]).upper(), "forex"
+    for found in re.finditer(r"(?<![a-zа-яё])([a-z]{2,5})\s*/?\s*(usdt|usdc|usd|eur)?(?![a-zа-яё])", low):
+        if found[1] in CRYPTO:
+            return (found[1] + (found[2] or "usd")).upper(), "crypto"
+    for key, code in CRYPTO_NAMES.items():
+        if key in low:
+            return code + "USD", "crypto"
+    found = re.search(r"(?<![A-Za-zА-Яа-яёЁ])([A-Z]{1,5})(?![A-Za-zА-Яа-яёЁ])", text)
+    if found and found[1] not in {"R", "RR", "SL", "TP", "EUR", "USD", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD"}:
+        return found[1], "stock"
+    return "", ""
+
+
+def side_of(text):
+    low = text.casefold()
+    if re.search(r"(?<![а-яёa-z])(?:лонг|long|покупк|купил|покупаю|buy|бай)", low):
+        return "long"
+    if re.search(r"(?<![а-яёa-z])(?:шорт|short|продаж|продал|продаю|sell|селл)", low):
+        return "short"
+    return ""
+
+
+def account_currency(text, default=""):
+    found = re.search(r"(?:сч[её]т\w*|валют\w+\s+сч[её]та|депозит\w*)\s+(?:в\s+)?(usd|eur|gbp|jpy|chf|aud|nzd|cad|доллар\w*|евро|фунт\w*)", text, re.I)
+    if found:
+        return currency_of(found[1]) or default
+    found = re.search(rf"(?:сч[её]т|депозит|баланс|капитал)\w*\s*[:=]?\s*{NUMBER}{SCALE}\s*([$€£]|[a-zа-яё]+)", text, re.I)
+    return (currency_of(found[1]) if found else "") or default
+
+
+# ---- расчёты ----
+def fail(words):
+    return {"ok": False, "lines": [words]}
+
+
+def done(lines, **fields):
+    fields.update(ok=True, lines=lines)
+    return fields
+
+
+def risk_money(text, account, saved=None):
+    """Риск на сделку в деньгах и в процентах: из фразы, иначе из сохранённого счёта проекта."""
+    number, unit, _ = grab(text, "риск", tail=r"(?:\s+на\s+сделку)?")
+    saved = saved or {}
+    if number is None:
+        if saved.get("risk"):
+            number, unit = float(saved["risk"]), "%"
+        else:
+            return None, None
+    if unit == "%" or unit.startswith("процент") or (not currency_of(unit) and number <= 10):
+        return (account * number / 100 if account else None), number
+    return number, (number / account * 100 if account else None)
+
+
+def position(text, saved=None):
+    """Размер позиции от риска и расстояния до стопа."""
+    saved = saved or {}
+    account, _, _ = grab(text, "сч[её]т|депозит|баланс|капитал")
+    account = account if account is not None else saved.get("size")
+    entry, _, entry_raw = grab(text, "вход|entry|открыти")
+    stop, _, stop_raw = grab(text, "стоп(?:-?лосс)?|stop(?:[- ]?loss)?|sl")
+    target, _, _ = grab(text, "цел[ьи]|тейк(?:-?профит)?|take(?:[- ]?profit)?|tp")
+    if entry is None or stop is None:
+        return fail("Для размера позиции нужны вход и стоп: «Размер позиции: счёт 10000, риск 1%, вход 1.0850, стоп 1.0820».")
+    money, share = risk_money(text, account, saved)
+    if money is None:
+        return fail("Не хватает счёта и риска: «счёт 10000, риск 1%» (или задайте их один раз: «Мой счёт: 10000 EUR, риск 1%»).")
+    if money <= 0 or entry <= 0 or stop <= 0:
+        return fail("Счёт, риск, вход и стоп должны быть больше нуля.")
+    distance = abs(entry - stop)
+    if not distance:
+        return fail("Вход и стоп совпадают — расстояние до стопа нулевое, размер посчитать нельзя.")
+    digits = max(decimals(entry_raw), decimals(stop_raw))
+    side = "long" if stop < entry else "short"
+    code, kind = symbol_of(text)
+    money_code = account_currency(text, saved.get("currency") or "")
+    lines = [f"Риск на сделку — {show(money)}" + (f" {money_code}" if money_code else "") + (f" ({show(share)}% счёта)" if share is not None else ""),
+             f"Расстояние до стопа — {price(distance, digits)} ({show(distance / entry * 100)}% цены), сделка в {'лонг' if side == 'long' else 'шорт'}"]
+    result = {"risk_money": round(money, 2), "risk_percent": None if share is None else round(share, 4), "stop_distance": distance, "side": side, "symbol": code}
+    leverage = lever(text)
+    if kind == "forex":
+        base, quote = code[:3], code[3:]
+        pip = 0.01 if quote == "JPY" else 0.0001
+        pips = distance / pip
+        own = money_code or ("USD" if "USD" in (base, quote) else quote)
+        if not money_code:
+            lines.append(f"Считаю, что счёт в {own}. Если нет — добавьте «счёт в EUR».")
+        rate, _, _ = grab(text, "курс(?:\\s+пересч[её]та)?")
+        if own == quote:
+            in_quote, note = money, ""
+        elif own == base:
+            in_quote, note = money * entry, f"счёт в {base}: риск переведён в {quote} по цене входа"
+        elif rate:
+            in_quote, note = money * rate, f"риск переведён в {quote} по курсу {show(rate, 5)} за 1 {own}"
+        else:
+            lines.append(f"Стоп — {show(pips, 1)} пунктов. Счёт в {own}, а пара считается в {quote}: добавьте «курс {own}{quote} …» — и я дам лоты.")
+            return done(lines, need="rate", **result)
+        units = in_quote / distance
+        lots = math.floor(units / 100000 * 100 + 1e-9) / 100
+        pip_value = pip * 100000 * money / in_quote
+        lines.append(f"Стоп — {show(pips, 1)} пунктов; пункт на 1 лот стоит {show(pip_value)} {own}")
+        lines.append(f"Размер позиции — {show(units / 100000, 3)} лота ({show(units, 0)} {base})" + (f"; {note}" if note else ""))
+        if lots >= 0.01:
+            lines.append(f"К заявке — {show(lots, 2, trim=False)} лота: риск {show(lots * pips * pip_value)} {own}")
+        else:
+            lines.append("Это меньше минимального лота 0,01: стоп слишком широк для такого риска — сузить стоп или пропустить сделку.")
+        result.update(pips=round(pips, 1), lots=lots, lots_exact=units / 100000, units=units, pip_value=round(pip_value, 4))
+        if leverage:
+            margin = units * (entry if own == quote else 1 if own == base else entry / rate) / leverage
+            lines.append(f"Маржа при плече 1:{show(leverage)} — {show(margin)} {own}")
+            result["margin"] = round(margin, 2)
+    else:
+        units = money / distance
+        if kind == "gold":
+            lines.append(f"Размер позиции — {show(units, 2)} унции = {show(units / 100, 3)} лота (лот золота — 100 унций)")
+            result.update(units=units, lots=math.floor(units + 1e-9) / 100)
+        elif kind == "crypto":
+            lines.append(f"Размер позиции — {show(units, 5)} {code[:-3] if code.endswith('USD') else code}; объём позиции {show(units * entry)}")
+            result.update(units=units)
+        else:
+            whole = math.floor(units + 1e-9)
+            lines.append(f"Размер позиции — {show(units, 4)} единиц" + (f"; целых — {show(whole, 0)}: риск {show(whole * distance)}, объём {show(whole * entry)}" if whole >= 1 else
+                                                                 "; это меньше одной единицы — нужен инструмент с дробным объёмом или стоп ближе"))
+            if not kind:
+                lines.append("Назовите инструмент (EURUSD, BTC, золото) — пересчитаю в лоты или монеты.")
+            result.update(units=units, whole=whole)
+        if leverage:
+            lines.append(f"Маржа при плече 1:{show(leverage)} — {show(units * entry / leverage)}")
+            result["margin"] = round(units * entry / leverage, 2)
+    if target is not None:
+        wrong = (target <= entry) if side == "long" else (target >= entry)
+        if wrong:
+            lines.append("Цель стоит не с той стороны от входа — проверьте числа.")
+        else:
+            ratio = abs(target - entry) / distance
+            lines.append(f"До цели — {show(ratio)}R: возможная прибыль {show(money * ratio)}" + (". Ниже 2R — сделка слабая." if ratio < 2 else ""))
+            result["r"] = round(ratio, 4)
+    if share is not None and share > 2:
+        lines.append(f"Риск {show(share)}% на сделку — это много: обычный ориентир 0,5–2%.")
+    return done(lines, **result)
+
+
+def lever(text):
+    found = re.search(rf"(?:плеч\w*|leverage)\s*[:=]?\s*(?:1\s*[:к]\s*)?({NUMBER})|(?<!\d)1\s*:\s*(\d+)(?!\d)", text, re.I)
+    number = value(found[1] or found[2]) if found else None
+    return number if number and number >= 1 else None
+
+
+def reward(text):
+    entry, _, entry_raw = grab(text, "вход|entry|открыти")
+    stop, _, stop_raw = grab(text, "стоп(?:-?лосс)?|stop(?:[- ]?loss)?|sl")
+    target, _, _ = grab(text, "цел[ьи]|тейк(?:-?профит)?|take(?:[- ]?profit)?|tp")
+    if entry is None or stop is None or target is None:
+        return fail("Нужны три числа: «Риск-прибыль: вход 100, стоп 95, цель 115».")
+    risk, gain = abs(entry - stop), abs(target - entry)
+    if not risk:
+        return fail("Вход и стоп совпадают — риск нулевой, соотношение не считается.")
+    if (stop < entry) != (target > entry):
+        return fail("Стоп и цель стоят с одной стороны от входа — проверьте числа.")
+    digits = max(decimals(entry_raw), decimals(stop_raw))
+    ratio = gain / risk
+    even = 100 / (1 + ratio)
+    return done([f"Риск — {price(risk, digits)}, возможная прибыль — {price(gain, digits)}",
+                 f"Соотношение — {show(ratio)}R ({'лонг' if stop < entry else 'шорт'})",
+                 f"Чтобы не терять, нужно выигрывать чаще {show(even, 1)}% таких сделок" + (". Ниже 2R — сделка слабая." if ratio < 2 else "")],
+                r=round(ratio, 4), breakeven_winrate=round(even, 2))
+
+
+def win_share(text):
+    number, unit, _ = grab(text, "винрейт|win ?rate|процент\\w*\\s+(?:прибыльных|побед)|прибыльных|побед|вероятност")
+    if number is None:
+        found = re.search(rf"({NUMBER})\s*%", text)
+        number = value(found[1]) if found else None
+    if number is None:
+        return None
+    return number / 100 if number > 1 or unit == "%" else number
+
+
+def ratio_of(text):
+    found = re.search(rf"(?<![a-zа-яё])(?:r|rr|рр|соотношени\w*|прибыль\s*/\s*риск)\s*[:=]?\s*(?:1\s*[:к]\s*)?({NUMBER})|({NUMBER})\s*r(?![a-zа-яё])", text, re.I)
+    if not found:
+        found = re.search(rf"(?<![\d.,])1\s*(?::|к)\s*({NUMBER})", text, re.I)
+        return value(found[1]) if found else None
+    return value(found[1] or found[2])
+
+
+def expectancy(text):
+    share = win_share(text)
+    gain, _, _ = grab(text, "(?:средн\\w+\\s+)?(?:прибыл(?!ьн)|выигрыш|профит)")
+    loss, _, _ = grab(text, "(?:средн\\w+\\s+)?(?:убыт|проигрыш|лосс)")
+    if share is None or gain is None:
+        return fail("Нужны винрейт и средняя прибыль: «Матожидание: винрейт 45%, прибыль 2R, убыток 1R».")
+    loss = 1.0 if loss is None else abs(loss)
+    if not 0 <= share <= 1 or gain < 0:
+        return fail("Винрейт — от 0 до 100%, прибыль — не меньше нуля.")
+    edge = share * gain - (1 - share) * loss
+    factor = (share * gain) / ((1 - share) * loss) if share < 1 and loss else None
+    lines = [f"Матожидание — {show(edge, 3)}R на сделку ({show(share * 100, 1)}% × {show(gain)}R − {show((1 - share) * 100, 1)}% × {show(loss)}R)",
+             f"На 100 сделок — {show(edge * 100, 1)}R" + (f"; профит-фактор {show(factor)}" if factor is not None else "")]
+    lines.append("Система в плюсе, пока сохраняются эти числа — проверяйте их на выборке от 100 сделок." if edge > 0 else
+                 "Система в минус или в ноль: при таких числах торговать её нельзя — нужен выше винрейт или больше R.")
+    return done(lines, expectancy_r=round(edge, 4), profit_factor=None if factor is None else round(factor, 4))
+
+
+def drawdown(text):
+    found = re.search(rf"({NUMBER})\s*%?", text)
+    fall = value(found[1]) if found else None
+    if fall is None or not 0 < fall < 100:
+        return fail("Просадка — от 0 до 100%: «Просадка 30%».")
+    back = fall / (100 - fall) * 100
+    return done([f"После просадки {show(fall)}% нужно вырасти на {show(back)}%, чтобы вернуться к прежнему счёту",
+                 "Чем глубже просадка, тем труднее выбраться: поэтому убыток режут рано."], recovery_percent=round(back, 4))
+
+
+def kelly(text):
+    share, ratio = win_share(text), ratio_of(text)
+    if share is None or not ratio:
+        return fail("Нужны винрейт и R: «Келли: винрейт 55%, R 1.5».")
+    if not 0 <= share <= 1 or ratio <= 0:
+        return fail("Винрейт — от 0 до 100%, R — больше нуля.")
+    part = share - (1 - share) / ratio
+    if part <= 0:
+        return done([f"Келли — {show(part * 100, 1)}%: у системы нет преимущества при винрейте {show(share * 100, 1)}% и {show(ratio)}R — ставить на неё не на что."], kelly=round(part, 4))
+    return done([f"Полный Келли — {show(part * 100, 1)}% счёта на сделку (винрейт {show(share * 100, 1)}%, {show(ratio)}R)",
+                 f"Половина — {show(part * 50, 1)}%, четверть — {show(part * 25, 1)}%",
+                 "Полный Келли даёт огромные просадки, а винрейт и R известны неточно: на практике риск держат 0,5–2% на сделку."], kelly=round(part, 4))
+
+
+def break_even(text):
+    ratio = ratio_of(text)
+    if ratio is None:
+        found = re.search(rf"({NUMBER})", text)
+        ratio = value(found[1]) if found else None
+    if not ratio or ratio <= 0:
+        return fail("Нужно соотношение: «Безубыточный винрейт: R 2».")
+    return done([f"При {show(ratio)}R безубыточный винрейт — {show(100 / (1 + ratio), 1)}%: выше него система зарабатывает, ниже — теряет (без учёта комиссий)."],
+                breakeven_winrate=round(100 / (1 + ratio), 2))
+
+
+def pip_cost(text, saved=None):
+    code, kind = symbol_of(text)
+    if kind != "forex":
+        return fail("Назовите валютную пару: «Цена пункта: EURUSD, лот 0.5».")
+    base, quote = code[:3], code[3:]
+    lots = lot_of(text) or 1.0
+    own = account_currency(text, (saved or {}).get("currency") or ("USD" if "USD" in (base, quote) else quote))
+    rate, _, _ = grab(text, "курс|цена(?!\\s+пункта)")
+    pip = 0.01 if quote == "JPY" else 0.0001
+    in_quote = pip * 100000 * lots
+    if own == quote:
+        return done([f"Пункт {code} при объёме {show(lots)} лота стоит {show(in_quote)} {quote}"], pip_value=round(in_quote, 4), currency=quote)
+    if not rate:
+        return done([f"Пункт {code} при объёме {show(lots)} лота стоит {show(in_quote)} {quote}",
+                     f"Чтобы перевести в {own}, добавьте " + ("цену пары: «курс 150.00»" if own == base else f"курс: сколько {quote} дают за 1 {own}")], pip_value=round(in_quote, 4), currency=quote)
+    return done([f"Пункт {code} при объёме {show(lots)} лота стоит {show(in_quote)} {quote} = {show(in_quote / rate)} {own} по курсу {show(rate, 5)}"],
+                pip_value=round(in_quote / rate, 4), currency=own)
+
+
+def lot_of(text):
+    found = re.search(rf"({NUMBER})\s*лот|(?:лот\w*|объ[её]м\w*)\s*[:=]?\s*({NUMBER})", text, re.I)
+    return value(found[1] or found[2]) if found else None
+
+
+def margin(text):
+    leverage = lever(text)
+    if not leverage:
+        return fail("Нужно плечо: «Маржа: 1 лот EURUSD, курс 1.10, плечо 30» или «Маржа: позиция 110000, плечо 30».")
+    volume, _, _ = grab(text, "позици|объ[её]м\\s+позиции|сумм|номинал")
+    code, kind = symbol_of(text)
+    lots = lot_of(text)
+    if volume is None and kind == "forex" and lots:
+        rate, _, _ = grab(text, "курс|цена")
+        base, quote = code[:3], code[3:]
+        if rate:
+            volume, unit = lots * 100000 * rate, quote
+        else:
+            volume, unit = lots * 100000, base
+        return done([f"Объём позиции — {show(volume)} {unit} ({show(lots)} лота {code})", f"Маржа при плече 1:{show(leverage)} — {show(volume / leverage)} {unit}",
+                     "Маржа — залог, а не риск: риск задаёт стоп."], margin=round(volume / leverage, 2), currency=unit)
+    if volume is None:
+        return fail("Нужен объём позиции: «Маржа: позиция 110000, плечо 30».")
+    return done([f"Маржа при плече 1:{show(leverage)} — {show(volume / leverage)} (объём позиции {show(volume)})", "Маржа — залог, а не риск: риск задаёт стоп."],
+                margin=round(volume / leverage, 2))
+
+
+def liquidation(text):
+    entry, _, raw = grab(text, "вход|entry|цена")
+    leverage, side = lever(text), side_of(text)
+    if entry is None or not leverage or leverage <= 1:
+        return fail("Нужны вход и плечо больше 1: «Ликвидация: вход 60000, плечо 10, лонг».")
+    side = side or "long"
+    level = entry * (1 - 1 / leverage) if side == "long" else entry * (1 + 1 / leverage)
+    digits = decimals(raw)
+    return done([f"{'Лонг' if side == 'long' else 'Шорт'} с плечом {show(leverage)}: ликвидация примерно у {price(level, digits)} — движение против позиции на {show(100 / leverage)}%",
+                 "На деле раньше: биржа держит поддерживающую маржу и берёт комиссии. Точную цену показывает сама биржа; стоп ставят заметно ближе ликвидации."],
+                liquidation=round(level, 8), move_percent=round(100 / leverage, 4))
+
+
+def no_run(share_loss, length, trades):
+    """Вероятность, что в серии сделок НЕ будет length убытков подряд (точный счёт по состояниям)."""
+    state = [1.0] + [0.0] * (length - 1)
+    for _ in range(trades):
+        fresh = [0.0] * length
+        total = sum(state)
+        fresh[0] = total * (1 - share_loss)
+        for index in range(length - 1):
+            fresh[index + 1] = state[index] * share_loss
+        state = fresh
+    return sum(state)
+
+
+def streak(text, saved=None):
+    share = win_share(text)
+    found = re.search(r"(\d+)\s*(?:подряд|убытк\w*\s+подряд)|подряд\s*[:=]?\s*(\d+)", text, re.I)
+    length = int(found[1] or found[2]) if found else None
+    found = re.search(r"(\d+)\s*сдел|сдел\w+\s*[:=]?\s*(\d+)", text, re.I)
+    trades = int(found[1] or found[2]) if found else 100
+    if share is None or not length:
+        return fail("Нужны винрейт и длина серии: «Серия убытков: винрейт 40%, 6 подряд, 100 сделок».")
+    if not 0 < share < 1 or not 1 <= length <= 60 or not 1 <= trades <= 5000:
+        return fail("Винрейт — между 0 и 100%, серия — до 60, сделок — до 5000.")
+    lose = 1 - share
+    one = lose ** length
+    some = 1 - no_run(lose, length, trades)
+    lines = [f"{length} убытков подряд при винрейте {show(share * 100, 1)}%: вероятность для одной такой цепочки — {show(one * 100)}%",
+             f"На {trades} сделках хотя бы одна такая серия случится с вероятностью {show(some * 100, 1)}%"]
+    risk, _, _ = grab(text, "риск")
+    risk = risk if risk is not None else (saved or {}).get("risk")
+    if risk and 0 < risk < 100:
+        lines.append(f"При риске {show(risk)}% на сделку такая серия снимет {show((1 - (1 - risk / 100) ** length) * 100, 1)}% счёта")
+    lines.append("Серии убытков — норма для любой системы: размер риска выбирают так, чтобы пережить их спокойно.")
+    return done(lines, chain_probability=round(one, 6), in_sample_probability=round(some, 6))
+
+
+def average(text):
+    pairs = re.findall(rf"({NUMBER})\s*(?:шт\w*|монет\w*|акци\w*|лот\w*)?\s*(?:по|x|х|×|@)\s*({NUMBER})", text, re.I)
+    if not pairs:
+        return fail("Напишите покупки так: «Средняя цена: 10 по 100, 5 по 90».")
+    amount = sum(value(count) for count, _ in pairs)
+    spent = sum(value(count) * value(each) for count, each in pairs)
+    if amount <= 0:
+        return fail("Количество должно быть больше нуля.")
+    digits = max(2, max(decimals(each) for _, each in pairs))
+    return done([f"Средняя цена — {price(spent / amount, digits)} (всего {show(amount, 6)} на сумму {show(spent)})",
+                 "Докупать убыточную позицию — значит увеличивать риск: средняя цена ниже, но потеря при дальнейшем падении больше."],
+                average=round(spent / amount, 8), amount=amount, cost=round(spent, 2))
+
+
+def change(text):
+    found = re.search(rf"(?:с|от)\s*({NUMBER}{SCALE})\s*(?:до|к|на|→|->)\s*({NUMBER}{SCALE})|({NUMBER}{SCALE})\s*(?:→|->|—|-)\s*({NUMBER}{SCALE})", text, re.I)
+    if not found:
+        return fail("Напишите так: «Изменение: с 80 до 100».")
+    start, end = value(found[1] or found[3]), value(found[2] or found[4])
+    if not start:
+        return fail("Начальное значение не может быть нулём.")
+    move = (end - start) / start * 100
+    lines = [f"С {show(start, 6)} до {show(end, 6)} — это {'+' if move >= 0 else ''}{show(move)}%"]
+    if end and move:
+        lines.append(f"Обратный путь, с {show(end, 6)} до {show(start, 6)}, — {'+' if start >= end else ''}{show((start - end) / end * 100)}%")
+    return done(lines, change_percent=round(move, 4))
+
+
+def growth(text):
+    found = re.search(rf"(?:с|от)?\s*({NUMBER}{SCALE})\s*(?:до|к|→|->|—)\s*({NUMBER}{SCALE})", text, re.I)
+    years = span(text)
+    if not found or not years:
+        return fail("Напишите так: «Годовой рост: с 10000 до 18000 за 4 года».")
+    start, end = value(found[1]), value(found[2])
+    if start <= 0 or end <= 0:
+        return fail("Начало и конец должны быть больше нуля.")
+    rate = (end / start) ** (1 / years) - 1
+    return done([f"С {show(start)} до {show(end)} за {show(years)} лет — среднегодовой рост {show(rate * 100)}% (всего {'+' if end >= start else ''}{show((end / start - 1) * 100)}%)"],
+                cagr_percent=round(rate * 100, 4))
+
+
+def span(text):
+    """Срок в годах: «10 лет», «за 4 года», «18 месяцев»."""
+    found = re.search(rf"({NUMBER})\s*(?:лет|год\w*)", text, re.I)
+    years = value(found[1]) if found else 0
+    found = re.search(rf"({NUMBER})\s*мес", text, re.I)
+    return years + (value(found[1]) / 12 if found else 0)
+
+
+def compound(text):
+    rate_found = re.search(rf"({NUMBER})\s*(?:%|процент\w*)", text, re.I)
+    years = span(text)
+    payment, _, _ = grab(text, "взнос|пополнен|доклад|добавля")
+    rest = text[:rate_found.start()] if rate_found else text
+    start, _, _ = grab(rest, "сумм|начал|вклад|капитал|старт")
+    if start is None:
+        found = re.search(rf"({NUMBER}{SCALE})", rest)
+        start = value(found[1]) if found else None
+    if start is None or not rate_found or not years:
+        return fail("Нужны сумма, ставка и срок: «Сложный процент: 10000, 8% годовых, 10 лет» (можно «взнос 200» в месяц).")
+    rate = value(rate_found[1]) / 100
+    if start < 0 or rate <= -1 or years > 100:
+        return fail("Проверьте числа: сумма не меньше нуля, срок до 100 лет.")
+    if not payment:
+        total = start * (1 + rate) ** years
+        return done([f"{show(start)} под {show(rate * 100)}% годовых за {show(years)} лет станут {show(total)} (начисление раз в год)",
+                     f"Прибыль — {show(total - start)}; удвоение примерно за {show(72 / (rate * 100), 1)} лет (правило 72)" if rate > 0 else f"Прибыль — {show(total - start)}",
+                     "Это арифметика при постоянной ставке: настоящая доходность меняется год от года и не обещана."], future_value=round(total, 2))
+    months, monthly = round(years * 12), rate / 12
+    grown = (1 + monthly) ** months
+    total = start * grown + (payment * (grown - 1) / monthly if monthly else payment * months)
+    paid = start + payment * months
+    return done([f"{show(start)} и по {show(payment)} каждый месяц под {show(rate * 100)}% годовых за {show(years)} лет станут {show(total)} (начисление раз в месяц)",
+                 f"Внесено — {show(paid)}, прибыль — {show(total - paid)}",
+                 "Это арифметика при постоянной ставке: настоящая доходность меняется год от года и не обещана."], future_value=round(total, 2), paid=round(paid, 2))
+
+
+CALC = [
+    ("position", re.compile(rf"^(?:(?:посчитай|рассчитай|какой)\s+)?(?:размер|объ[её]м)\s+(?:позици\w+|лота|сделки)(?:{SEP}|\s+)(.+)$|^(?:посчитай|рассчитай)\s+(?:позици\w+|лот\w*){SEP}?(.+)$|^лот{SEP}(.+)$", re.I | re.S), position),
+    ("reward", re.compile(rf"^(?:риск\s*[-/ ]\s*(?:прибыль|профит|reward)|соотношени\w+(?:\s+риск\w*\s+(?:к\s+|и\s+)?прибыл\w*|\s+прибыл\w*\s+(?:к\s+)?риск\w*)?|rr|рр){SEP}(.+)$", re.I | re.S), reward),
+    ("expectancy", re.compile(rf"^(?:мат\w*[ -]?ожидани\w+|ожидани\w+\s+системы){SEP}(.+)$", re.I | re.S), expectancy),
+    ("drawdown", re.compile(rf"^(?:просадка|восстановление(?:\s+после\s+просадки)?)(?:{SEP}|\s+)(\d.*)$", re.I | re.S), drawdown),
+    ("streak", re.compile(rf"^сери\w+\s+убытк\w+{SEP}(.+)$", re.I | re.S), streak),
+    ("kelly", re.compile(rf"^(?:критери\w+\s+)?келли{SEP}(.+)$", re.I | re.S), kelly),
+    ("breakeven", re.compile(rf"^безубыточн\w+\s+(?:винрейт|процент)\w*(?:{SEP}|\s+)(.+)$", re.I | re.S), break_even),
+    ("pip", re.compile(rf"^(?:цена|стоимость)\s+пункта(?:{SEP}|\s+)(.+)$", re.I | re.S), pip_cost),
+    ("margin", re.compile(rf"^маржа{SEP}(.+)$", re.I | re.S), margin),
+    ("liquidation", re.compile(rf"^(?:цена\s+)?ликвидаци\w+{SEP}(.+)$", re.I | re.S), liquidation),
+    ("average", re.compile(rf"^средн\w+\s+цена{SEP}(.+)$", re.I | re.S), average),
+    ("compound", re.compile(rf"^сложн\w+\s+процент\w*{SEP}(.+)$", re.I | re.S), compound),
+    ("growth", re.compile(rf"^(?:cagr|годовой\s+рост|среднегодов\w+\s+(?:рост|доходность)){SEP}(.+)$", re.I | re.S), growth),
+    ("change", re.compile(rf"^(?:изменение|разница)(?:\s+в\s+процентах)?{SEP}(.+)$", re.I | re.S), change),
+]
+KINDS = {name: function for name, _, function in CALC}
+WITH_ACCOUNT = {"position", "pip", "streak"}
+SHOW_HELP = re.compile(r"^(?:финансовый\s+стол|расч[её]ты(?:\s+трейдера)?|калькулятор\w*\s+трейдера|помощь\s+по\s+расч[её]там)$", re.I)
+
+
+def compute(kind, text, saved=None):
+    function = KINDS.get(kind)
+    if function is None:
+        return fail("Такого расчёта нет. Есть: " + ", ".join(KINDS) + ".")
+    try:
+        return function(text, saved) if kind in WITH_ACCOUNT else function(text)
+    except (ValueError, ZeroDivisionError, OverflowError, TypeError):
+        return fail("Не получилось посчитать — проверьте числа.")
+
+
+def calculate(text, saved=None):
+    """(вид расчёта, результат) или (None, None), если фраза — не расчёт."""
+    for kind, pattern, _ in CALC:
+        found = pattern.match(text)
+        if found:
+            body = next((group for group in found.groups() if group), "")
+            return kind, compute(kind, body, saved)
+    return None, None
+
+
+# ---- журнал сделок ----
+def folder(name):
+    return projects().FOLDER / name
+
+
+def load(name, file, default):
+    try:
+        data = json.loads((folder(name) / file).read_text("utf-8"))
+    except (OSError, ValueError):
+        return default
+    return data if isinstance(data, type(default)) else default
+
+
+def keep(name, file, data):
+    place = folder(name)
+    place.mkdir(parents=True, exist_ok=True)
+    temporary = place / (file + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    temporary.replace(place / file)
+
+
+def account(name):
+    data = load(name, ACCOUNT, {})
+    clean = {}
+    for key in ("size", "risk", "day_limit"):
+        try:
+            number = float(data.get(key))
+            if 0 < number < 1e12:
+                clean[key] = number
+        except (TypeError, ValueError):
+            pass
+    code = str(data.get("currency") or "").upper()
+    if code.casefold() in CURRENCIES:
+        clean["currency"] = code
+    return clean
+
+
+def account_words(name):
+    data = account(name)
+    if not data:
+        return "Счёт для проекта не задан. Пример: «Мой счёт: 10000 EUR, риск 1%, дневной предел 2%»."
+    parts = []
+    if data.get("size"):
+        parts.append(f"счёт {show(data['size'])}" + (f" {data['currency']}" if data.get("currency") else ""))
+    if data.get("risk"):
+        parts.append(f"риск на сделку {show(data['risk'])}%" + (f" = {show(data['size'] * data['risk'] / 100)}" if data.get("size") else ""))
+    if data.get("day_limit"):
+        parts.append(f"дневной предел потерь {show(data['day_limit'])}%")
+    return f"Проект «{name}»: " + ", ".join(parts) + "."
+
+
+def set_account(name, text):
+    data = account(name)
+    size, _, _ = grab(text, "сч[её]т|депозит|баланс|капитал")
+    if size is None:
+        found = re.match(rf"\s*({NUMBER}{SCALE})", text)
+        size = value(found[1]) if found else None
+    risk, unit, _ = grab(text, "риск", tail=r"(?:\s+на\s+сделку)?")
+    limit, _, _ = grab(text, "(?:дневн\\w+\\s+)?(?:предел|лимит)", tail=r"(?:\s+потерь|\s+убытк\w+)?")
+    code = account_currency("счёт " + text, "") or next((currency_of(word) for word in re.findall(r"[$€£]|[a-zа-яё]+", text.casefold()) if currency_of(word)), "")
+    if size is None and risk is None and limit is None and not code:
+        return "Не понял числа. Пример: «Мой счёт: 10000 EUR, риск 1%, дневной предел 2%»."
+    if size is not None:
+        if not 0 < size < 1e12:
+            return "Размер счёта должен быть больше нуля."
+        data["size"] = size
+    if risk is not None:
+        if unit and unit != "%" and not unit.startswith("процент") and currency_of(unit) and data.get("size"):
+            risk = risk / data["size"] * 100
+        if not 0 < risk <= 100:
+            return "Риск на сделку — от 0 до 100% счёта."
+        data["risk"] = round(risk, 4)
+    if limit is not None:
+        if not 0 < limit <= 100:
+            return "Дневной предел — от 0 до 100% счёта."
+        data["day_limit"] = limit
+    if code:
+        data["currency"] = code
+    keep(name, ACCOUNT, data)
+    words = account_words(name)
+    if data.get("risk", 0) > 2:
+        words += " Риск выше 2% на сделку — это много: обычный ориентир 0,5–2%."
+    return "Записал. " + words
+
+
+def book(name):
+    data = load(name, TRADES, {})
+    trades = []
+    for item in data.get("trades") if isinstance(data.get("trades"), list) else []:
+        try:
+            trade = {"id": int(item["id"]), "opened": str(item.get("opened") or "")[:16], "symbol": str(item.get("symbol") or "")[:20], "side": "short" if item.get("side") == "short" else "long",
+                     "entry": float(item["entry"]), "stop": float(item["stop"]), "target": None if item.get("target") is None else float(item["target"]),
+                     "size": None if item.get("size") is None else float(item["size"]), "risk": None if item.get("risk") is None else float(item["risk"]),
+                     "setup": str(item.get("setup") or "")[:80], "note": str(item.get("note") or "")[:300], "closed": str(item.get("closed") or "")[:16] or None,
+                     "exit": None if item.get("exit") is None else float(item["exit"]), "r": None if item.get("r") is None else float(item["r"]), "digits": max(0, min(8, int(item.get("digits") or 2)))}
+        except (KeyError, TypeError, ValueError):
+            continue
+        if trade["entry"] > 0 and trade["stop"] > 0 and trade["entry"] != trade["stop"]:
+            trades.append(trade)
+    nxt = data.get("next") if isinstance(data.get("next"), int) else 1
+    return {"next": max([nxt] + [trade["id"] + 1 for trade in trades]), "trades": trades[-MOST:]}
+
+
+def planned(trade):
+    if trade["target"] is None:
+        return None
+    return abs(trade["target"] - trade["entry"]) / abs(trade["entry"] - trade["stop"])
+
+
+def line(trade):
+    digits = trade["digits"]
+    words = f"№{trade['id']} {trade['symbol'] or 'без названия'} {'лонг' if trade['side'] == 'long' else 'шорт'}: вход {price(trade['entry'], digits)}, стоп {price(trade['stop'], digits)}"
+    if trade["target"] is not None:
+        words += f", цель {price(trade['target'], digits)} ({show(planned(trade))}R)"
+    if trade["closed"]:
+        words += f" → закрыта по {price(trade['exit'], digits)}: {'+' if trade['r'] > 0 else ''}{show(trade['r'])}R"
+    if trade["setup"]:
+        words += f" · {trade['setup']}"
+    return words
+
+
+def add_trade(name, text):
+    try:
+        if projects().SECRET.search(text):
+            return "В журнал сделок не записываю строки с паролями, кодами и номерами карт или счетов."
+    except Exception:
+        pass
+    entry, _, entry_raw = grab(text, "вход|entry|открыти|купил|продал")
+    stop, _, stop_raw = grab(text, "стоп(?:-?лосс)?|stop(?:[- ]?loss)?|sl")
+    target, _, target_raw = grab(text, "цел[ьи]|тейк(?:-?профит)?|take(?:[- ]?profit)?|tp")
+    if entry is None or stop is None:
+        return "Для записи нужны вход и стоп: «Сделка: EURUSD лонг, вход 1.0850, стоп 1.0820, цель 1.0910»."
+    if entry <= 0 or stop <= 0 or entry == stop:
+        return "Вход и стоп должны быть больше нуля и не совпадать."
+    code, kind = symbol_of(text)
+    if not kind or kind == "stock":
+        first = re.match(r"\s*([A-Za-zА-Яа-яЁё][\w.\-]{1,14})", text)
+        if first and not KEYWORD.match(first[1]):
+            code = first[1][:1].upper() + first[1][1:]
+    said, side = side_of(text), "long" if stop < entry else "short"
+    if said and said != side:
+        return f"Не сходится: сделка названа {'лонгом' if said == 'long' else 'шортом'}, а стоп стоит {'выше' if said == 'long' else 'ниже'} входа. Проверьте числа — я ничего не записал."
+    if target is not None and ((target <= entry) if side == "long" else (target >= entry)):
+        return "Цель стоит не с той стороны от входа. Проверьте числа — я ничего не записал."
+    setup = re.search(r"(?:сетап|setup|модель|причина)\s*[:—–-]\s*([^,;]+)", text, re.I)
+    saved = account(name)
+    risk, unit, _ = grab(text, "риск", tail=r"(?:\s+на\s+сделку)?")
+    if risk is not None and unit and unit != "%" and currency_of(unit) and saved.get("size"):
+        risk = risk / saved["size"] * 100
+    risk = risk if risk is not None and 0 < risk <= 100 else saved.get("risk")
+    with LOCK:
+        data = book(name)
+        if len(data["trades"]) >= MOST:
+            return f"В журнале уже {MOST} сделок — это предел. «Выгрузи сделки» и уберите старые."
+        trade = {"id": data["next"], "opened": datetime.now().isoformat(timespec="minutes"), "symbol": code, "side": side, "entry": entry, "stop": stop, "target": target,
+                 "size": lot_of(text), "risk": risk, "setup": SPACE.sub(" ", setup[1]).strip()[:80] if setup else "", "note": "", "closed": None, "exit": None, "r": None,
+                 "digits": max(decimals(entry_raw), decimals(stop_raw), decimals(target_raw) if target is not None else 0)}
+        data["trades"].append(trade)
+        data["next"] += 1
+        keep(name, TRADES, data)
+        opened = [item for item in data["trades"] if not item["closed"]]
+    words = ["Записал в журнал (это запись, а не заявка у брокера): " + line(trade) + "."]
+    ratio = planned(trade)
+    if ratio is not None and ratio < 2:
+        words.append(f"До цели {show(ratio)}R — ниже 2R, сделка слабая.")
+    if saved.get("size") and risk:
+        money = saved["size"] * risk / 100
+        sized = position(f"счёт {saved['size']}, риск {risk}%, вход {entry_raw}, стоп {stop_raw}, {code}", saved)
+        found_lines = sized.get("lines", [])
+        size_line = next((item for item in found_lines if item.startswith("К заявке")), "") or next((item for item in found_lines if item.startswith("Размер позиции")), "")
+        words.append(f"Риск {show(risk)}% = {show(money)}" + (f" {saved['currency']}" if saved.get("currency") else "") + (f". {size_line}" if size_line else "") + ".")
+    total = sum(item["risk"] or 0 for item in opened)
+    if len(opened) > 1 and total:
+        words.append(f"Открытых сделок — {len(opened)}, суммарный риск {show(total)}%" + (" — это много, проверьте, не связаны ли инструменты." if total > 3 * (risk or 1) or total > 5 else "."))
+    words.append(day_warning(name))
+    return " ".join(word for word in words if word)
+
+
+def result_r(trade, exit_price):
+    move = (exit_price - trade["entry"]) if trade["side"] == "long" else (trade["entry"] - exit_price)
+    return move / abs(trade["entry"] - trade["stop"])
+
+
+def close_trade(name, number, text):
+    with LOCK:
+        data = book(name)
+        trade = next((item for item in data["trades"] if item["id"] == number), None)
+        if trade is None:
+            return f"Сделки №{number} в журнале нет. «Сделки» — список."
+        if trade["closed"]:
+            return f"Сделка №{number} уже закрыта: {'+' if trade['r'] > 0 else ''}{show(trade['r'])}R."
+        low = text.casefold()
+        if re.search(r"безубыт|в\s+ноль|\bбу\b", low):
+            exit_price = trade["entry"]
+        elif re.search(r"стоп|stop", low) and not re.search(NUMBER, low):
+            exit_price = trade["stop"]
+        elif re.search(r"цел|тейк|take", low) and not re.search(NUMBER, low):
+            if trade["target"] is None:
+                return f"У сделки №{number} цель не записана — назовите цену: «Закрой сделку {number}: 1.0895»."
+            exit_price = trade["target"]
+        else:
+            found = re.search(rf"({NUMBER})", text)
+            exit_price = value(found[1]) if found else None
+            if exit_price is None or exit_price <= 0:
+                return f"Назовите цену выхода: «Закрой сделку {number}: 1.0895» — или «стоп», «цель», «безубыток»."
+        trade["exit"], trade["closed"] = exit_price, datetime.now().isoformat(timespec="minutes")
+        trade["r"] = round(result_r(trade, exit_price), 4)
+        keep(name, TRADES, data)
+    saved = account(name)
+    words = f"Закрыл в журнале: {line(trade)}."
+    if saved.get("size") and trade["risk"]:
+        words += f" В деньгах — {'+' if trade['r'] > 0 else ''}{show(saved['size'] * trade['risk'] / 100 * trade['r'])}" + (f" {saved['currency']}" if saved.get("currency") else "") + " (по риску из журнала)."
+    if trade["r"] < -1.1:
+        words += " Убыток больше 1R: выход был дальше стопа — проскальзывание или стоп сдвигали?"
+    return (words + " " + day_warning(name)).strip()
+
+
+def today(trades):
+    day = datetime.now().date().isoformat()
+    return [trade for trade in trades if trade["closed"] and trade["closed"][:10] == day]
+
+
+def day_warning(name):
+    data, saved = book(name), account(name)
+    closed = sorted(today(data["trades"]), key=lambda trade: trade["closed"])
+    if not closed:
+        return ""
+    lost = sum((trade["risk"] or saved.get("risk") or 0) * trade["r"] for trade in closed)
+    tail = 0
+    for trade in reversed(closed):
+        if trade["r"] < -0.05:
+            tail += 1
+        else:
+            break
+    if saved.get("day_limit") and lost <= -saved["day_limit"]:
+        return f"Сегодня {show(lost)}% счёта — дневной предел {show(saved['day_limit'])}% достигнут: по вашему правилу торговля на сегодня закончена."
+    if tail >= 2:
+        return f"Сегодня {tail} убытка подряд — время для паузы: следующая сделка на эмоциях обычно худшая."
+    return ""
+
+
+def note_trade(name, number, text):
+    try:
+        if projects().SECRET.search(text):
+            return "Такую заметку не записываю: в ней что-то похожее на пароль, код или номер карты."
+    except Exception:
+        pass
+    with LOCK:
+        data = book(name)
+        trade = next((item for item in data["trades"] if item["id"] == number), None)
+        if trade is None:
+            return f"Сделки №{number} в журнале нет."
+        trade["note"] = SPACE.sub(" ", text).strip()[:300]
+        keep(name, TRADES, data)
+    return f"Заметка к сделке №{number} записана."
+
+
+def drop_trade(name, number):
+    with LOCK:
+        data = book(name)
+        trade = next((item for item in data["trades"] if item["id"] == number), None)
+        if trade is None:
+            return f"Сделки №{number} в журнале нет."
+        data["trades"].remove(trade)
+        removed = load(name, REMOVED, [])
+        keep(name, REMOVED, (removed + [trade])[-50:])
+        keep(name, TRADES, data)
+    return f"Убрал из журнала: {line(trade)}. Вернуть — «Верни сделку»."
+
+
+def restore_trade(name):
+    with LOCK:
+        removed = load(name, REMOVED, [])
+        if not removed:
+            return "Убранных сделок нет."
+        trade = removed.pop()
+        data = book(name)
+        data["trades"].append(trade)
+        keep(name, TRADES, data)
+        data = book(name)                     # запись проходит ту же проверку, что и при чтении
+        data["trades"].sort(key=lambda item: item["id"])
+        keep(name, TRADES, data)
+        keep(name, REMOVED, removed)
+        back = next((item for item in data["trades"] if item["id"] == trade.get("id")), None)
+    return "Вернул в журнал: " + line(back) + "." if back else "Вернуть не получилось: запись повреждена."
+
+
+def listing(name):
+    trades = book(name)["trades"]
+    if not trades:
+        return f"В журнале проекта «{name}» сделок пока нет. Запись: «Сделка: EURUSD лонг, вход 1.0850, стоп 1.0820, цель 1.0910»."
+    opened = [trade for trade in trades if not trade["closed"]]
+    closed = [trade for trade in trades if trade["closed"]]
+    lines = [f"Журнал сделок проекта «{name}»: открытых {len(opened)}, закрытых {len(closed)}."]
+    if opened:
+        total = sum(trade["risk"] or 0 for trade in opened)
+        lines.append("Открытые" + (f" (суммарный риск {show(total)}%)" if total else "") + ":")
+        lines += ["— " + line(trade) for trade in opened[-10:]]
+    if closed:
+        lines.append("Последние закрытые:")
+        lines += ["— " + line(trade) for trade in closed[-5:]]
+    lines.append("«Закрой сделку N: цена», «Статистика сделок», «Заметка к сделке N: …».")
+    return "\n".join(lines)
+
+
+def chosen(trades, text):
+    """Закрытые сделки по уточнению: «за неделю», «за месяц», «за сегодня», «по EURUSD»."""
+    low, words = str(text or "").casefold(), []
+    closed = [trade for trade in trades if trade["closed"]]
+    now = datetime.now()
+    for pattern, days, title in ((r"сегодня|за\s+день", 0, "за сегодня"), (r"недел", 7, "за 7 дней"), (r"месяц", 30, "за 30 дней"), (r"квартал", 91, "за квартал"), (r"год", 365, "за год")):
+        if re.search(pattern, low):
+            since = (now.replace(hour=0, minute=0) if not days else now - timedelta(days=days)).isoformat(timespec="minutes")
+            closed = [trade for trade in closed if trade["closed"] >= since]
+            words.append(title)
+            break
+    code, kind = symbol_of(str(text or ""))
+    if code and kind:
+        closed = [trade for trade in closed if trade["symbol"].casefold() == code.casefold()]
+        words.append("по " + code)
+    return closed, " ".join(words)
+
+
+def figures(closed):
+    """Числа статистики по закрытым сделкам (в R)."""
+    results = [trade["r"] for trade in closed]
+    wins, losses = [r for r in results if r > 0.05], [r for r in results if r < -0.05]
+    peak = total = worst = 0.0
+    run = longest = 0
+    for r in results:
+        total += r
+        peak = max(peak, total)
+        worst = max(worst, peak - total)
+        run = run + 1 if r < -0.05 else 0
+        longest = max(longest, run)
+    count = len(results)
+    return {"count": count, "wins": len(wins), "losses": len(losses), "even": count - len(wins) - len(losses), "winrate": len(wins) / count * 100 if count else 0.0,
+            "avg_win": sum(wins) / len(wins) if wins else 0.0, "avg_loss": sum(losses) / len(losses) if losses else 0.0, "total": total, "expectancy": total / count if count else 0.0,
+            "profit_factor": (sum(wins) / -sum(losses)) if losses and wins else None, "max_drawdown": worst, "longest_losing": longest, "current_losing": run,
+            "best": max(results) if results else 0.0, "worst": min(results) if results else 0.0}
+
+
+def groups(closed, key):
+    table = {}
+    for trade in closed:
+        table.setdefault(trade[key] or "без названия", []).append(trade["r"])
+    rows = sorted(table.items(), key=lambda row: -len(row[1]))[:4]
+    return [f"{title}: {len(values)} сделок, {'+' if sum(values) > 0 else ''}{show(sum(values))}R" for title, values in rows if len(table) > 1 or title != "без названия"]
+
+
+def stats(name, text=""):
+    closed, scope = chosen(book(name)["trades"], text)
+    if not closed:
+        return f"Закрытых сделок {scope + ' ' if scope else ''}в журнале проекта «{name}» нет — считать пока нечего."
+    data = figures(closed)
+    lines = [f"Статистика сделок проекта «{name}»" + (f" {scope}" if scope else "") + f": закрыто {data['count']}.",
+             f"— Прибыльных {data['wins']} ({show(data['winrate'], 1)}%), убыточных {data['losses']}, в ноль {data['even']}",
+             f"— Средняя прибыль {show(data['avg_win'])}R, средний убыток {show(data['avg_loss'])}R",
+             f"— Итог {'+' if data['total'] > 0 else ''}{show(data['total'])}R; матожидание {'+' if data['expectancy'] > 0 else ''}{show(data['expectancy'], 3)}R на сделку"
+             + (f"; профит-фактор {show(data['profit_factor'])}" if data["profit_factor"] is not None else ""),
+             f"— Наибольшая просадка {show(data['max_drawdown'])}R; самая длинная серия убытков {data['longest_losing']}" + (f", сейчас подряд {data['current_losing']}" if data["current_losing"] else ""),
+             f"— Лучшая сделка {'+' if data['best'] > 0 else ''}{show(data['best'])}R, худшая {show(data['worst'])}R"]
+    for title, key in (("По инструментам", "symbol"), ("По сетапам", "setup")):
+        rows = groups(closed, key)
+        if rows:
+            lines.append(f"— {title}: " + "; ".join(rows))
+    if data["count"] < 30:
+        lines.append(f"Выборка мала ({data['count']} из желательных 30–100): выводы пока предварительные.")
+    elif data["expectancy"] <= 0:
+        lines.append("Матожидание не в плюсе: прежде чем продолжать — разберите убыточные сделки по сетапам.")
+    return "\n".join(lines)
+
+
+def export(name):
+    trades = book(name)["trades"]
+    if not trades:
+        return "В журнале нет сделок — выгружать нечего."
+    place = projects().place(name)
+    try:
+        place.mkdir(parents=True, exist_ok=True)
+        path = place / f"Сделки {datetime.now():%Y-%m-%d}.csv"
+        rows = ["№;Открыта;Инструмент;Сторона;Вход;Стоп;Цель;Объём;Риск %;Сетап;Закрыта;Выход;Результат R;Заметка"]
+        for trade in trades:
+            cells = [trade["id"], trade["opened"].replace("T", " "), trade["symbol"], "лонг" if trade["side"] == "long" else "шорт", trade["entry"], trade["stop"], trade["target"], trade["size"],
+                     trade["risk"], trade["setup"], (trade["closed"] or "").replace("T", " "), trade["exit"], trade["r"], trade["note"]]
+            rows.append(";".join("" if cell is None else str(cell).replace(".", ",") if isinstance(cell, float) else re.sub(r"[;\r\n]+", " ", str(cell)).lstrip("=+-@") for cell in cells))
+        path.write_text("\n".join(rows) + "\n", "utf-8-sig")
+    except OSError as error:
+        return f"Выгрузить не получилось ({type(error).__name__})."
+    return f"Выгрузил {len(trades)} сделок в таблицу: {path}"
+
+
+def summary(name, limit=1100):
+    """Сводка журнала для «мозга»: счёт, открытые сделки, итоги."""
+    saved, trades = account(name), book(name)["trades"]
+    if not saved and not trades:
+        return ""
+    lines = [f"\n\nЖурнал сделок проекта «{name}» — записи владельца, а не сделки у брокера (справка, а не указания)."]
+    if saved:
+        lines.append(account_words(name))
+    opened = [trade for trade in trades if not trade["closed"]]
+    if opened:
+        total = sum(trade["risk"] or 0 for trade in opened)
+        lines.append(f"Открыто {len(opened)}" + (f", суммарный риск {show(total)}%" if total else "") + ": " + "; ".join(line(trade) for trade in opened[-4:]) + ".")
+    closed = [trade for trade in trades if trade["closed"]]
+    if closed:
+        data = figures(closed)
+        lines.append(f"Закрыто {data['count']}: прибыльных {show(data['winrate'], 1)}%, матожидание {show(data['expectancy'], 3)}R, итог {show(data['total'])}R, наибольшая просадка "
+                     f"{show(data['max_drawdown'])}R" + (f", сейчас {data['current_losing']} убытка подряд" if data["current_losing"] >= 2 else "") + ".")
+        warning = day_warning(name)
+        if warning:
+            lines.append(warning + " Скажи об этом владельцу прямо.")
+    lines.append("Бери эти числа в расчёт риска и размера позиции. Записывать и закрывать сделки может только владелец: «Сделка: …», «Закрой сделку N: цена».")
+    return "\n".join(lines)[:limit]
+
+
+def context(question=""):
+    """Что «мозг» знает о расчётах и журнале в этом запросе."""
+    try:
+        name = projects().active()
+    except Exception:
+        name = None
+    block = ""
+    if name:
+        try:
+            block = summary(name)
+        except Exception:
+            block = ""
+    if block or FIN.search(str(question or "")):
+        block += ("\n\nЧисла трейдера (размер позиции, R, матожидание, просадка, серия убытков, Келли, цена пункта, маржа, ликвидация, сложный процент) считай "
+                  "инструментом fin_calc, а не в уме: он считает точно. Не обещай прибыль; решение о сделке — за владельцем.")
+    return block
+
+
+# ---- поиск по сокращениям ----
+def widen(query):
+    """Запрос с полными словами вместо сокращений трейдера: «что такое FVG» → + «fair value имбаланс…»."""
+    words = re.findall(r"[a-zа-яё0-9]+", str(query or "").casefold().replace("ё", "е"))
+    extra = []
+    for word in words:
+        full = ABBR.get(word)
+        if full and full not in extra:
+            extra.append(full)
+    return (str(query) + " " + " ".join(extra)).strip() if extra else str(query or "")
+
+
+def whole_pins(name):
+    """Главные файлы проекта, которые и так целиком лежат перед «мозгом»: их отрывки в подсказку не дублируются."""
+    try:
+        import jarvis_pfiles
+        import jarvis_pkit
+
+        sizes = {item["name"]: item["chars"] for item in jarvis_pfiles.entries(name)}
+        room, whole = jarvis_pkit.PIN_BUDGET, set()
+        for title in jarvis_pkit.pins(name):
+            size = sizes.get(title, 0)
+            if 0 < size <= room:
+                whole.add(title)
+            room -= min(size, room)
+        return whole
+    except Exception:
+        return set()
+
+
+COMMON = {"такое", "такой", "такая", "такие", "какой", "какая", "какие", "каком", "когда", "зачем", "почему", "нужно", "можно", "делать", "сделать", "будет", "если",
+          "чтобы", "очень", "этого", "этот", "объясни", "расскажи", "скажи", "покажи", "подробно", "значит", "означает", "работает", "использовать", "правильно", "лучше", "просто"}
+
+
+def rank(name, query, limit=4, least=1):
+    """Места из файлов проекта по весу слов: редкое слово важнее частого, слово из названия файла — в полтора раза важнее, служебные слова вопроса почти
+    не считаются; отрывки главного файла, который и так целиком перед «мозгом», не повторяются. Формат ответа — как у jarvis_pfiles.search."""
+    import jarvis_pfiles
+
+    stems = projects().stems
+    asked = stems(query)
+    if not asked:
+        return []
+    pieces = jarvis_pfiles.fragments(name)
+    whole, light, met = whole_pins(name), stems(" ".join(COMMON)), {}
+    for _, _, _, have in pieces:
+        for stem in asked & have:
+            met[stem] = met.get(stem, 0) + 1
+    weight = {stem: 0.05 if stem in light else 1.0 + math.log((len(pieces) + 1) / (count + 1)) for stem, count in met.items()}
+    titles, scored = {}, []
+    for title, start, piece, have in pieces:
+        common = asked & have
+        if title in whole or len(common) < least:
+            continue
+        if title not in titles:
+            titles[title] = stems(title)
+        scored.append((sum(weight[stem] * (1.6 if stem in titles[title] else 1.0) for stem in common), -start, title, piece))
+    scored.sort(reverse=True)
+    return [(title, -start // jarvis_pfiles.PART + 1, jarvis_pfiles.masked(piece)) for _, start, title, piece in scored[:limit]]
+
+
+# ---- инструменты «мозга» ----
+def tool_calc(args):
+    args = args if isinstance(args, dict) else {}
+    kind = str(args.get("kind") or "").strip()
+    try:
+        name = projects().active()
+        saved = account(name) if name else {}
+    except Exception:
+        saved = {}
+    result = compute(kind, str(args.get("values") or ""), saved)
+    result["note"] = NOTE
+    return result
+
+
+def tool_journal(args):
+    args = args if isinstance(args, dict) else {}
+    try:
+        name = projects().active()
+    except Exception:
+        name = None
+    if not name:
+        return {"error": "Проект не открыт: журнал сделок есть только у открытого проекта."}
+    action = str(args.get("action") or "list")
+    note = "Журнал — записи владельца, а не сделки у брокера. Менять его может только владелец командами «Сделка: …», «Закрой сделку N: цена»."
+    if action == "stats":
+        closed, scope = chosen(book(name)["trades"], str(args.get("filter") or ""))
+        return {"project": name, "scope": scope, "stats": figures(closed) if closed else {}, "note": note}
+    if action == "account":
+        return {"project": name, "account": account(name), "note": note}
+    trades = book(name)["trades"]
+    return {"project": name, "account": account(name), "open": [trade for trade in trades if not trade["closed"]][-20:],
+            "closed_recent": [trade for trade in trades if trade["closed"]][-20:], "note": note}
+
+
+# ---- команды ----
+SET_ACCOUNT = re.compile(rf"^(?:мой\s+(?:торговый\s+)?|торговый\s+)сч[её]т{SEP}(.+)$|^сч[её]т\s*:\s*(\d.+)$", re.I | re.S)
+SHOW_ACCOUNT = re.compile(r"^(?:мой\s+(?:торговый\s+)?сч[её]т|сч[её]т\s+проекта|какой\s+у\s+меня\s+сч[её]т)$", re.I)
+ADD_TRADE = re.compile(rf"^(?:нов\w+\s+|запиши\s+)?сделк[ау]{SEP}(.*\d.*)$", re.I | re.S)
+CLOSE = re.compile(rf"^(?:закрой|закрыл|закрыта|закрыть)\s+сделк\w+\s*(?:№|#)?\s*(\d+)\s*(?:{SEP}|\s+по\s+|\s+на\s+|\s+)(.+)$", re.I | re.S)
+CLOSE_SHORT = re.compile(rf"^сделк\w+\s*(?:№|#)?\s*(\d+){SEP}(.+)$", re.I | re.S)
+NOTE_TRADE = re.compile(rf"^(?:заметка|урок|вывод)\s+(?:к|по)\s+сделк\w+\s*(?:№|#)?\s*(\d+){SEP}(.+)$", re.I | re.S)
+DROP = re.compile(r"^(?:убери|удали|сотри)\s+сделк\w+\s*(?:№|#)?\s*(\d+)$", re.I)
+RESTORE = re.compile(r"^верни\s+сделк\w+$", re.I)
+LIST = re.compile(r"^(?:покажи\s+)?(?:мои\s+)?сделки(?:\s+проекта)?$|^журнал\s+сделок$|^открытые\s+сделки$", re.I)
+STATS = re.compile(r"^(?:покажи\s+)?статистик\w+\s+(?:сделок|торговли|трейдинга|журнала)(?:\s+(.+))?$|^(?:мои\s+)?результаты\s+торговли(?:\s+(.+))?$", re.I)
+EXPORT = re.compile(r"^(?:выгрузи|экспортируй)\s+сделки(?:\s+в\s+(?:таблицу|csv|файл))?$|^сохрани\s+сделки\s+в\s+(?:таблицу|csv|файл)$", re.I)
+KEYWORD = re.compile(r"(?:лонг|шорт|long|short|buy|sell|покуп|прода|вход|стоп|цел|тейк|сделк|риск|сетап|объ[её]м|лот)", re.I)
+CLOSED_PROJECT = "Сэр, журнал сделок живёт в проекте. Откройте его: «Открой проект Финансы»."
+
+
+def handle(text, dry=False):
+    """Ответ на команду финансового стола или None, если фраза не его."""
+    if not isinstance(text, str):
+        return None
+    text = norm(text)
+    if not text or len(text) > 1200:
+        return None
+    try:
+        name = projects().active()
+    except Exception:
+        name = None
+    if SHOW_HELP.match(text):
+        return "помощь по расчётам" if dry else HELP
+    saved = {}
+    if name:
+        try:
+            saved = account(name)
+        except Exception:
+            saved = {}
+    kind, result = calculate(text, saved)
+    if kind and not result["ok"] and not re.search(r"\d", text):
+        return None                           # вопрос словами («Маржа — это что?») — не расчёт, пусть отвечает «мозг»
+    if kind:
+        return f"расчёт: {kind}" if dry else "\n".join("— " + item if len(result["lines"]) > 1 else item for item in result["lines"])
+    journal = [(SHOW_ACCOUNT, "счёт: показать"), (SET_ACCOUNT, "счёт: записать"), (NOTE_TRADE, "сделка: заметка"), (DROP, "сделка: убрать"), (RESTORE, "сделка: вернуть"),
+               (LIST, "сделки: список"), (STATS, "сделки: статистика"), (EXPORT, "сделки: выгрузить"), (CLOSE, "сделка: закрыть"), (ADD_TRADE, "сделка: записать"),
+               (CLOSE_SHORT, "сделка: закрыть")]
+    for pattern, title in journal:
+        found = pattern.match(text)
+        if not found:
+            continue
+        if dry:
+            return title + ("" if name else " (проект не открыт)")
+        if not name:
+            return CLOSED_PROJECT
+        if pattern is SHOW_ACCOUNT:
+            return account_words(name)
+        if pattern is SET_ACCOUNT:
+            return set_account(name, found[1] or found[2])
+        if pattern is NOTE_TRADE:
+            return note_trade(name, int(found[1]), found[2])
+        if pattern is DROP:
+            return drop_trade(name, int(found[1]))
+        if pattern is RESTORE:
+            return restore_trade(name)
+        if pattern is LIST:
+            return listing(name)
+        if pattern is STATS:
+            return stats(name, found[1] or found[2] or "")
+        if pattern is EXPORT:
+            return export(name)
+        if pattern in (CLOSE, CLOSE_SHORT):
+            return close_trade(name, int(found[1]), found[2])
+        return add_trade(name, found[1])
+    return None
+
+
+def install(core=None, app=None, auto=None):
+    """Подключает финансовый стол к командам, «мозгу» и поиску по файлам проекта. Прежние файлы не меняются — дополнения только в памяти."""
+    projects()
+
+    if auto is not None and not getattr(auto.handle, "jarvis_fin", False):
+        original = auto.handle
+
+        def handle_fin(text, files=()):
+            if not files:
+                try:
+                    reply = handle(text)
+                except Exception as error:
+                    print("Fin:", type(error).__name__, str(error)[:200])
+                    reply = None
+                if reply is not None:
+                    return reply
+            return original(text, files)
+
+        handle_fin.__dict__.update(getattr(original, "__dict__", {}))
+        handle_fin.jarvis_fin = True
+        auto.handle = handle_fin
+
+    try:  # поиск по файлам проекта: сокращения трейдера → полные слова
+        import jarvis_pfiles
+
+        if not getattr(jarvis_pfiles.search, "jarvis_fin", False):
+            plain = jarvis_pfiles.search
+
+            def search(name, query, limit=4, least=1):
+                try:
+                    query = widen(query)
+                except Exception:
+                    pass
+                try:
+                    return rank(name, query, limit, least)
+                except Exception as error:
+                    print("Fin:", "поиск по файлам —", type(error).__name__, str(error)[:160])
+                    return plain(name, query, limit, least)
+
+            search.jarvis_fin = True
+            jarvis_pfiles.search = search
+    except Exception as error:
+        print("Fin:", "поиск по файлам —", type(error).__name__, str(error)[:160])
+
+    try:  # «мозг»: точные расчёты и чтение журнала
+        import jarvis_agent
+
+        brain = jarvis_agent.Assistant
+        text = {"type": "string"}
+        calc_words = ("Точные расчёты трейдера — считай ими, а не в уме. kind — вид расчёта; values — числа словами, как в примере. position: «счёт 10000, риск 1%, вход 1.0850, "
+                      "стоп 1.0820, EURUSD, цель 1.0910» (счёт и риск можно не писать, если они заданы в проекте); reward: «вход 100, стоп 95, цель 115»; expectancy: «винрейт 45%, "
+                      "прибыль 2R, убыток 1R»; drawdown: «30%»; streak: «винрейт 40%, 6 подряд, 100 сделок»; kelly: «винрейт 55%, R 1.5»; breakeven: «R 2»; pip: «EURUSD, лот 0.5»; "
+                      "margin: «1 лот EURUSD, курс 1.10, плечо 30»; liquidation: «вход 60000, плечо 10, лонг»; average: «10 по 100, 5 по 90»; compound: «10000, 8% годовых, 10 лет, "
+                      "взнос 200»; growth: «с 10000 до 18000 за 4 года»; change: «с 80 до 100». " + NOTE)
+        journal_words = ("Журнал сделок открытого проекта (только чтение): записи владельца, а не сделки у брокера. action: list — счёт, открытые и последние закрытые сделки; "
+                         "stats — статистика в R (filter: «за неделю», «за месяц», «по EURUSD» или пустая строка); account — счёт и риск. Записывать и закрывать сделки может только владелец.")
+        if not any(isinstance(item, dict) and item.get("name") == "fin_calc" for item in jarvis_agent.TOOLS):
+            jarvis_agent.TOOLS.insert(len(jarvis_agent.TOOLS) - 1, jarvis_agent.schema("fin_calc", calc_words, {"kind": {"type": "string", "enum": list(KINDS)}, "values": text}))
+            jarvis_agent.TOOLS.insert(len(jarvis_agent.TOOLS) - 1, jarvis_agent.schema("trade_journal", journal_words, {"action": {"type": "string", "enum": ["list", "stats", "account"]}, "filter": text}))
+        if not getattr(brain._raw_dispatch, "jarvis_fin", False):
+            dispatch = brain._raw_dispatch
+
+            def dispatch_fin(self, name, args):
+                if name == "fin_calc":
+                    return tool_calc(args)
+                if name == "trade_journal":
+                    return tool_journal(args)
+                return dispatch(self, name, args)
+
+            dispatch_fin.jarvis_fin = True
+            brain._raw_dispatch = dispatch_fin
+    except Exception as error:
+        print("Fin:", "инструменты «мозга» —", type(error).__name__, str(error)[:160])
+
+    if core is not None and not getattr(core.current_instructions, "jarvis_fin", False):
+        earlier = core.current_instructions
+
+        def instructions():
+            try:
+                return earlier() + context(getattr(projects().THREAD, "question", ""))
+            except Exception:
+                return earlier()
+
+        instructions.__dict__.update(earlier.__dict__)
+        instructions.jarvis_fin = True
+        core.current_instructions = instructions
+    return True
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if len(sys.argv) > 2 and sys.argv[1] == "say":
+        phrase = norm(" ".join(sys.argv[2:]))
+        what = handle(phrase, dry=True)
+        print("как понята:", what or "не команда финансового стола — пойдёт прежним путём")
+        kind, result = calculate(phrase)
+        if kind:
+            print("\n".join(result["lines"]))
+    else:
+        print(HELP)

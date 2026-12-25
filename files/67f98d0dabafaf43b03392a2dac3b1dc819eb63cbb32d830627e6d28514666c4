@@ -1,0 +1,78 @@
+"""Local wake-word recognition. Idle audio is neither saved nor uploaded."""
+import json
+import sys
+from pathlib import Path
+
+RUNTIME = Path(__file__).resolve().parent
+sys.path.insert(0, str(RUNTIME / 'packages'))
+import pyaudio
+from vosk import Model, KaldiRecognizer, SetLogLevel
+
+WAKE_WORDS = {'джарвис', 'джервис'}
+
+
+def model_path(folder):
+    """Распознаватель открывает модель только по пути из латинских букв. Если JARVIS стоит в папке с другими
+    буквами (например, имя пользователя Windows кириллицей), берём короткое имя Windows, а нет его — кладём копию
+    модели в общую папку программ (ProgramData\\JARVIS-voice). Сама модель не меняется."""
+    import ctypes
+    import os
+    import shutil
+    text = str(folder)
+    if text.isascii():
+        return text
+    try:
+        buffer = ctypes.create_unicode_buffer(1024)
+        if ctypes.windll.kernel32.GetShortPathNameW(text, buffer, 1024) and buffer.value.isascii():
+            return buffer.value
+    except Exception:
+        pass
+    for base in (os.environ.get('PROGRAMDATA'), os.environ.get('PUBLIC')):
+        if not base or not base.isascii():
+            continue
+        target = Path(base) / 'JARVIS-voice' / Path(folder).name
+        try:
+            if not (target / 'am' / 'final.mdl').is_file():
+                shutil.copytree(folder, target, dirs_exist_ok=True)
+            return str(target)
+        except OSError:
+            continue
+    return text
+
+
+def contains_wake(text):
+    return bool(WAKE_WORDS.intersection(text.lower().split()))
+
+
+class WakeListener:
+    def __init__(self):
+        SetLogLevel(-1)
+        self.model = Model(model_path(RUNTIME / 'vosk-model-small-ru-0.22'))
+
+    def wait(self, stop, manual, enabled):
+        """Return wake/manual/pause/stop; release microphone before command capture."""
+        audio = pyaudio.PyAudio()
+        stream = None
+        try:
+            device = audio.get_default_input_device_info()
+            rate = int(device['defaultSampleRate'])
+            frames = max(1024, rate // 10)
+            recognizer = KaldiRecognizer(self.model, rate)
+            stream = audio.open(format=pyaudio.paInt16, channels=1, rate=rate,
+                                input=True, frames_per_buffer=frames)
+            while not stop.is_set():
+                if manual.is_set():
+                    return 'manual'
+                if not enabled.is_set():
+                    return 'pause'
+                data = stream.read(frames, exception_on_overflow=False)
+                # Final results avoid activating on unstable partial hypotheses.
+                if recognizer.AcceptWaveform(data):
+                    if contains_wake(json.loads(recognizer.Result()).get('text', '')):
+                        return 'wake'
+            return 'stop'
+        finally:
+            if stream is not None:
+                stream.stop_stream()
+                stream.close()
+            audio.terminate()
