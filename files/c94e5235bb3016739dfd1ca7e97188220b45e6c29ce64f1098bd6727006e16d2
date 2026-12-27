@@ -1,0 +1,797 @@
+"""Курьер: команды с файлами понимаются на месте — с опечатками, сокращениями, «её» и «туда» — и выполняются без облака.
+
+Разбор 26.12.2026. Просьба «скопируй картинку Закат из загрузок на рабочий стол» шла в облачную модель: та искала файл
+инструментами по шагам, готовила действие, владелец печатал «подтверждаю КОД», после другого слова всё начиналось заново.
+На такую работу модель не нужна: имя файла, папка и действие понятны из самой фразы.
+
+Что умеет (программа, ни одного запроса к модели):
+— «скопируй / закинь / кинь / положи … на рабочий стол», «перенеси / перемести / перекинь … в документы» — с опечатками
+  («перениси фотку на раб стол»), падежами и сокращениями; места: рабочий стол, загрузки, документы, изображения, видео,
+  музыка, рабочая папка JARVIS;
+— файл ищется по названию приблизительно (difflib): «закат» → «Закат (1920x1080).jpg»; слово «картинку»,
+  «видео», «документ», «архив» сужает поиск по виду файла;
+— «её», «его», «этот файл» — последний файл, о котором шла речь (в том числе найденный по виду); «туда» — последняя
+  папка назначения; «нет, другую» — убрать сделанную копию и взять следующий похожий файл;
+— «отмени последнее действие» — вернуть как было; «повтори» — после неудачи;
+— «открой загрузки», «открой рабочий стол» — открыть обычную папку; «найди файл отчёт в документах» — поиск по имени;
+— результат всегда проверяется: файл на месте, размер и отпечаток совпадают, исходник цел (копия) или убран (перенос);
+  если первый способ копирования не сработал — второй, другим приёмом, и честный итог;
+— если файл с таким именем уже есть: одинаковый — копия не делается; другой — карточка «Сохранить обе копии / Заменить /
+  Отменить» (при замене прежний файл уходит в резерв Documents\\JARVIS\\Резерв).
+
+Уровни риска — из jarvis_permit: копия без замены в обычную папку выполняется сразу; перенос и замена — по карточке.
+Команды владельца: «Курьер» — состояние; «Курьер выключи» / «включи». Выбор: Documents\\JARVIS\\курьер.json.
+
+Безопасность (не ослаблять): только обычные папки владельца и рабочая зона; запретные папки, системные каталоги, файлы
+паролей и ключей закрыты теми же проверками, что у «мозга» (jarvis_extended.local_path, jarvis_auto.FORBIDDEN). Программы
+и сценарии не копируются и не переносятся. Ничего не удаляется: «отмена» убирает только копию, которую сделал сам курьер и
+которая не менялась. Папки целиком не трогаются. Команды понимаются только из слов владельца в окне, не из файлов и сайтов.
+Под замком до курьера ничего не доходит (охрана снаружи), и сам курьер под замком ничего не делает.
+
+Проверка без окна: `py -3 jarvis_courier.py "перениси фотку меч в камне на раб стол"` — покажет, как понята фраза (ничего не делает).
+Подключается из jarvis_attach.install() перед «Разрешениями». Отключить: переименовать этот файл.
+"""
+import difflib
+import json
+import os
+import re
+import shutil
+import sys
+import threading
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STORE = HOME / "Documents" / "JARVIS" / "курьер.json"
+BACKUPS = HOME / "Documents" / "JARVIS" / "Резерв"
+MEMORY_FOR = 1800            # секунд помнится «её» и «туда»
+MOST = 6000                  # файлов за один поиск
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+COPY = ["скопируй", "скопировать", "скопируйте", "копируй", "закинь", "закинуть", "кинь", "скинь", "положи", "продублируй", "дублируй"]
+MOVE = ["перенеси", "перенести", "перенесите", "перемести", "переместить", "перекинь", "переложи", "перетащи"]
+LEAD = {"пожалуйста", "а", "и", "ну", "теперь", "тогда", "еще", "да", "нет", "ладно", "хорошо", "ок", "сэр", "просто", "лучше", "давай", "можешь", "мне"}
+DROP = {"пожалуйста", "мне", "мой", "мою", "мое", "мои", "эту", "этот", "это", "этого", "ту", "тот", "то", "файл", "файлик", "файла", "под", "названием", "названию", "с", "именем",
+        "который", "которая", "которое", "лежит", "называется", "в", "во", "на", "из", "со", "к", "и", "там", "тут", "папку", "папки", "папке", "папка", "же", "сюда", "сразу", "быстро",
+        "копию", "одну", "один", "штуку", "сэр"}
+PRONOUNS = {"ее", "его", "их", "это", "этот", "эту", "тот", "ту", "этого", "него", "нее"}
+TYPES = [(r"картинк|фот|изображен|обо[ие]|снимок|скрин", "pictures"), (r"видео|видос|ролик|клип", "videos"), (r"пдф|pdf", "pdf"), (r"документ|текст|ворд|word|док$", "papers"),
+         (r"архив|зип|zip", "packs"), (r"песн|музык|трек|аудио|звук", "sounds"), (r"таблиц|эксель|excel", "sheets"), (r"презентац", "slides")]
+PLACE_WORDS = [("desktop", r"раб\w*\.?\s*стол\w*|рабстол\w*|десктоп\w*|desktop"), ("downloads", r"загруз\w+|скачан\w+|даунлоад\w*|downloads?"),
+               ("documents", r"документ\w*|доки|доках|доков|documents?"), ("pictures", r"изображени\w+|картинк\w+|фото\w*|pictures?"),
+               ("videos", r"видео\w*|videos?"), ("music", r"музык\w+|music"), ("work", r"рабоч\w+\s+папк\w+(?:\s+(?:jarvis|джарвис\w*))?|папк\w+\s+(?:jarvis|джарвис\w*)|jarvis[\s-]*работ\w+")]
+FUZZY_PLACES = {"загрузки": "downloads", "загрузок": "downloads", "загрузках": "downloads", "документы": "documents", "документов": "documents", "документах": "documents",
+                "изображения": "pictures", "изображений": "pictures", "картинки": "pictures", "картинок": "pictures", "музыка": "music", "музыку": "music", "музыки": "music"}
+FROM, INTO = {"из", "с", "со", "от"}, {"в", "во", "на", "к"}
+THERE = re.compile(r"\b(?:туда(?:\s+же)?|в\s+ту\s+же\s+папку|в\s+то\s+же\s+место)\b")
+BACK = re.compile(r"\b(?:обратно|назад|откуда\s+взял)\b")
+UNDO = re.compile(r"^(?:отмени|отменить|верни|откати)\s+(?:последнее\s+действие|последн\w+\s+(?:копирование|перенос|действие)|копирование|перенос|как\s+было|обратно|назад)$|^верни как было$")
+OTHER = re.compile(r"^(?:нет\W+)?(?:не\s+(?:та|тот|то|ту|этот|эту)|друг(?:ую|ой|ое|ого)|не\s+(?:та|тот|то)\W+друг(?:ую|ой|ое)|возьми\s+друг(?:ую|ой|ое))$")
+RETRY = re.compile(r"^(?:повтори|попробуй\s+(?:еще|снова)(?:\s+раз)?|еще\s+раз|давай\s+еще\s+раз)$")
+OPEN = re.compile(r"^(?:открой|покажи|открыть)\s+(?:папку\s+|мои\s+|мой\s+)?(.+)$")
+FIND = re.compile(r"^(?:найди|поищи|где(?:\s+лежит)?)\s+файл\s+(.+)$")
+STATE_WORDS = {"курьер", "курьер состояние", "помощь по курьеру"}
+OFF = re.compile(r"^(?:курьер\s+(?:выключи|отключи)\w*|(?:выключи|отключи)\s+курьера?)$")
+ON = re.compile(r"^(?:курьер\s+(?:включи|верни)\w*|(?:включи|верни)\s+курьера?)$")
+LOCATIVE = {"desktop": "на рабочем столе", "downloads": "в загрузках", "documents": "в документах", "pictures": "в изображениях", "videos": "в видео", "music": "в музыке",
+            "work": "в рабочей папке JARVIS"}
+
+LOCK = threading.RLock()
+BUSY = set()                  # пути, с которыми работа идёт прямо сейчас
+LAST = {"file": None, "dest": None, "source": None, "candidates": [], "index": 0, "done": None, "retry": None, "time": 0.0}
+STATS = {"understood": 0, "done": 0, "failed": 0, "second_way": 0}
+OPENER = os.startfile if hasattr(os, "startfile") else None
+
+
+def places():
+    """Обычные папки владельца: ключ → папка."""
+    return {"desktop": HOME / "Desktop", "downloads": HOME / "Downloads", "documents": HOME / "Documents", "pictures": HOME / "Pictures", "videos": HOME / "Videos",
+            "music": HOME / "Music", "work": HOME / "Documents" / "JARVIS-Работа"}
+
+
+def load():
+    try:
+        data = json.loads(STORE.read_text("utf-8"))
+        data = data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        data = {}
+    return {"on": bool(data.get("on", True))}
+
+
+def save(**values):
+    state = load()
+    state.update(values)
+    STORE.parent.mkdir(parents=True, exist_ok=True)
+    STORE.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+    return state
+
+
+def low(text):
+    return re.sub(r"\s+", " ", NAME.sub("", str(text or "").strip()).strip(" \t.!?…")).casefold().replace("ё", "е")
+
+
+def words(text):
+    return re.findall(r"[a-zа-я0-9]+", str(text or "").casefold().replace("ё", "е"))
+
+
+def locked():
+    try:
+        import jarvis_guard
+
+        return bool(jarvis_guard.locked())
+    except Exception:
+        return True
+
+
+def permit():
+    import jarvis_permit
+
+    return jarvis_permit
+
+
+def closed(path):
+    return permit().closed(path)
+
+
+def allowed(path):
+    """Файл или папка, с которыми JARVIS вообще работает: не запретные, не системные, не пароли и ключи. Возвращает причину отказа или ''."""
+    try:
+        import jarvis_extended
+
+        jarvis_extended.local_path(str(path))
+    except ValueError as error:
+        return str(error)
+    except Exception:
+        return "Этот путь проверить не удалось."
+    return "Эта папка закрыта для JARVIS." if closed(path) else ""
+
+
+def remember(**values):
+    with LOCK:
+        LAST.update(values)
+        LAST["time"] = time.time()
+
+
+def recall(key):
+    with LOCK:
+        return LAST.get(key) if time.time() - LAST["time"] <= MEMORY_FOR else None
+
+
+def note_file(path):
+    """Другие модули сообщают, о каком файле шла речь (найден по виду, сохранён, открыт) — чтобы «её» было понятно."""
+    try:
+        path = Path(str(path))
+        if path.is_file() and not allowed(path):
+            remember(file=path, candidates=[path], index=0)
+    except OSError:
+        pass
+
+
+# ---- понимание фразы ------------------------------------------------------------------------------------------
+
+def verb(token):
+    """Слово → «copy», «move» или None. Опечатки прощаются («перениси», «скапируй»)."""
+    if token in COPY:
+        return "copy"
+    if token in MOVE:
+        return "move"
+    if len(token) >= 5:
+        near = difflib.get_close_matches(token, COPY + MOVE, 1, .8)
+        if near and abs(len(near[0]) - len(token)) <= 2:
+            return "copy" if near[0] in COPY else "move"
+    return None
+
+
+def find_places(text):
+    """Места во фразе: [(начало, конец, ключ, предлог)] — только после предлога («из загрузок», «на раб стол»)."""
+    found = []
+    for key, pattern in PLACE_WORDS:
+        for match in re.finditer(rf"\b(из|с|со|от|в|во|на|к)\s+(?:папк\w+\s+|мо\w+\s+)?({pattern})(?![a-zа-я0-9])", text):
+            found.append((match.start(), match.end(), key, match[1]))
+    for match in re.finditer(r"\b(из|с|со|от|в|во|на|к)\s+([а-я]{6,})", text):     # опечатка в названии места: «из загрусок»
+        if any(start < match.end() and match.start() < end for start, end, _, _ in found):
+            continue
+        near = difflib.get_close_matches(match[2], list(FUZZY_PLACES), 1, .78)
+        if near:
+            found.append((match.start(), match.end(), FUZZY_PLACES[near[0]], match[1]))
+    return sorted(found)
+
+
+def kind_of(tokens):
+    for token in tokens:
+        for pattern, kind in TYPES:
+            if re.match(pattern, token):
+                return kind, token
+    return None, None
+
+
+def suffixes(kind):
+    core = permit()
+    return {"pictures": core.PICTURES, "videos": core.VIDEOS, "papers": core.PAPERS, "packs": core.PACKS, "sounds": core.SOUNDS, "pdf": {".pdf"},
+            "sheets": {".xlsx", ".xls", ".csv"}, "slides": {".pptx", ".ppt"}}.get(kind)
+
+
+def parse(text):
+    """Фраза владельца → {action, query, kind, source, dest, pronoun} или None, если это не просьба о файле."""
+    said = low(text)
+    tokens = words(said)
+    while tokens and tokens[0] in LEAD:
+        tokens = tokens[1:]
+    if not tokens:
+        return None
+    action = verb(tokens[0])
+    if action is None and tokens[:2] == ["сделай", "копию"]:
+        action, tokens = "copy", tokens[1:]
+    if action is None:
+        return None
+    body = said[said.find(tokens[0]) + len(tokens[0]):] if tokens[0] in said else " ".join(tokens[1:])
+    source = dest = None
+    spans = find_places(body)
+    for start, end, key, preposition in spans:
+        if preposition in FROM and source is None:
+            source = key
+        elif preposition in INTO:
+            dest = key
+    there = bool(THERE.search(body))
+    back = bool(BACK.search(body))
+    for start, end, _, _ in reversed(spans):
+        body = body[:start] + " " + body[end:]
+    body = BACK.sub(" ", THERE.sub(" ", body))
+    rest = words(body.replace("«", " ").replace("»", " ").replace('"', " "))
+    kind, kind_word = kind_of(rest)
+    pronoun = any(word in PRONOUNS for word in rest)
+    query = [word for word in rest if word not in DROP and word not in PRONOUNS and word != kind_word]
+    return {"action": action, "query": query, "kind": kind, "source": source, "dest": dest, "there": there, "back": back, "pronoun": pronoun or not query}
+
+
+# ---- поиск файла по названию ----------------------------------------------------------------------------------
+
+def stem(token):
+    return token[:max(4, len(token) - 2)] if len(token) > 4 else token
+
+
+def likeness(query, name_tokens):
+    """Насколько название файла подходит под слова владельца: 0…1."""
+    if not query or not name_tokens:
+        return 0.0
+    total = 0.0
+    for word in query:
+        best = 0.0
+        for token in name_tokens:
+            if word == token:
+                best = 1.0
+                break
+            if word.isdigit() or token.isdigit():
+                continue
+            if len(word) >= 3 and len(token) >= 3 and (token.startswith(stem(word)) or word.startswith(stem(token))):
+                best = max(best, .93)
+            else:
+                best = max(best, difflib.SequenceMatcher(None, word, token).ratio())
+        if best < .6:
+            return 0.0
+        total += best
+    score = total / len(query)
+    if " ".join(query) in " ".join(name_tokens):
+        score = min(1.0, score + .05)
+    return score
+
+
+def walk(root, depth):
+    stack = [(Path(root), 0)]
+    while stack:
+        folder, level = stack.pop()
+        if closed(folder):
+            continue
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_symlink() or entry.name.startswith((".", "$", "~")):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if level < depth and entry.name.casefold() not in {"node_modules", "__pycache__", "appdata", "venv", ".venv"}:
+                        stack.append((Path(entry.path), level + 1))
+                elif entry.is_file(follow_symlinks=False):
+                    yield Path(entry.path), entry.stat().st_mtime
+            except OSError:
+                continue
+
+
+def search(query, kind=None, source=None):
+    """Похожие файлы: [(оценка, время, путь)], лучшие первыми. Ищет в названной папке или во всех обычных."""
+    roots = [(places()[source], 3)] if source else [(places()[key], 2) for key in ("downloads", "desktop", "documents", "pictures", "videos", "music", "work")]
+    wanted, programs, seen, found, count = suffixes(kind), permit().PROGRAMS, set(), [], 0
+    for root, depth in roots:
+        if not root.is_dir():
+            continue
+        for path, changed in walk(root, depth):
+            count += 1
+            if count > MOST:
+                break
+            suffix = path.suffix.casefold()
+            if suffix in programs or (wanted and suffix not in wanted) or str(path).casefold() in seen:
+                continue
+            seen.add(str(path).casefold())
+            score = likeness(query, words(path.stem))
+            if score >= .75 and not allowed(path):      # файлы паролей и ключей в выдачу не попадают
+                found.append((round(score, 3), changed, path))
+    return sorted(found, key=lambda item: (-item[0], -item[1]))
+
+
+def pick(found):
+    """Один явный лучший файл или несколько похожих: (файл или None, список кандидатов)."""
+    paths = [path for _, _, path in found]
+    if not found:
+        return None, []
+    if len(found) == 1 or found[0][0] - found[1][0] >= .08 or (found[0][0] >= .999 > found[1][0]):   # точное название важнее похожего
+        return found[0][2], paths[:6]
+    top = [item for item in found if found[0][0] - item[0] < .08]
+    names = {path.name.casefold() for _, _, path in top}
+    sizes = {path.stat().st_size for _, _, path in top if path.exists()}
+    if len(names) == 1 and len(sizes) == 1:      # один и тот же файл в двух папках — берём свежий
+        return top[0][2], paths[:6]
+    return None, paths[:6]
+
+
+# ---- перенос и копирование с проверкой ------------------------------------------------------------------------
+
+def free_name(target):
+    """«Имя (2).jpg», «Имя (3).jpg» — первое свободное."""
+    for number in range(2, 200):
+        other = target.with_name(f"{target.stem} ({number}){target.suffix}")
+        if not other.exists():
+            return other
+    return target.with_name(f"{target.stem} ({int(time.time())}){target.suffix}")
+
+
+def transfer(source, folder, move=False, name=None, replace=False):
+    """Копирует или переносит один файл и проверяет результат. Возвращает {status, target, reason, method}.
+    status: done, already, conflict, partial, failed, refused, busy."""
+    core = permit()
+    source, folder = Path(source), Path(folder)
+    target = folder / (name or source.name)
+    for path in (source, target):
+        reason = allowed(path)
+        if reason:
+            return {"status": "refused", "target": target, "reason": reason}
+    if source.suffix.casefold() in core.PROGRAMS or target.suffix.casefold() in core.PROGRAMS:
+        return {"status": "refused", "target": target, "reason": "Программы и сценарии я не копирую и не переношу — это правило безопасности."}
+    if not source.is_file():
+        return {"status": "failed", "target": target, "reason": "исходного файла уже нет на месте"}
+    if not folder.is_dir():
+        return {"status": "failed", "target": target, "reason": "папки назначения нет"}
+    if core.same(source, target):
+        return {"status": "already", "target": target, "reason": "файл уже лежит в этой папке"}
+    keys = {str(source).casefold(), str(target).casefold()}
+    with LOCK:
+        if keys & BUSY:
+            return {"status": "busy", "target": target, "reason": "с этим файлом уже идёт другая работа"}
+        BUSY.update(keys)
+    part = folder / (target.name + ".jarvis-копирую")
+    try:
+        before = core.digest(source)
+        if target.exists():
+            identical = target.is_file() and core.digest(target) == before
+            if not replace:
+                return {"status": "conflict", "target": target, "same": identical,
+                        "reason": "там уже лежит точно такой же файл" if identical else "там уже есть другой файл с таким именем"}
+            if identical:
+                return {"status": "already", "target": target, "reason": "там уже лежит точно такой же файл — заменять нечего"}
+        method, problem = "обычным копированием", ""
+        try:
+            shutil.copy2(source, part)
+        except OSError as error:                 # первый способ не сработал — второй, по частям
+            problem, method = type(error).__name__, "копированием по частям"
+            STATS["second_way"] += 1
+            time.sleep(.4)
+            try:
+                with source.open("rb") as reader, part.open("wb") as writer:
+                    shutil.copyfileobj(reader, writer, 1 << 20)
+            except OSError as second:
+                return {"status": "failed", "target": target, "method": method,
+                        "reason": explain(second) + " Попробовал двумя способами."}
+        if core.digest(part) != before:
+            return {"status": "failed", "target": target, "reason": "копия не совпала с исходным файлом — я её убрал, исходник цел", "method": method}
+        saved = None
+        if target.exists():                      # замена: прежний файл — в резерв
+            BACKUPS.mkdir(parents=True, exist_ok=True)
+            saved = BACKUPS / f"{time.strftime('%Y%m%d-%H%M%S')}-{target.name}"
+            shutil.move(str(target), str(saved))
+        os.rename(part, target)
+        if not (target.is_file() and core.digest(target) == before):
+            return {"status": "failed", "target": target, "reason": "файл на месте назначения не подтвердился", "method": method}
+        result = {"status": "done", "target": target, "method": method, "digest": before, "saved": saved, "second": bool(problem)}
+        if move:
+            try:
+                source.unlink()
+            except OSError as error:
+                return dict(result, status="partial", reason="копия на месте, но исходный файл убрать не удалось: " + explain(error))
+            if source.exists():
+                return dict(result, status="partial", reason="копия на месте, но исходный файл остался")
+        return result
+    except OSError as error:
+        return {"status": "failed", "target": target, "reason": explain(error)}
+    finally:
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
+        with LOCK:
+            BUSY.difference_update(keys)
+
+
+def explain(error):
+    """Причина сбоя простыми словами."""
+    if isinstance(error, PermissionError):
+        return "файл занят другой программой или к папке нет доступа."
+    if isinstance(error, FileNotFoundError):
+        return "файл или папка не найдены."
+    if isinstance(error, FileExistsError):
+        return "файл с таким именем там уже появился."
+    number = getattr(error, "winerror", None) or getattr(error, "errno", None)
+    if number in (112, 28):
+        return "на диске не хватило места."
+    if number in (206, 36, 123):
+        return "слишком длинное или недопустимое имя файла."
+    return f"система отказала ({type(error).__name__})."
+
+
+# ---- ответы и карточки ----------------------------------------------------------------------------------------
+
+def place_key(folder):
+    for key, path in places().items():
+        if permit().same(folder, path):
+            return key
+    return None
+
+
+def at(folder):
+    key = place_key(folder)
+    return LOCATIVE.get(key) or f"в папке «{Path(folder).name}»"
+
+
+def report(result, source, folder, move):
+    """Итог словами — только то, что проверено."""
+    core = permit()
+    word, ending = core.noun(source)
+    status = result["status"]
+    if status == "done":
+        STATS["done"] += 1
+        text = f"Готово, сэр. {word} {'перенесен' if move else 'скопирован'}{ending} {core.where(folder)}."
+        if Path(result["target"]).name != Path(source).name:
+            text += f" Имя копии: «{Path(result['target']).name}»."
+        if result.get("saved"):
+            text += " Прежний файл сохранён в резерве."
+        if result.get("second"):
+            text += " Первый способ не сработал, получилось вторым."
+        return text
+    if status == "already":
+        return f"Сэр, {result['reason']} ({at(folder)}) — ничего делать не пришлось."
+    if status == "partial":
+        return f"Сэр, выполнено частично: {result['reason']}"
+    if status == "refused":
+        return "Сэр, не могу: " + result["reason"]
+    if status == "busy":
+        return f"Сэр, {result['reason']}. Дождитесь её окончания и скажите «повтори»."
+    STATS["failed"] += 1
+    return f"Не удалось, сэр: {result['reason']} Исходный файл цел. Скажите «повтори», когда будет можно."
+
+
+def conflict_card(source, folder, move, same=False):
+    core = permit()
+    word = core.noun(source)[0].lower()
+    title = f"{'Перенос' if move else 'Копирование'} {'изображения' if word == 'изображение' else 'файла'} «{core.brief(Path(source).name, 60)}»"
+
+    def run(key):
+        if key == "deny":
+            return "Отменено, сэр. Ничего не изменено."
+        name = free_name(Path(folder) / Path(source).name).name if key == "both" else None
+        result = transfer(source, folder, move, name=name, replace=key == "replace")
+        finish(result, source, folder, move)
+        return report(result, source, folder, move)
+
+    op = core.Op("file", "yellow", title, [("Действие", title.split(" «")[0]), ("Файл", Path(source).name), ("Источник", core.place(Path(source).parent)),
+                                           ("Назначение", core.place(folder))],
+                 f"{at(folder).capitalize()} уже есть {'точно такой же файл' if same else 'другой файл с таким именем'}.", run,
+                 buttons=[("both", "Сохранить обе копии"), ("replace", "Заменить"), ("deny", "Отменить")],
+                 aliases={"both": ("обе", "обе копии", "сохрани обе", "сохрани обе копии", "оставь обе", "оба"), "replace": ("замени", "заменить", "перезапиши", "да замени"),
+                          "deny": ("отмена", "отмени", "нет", "не надо", "отменить")},
+                 key=f"conflict|{source}|{folder}",
+                 voice=f"Сэр, {at(folder)} уже есть {'такой же файл' if same else 'другой файл с таким именем'}. Выберите на карточке: сохранить обе копии, заменить или отменить.")
+    core.add(op)
+    return op.voice
+
+
+def move_card(source, folder):
+    core = permit()
+    title = f"Перенос {'изображения' if core.noun(source)[0] == 'Изображение' else 'файла'} «{core.brief(Path(source).name, 60)}»"
+    args = {"path": str(source), "destination": str(Path(folder) / Path(source).name)}
+
+    def run(key):
+        if key == "deny":
+            return "Отменено, сэр. Ничего не изменено."
+        if key == "task":
+            core.grant("move", args)
+        return carry(source, folder, True, asked=True)
+
+    op = core.Op("file", "yellow", title, [("Действие", title.split(" «")[0]), ("Файл", Path(source).name), ("Источник", core.place(Path(source).parent)),
+                                           ("Назначение", core.place(folder))], "Существующие файлы не изменятся. Исходный файл исчезнет из прежней папки.", run,
+                 key=f"move|{source}|{folder}")
+    core.add(op)
+    return op.voice + " Кнопки — на карточке; можно и словами: «разрешаю» или «отмена»."
+
+
+def choice_card(candidates, folder, move):
+    core = permit()
+    shown = candidates[:3]
+    buttons = [(str(index), core.brief(path.name, 34)) for index, path in enumerate(shown, 1)] + [("deny", "Отменить")]
+
+    def run(key):
+        if key == "deny":
+            return "Отменено, сэр. Ничего не изменено."
+        chosen = shown[int(key) - 1]
+        remember(file=chosen, candidates=candidates, index=candidates.index(chosen))
+        return carry(chosen, folder, move)
+
+    aliases = {str(index): (f"{index}", ("первый", "второй", "третий")[index - 1], ("первую", "вторую", "третью")[index - 1], ("первое", "второе", "третье")[index - 1])
+               for index in range(1, len(shown) + 1)}
+    aliases["deny"] = ("отмена", "отмени", "нет", "не надо", "никакой", "никакую")
+    op = core.Op("file", "yellow", "Какой файл взять?", [(f"{index}", f"{path.name} — {core.place(path.parent)}") for index, path in enumerate(shown, 1)],
+                 f"Нашёл несколько похожих. Назначение: {core.place(folder)}.", run, buttons=buttons, aliases=aliases, key=f"choice|{folder}|{'|'.join(map(str, shown))}",
+                 voice="Сэр, нашёл несколько похожих файлов. Выберите нужный на карточке.")
+    core.add(op)
+    return op.voice
+
+
+def finish(result, source, folder, move):
+    """Запоминает сделанное — для «отмени последнее действие», «её» и «туда»."""
+    if result["status"] in ("done", "partial"):
+        remember(done={"move": move, "source": Path(source), "target": Path(result["target"]), "digest": result.get("digest"), "saved": result.get("saved"),
+                       "partial": result["status"] == "partial"}, file=Path(result["target"]) if move and result["status"] == "done" else Path(source),
+                 dest=Path(folder), source=Path(source).parent, retry=None)
+    elif result["status"] in ("failed", "busy"):
+        remember(retry=(Path(source), Path(folder), move))
+
+
+def carry(source, folder, move, asked=False):
+    """Выполнить просьбу: сразу (зелёное), по карточке (перенос, строгий режим) или с выбором при совпадении имён."""
+    core = permit()
+    source, folder = Path(source), Path(folder)
+    state = core.load()
+    args = {"path": str(source), "destination": str(folder / source.name)}
+    if not asked and state["on"]:
+        level = core.risk("move" if move else "copy", args)
+        if level == "red":
+            return "Сэр, не могу: эта папка закрыта для JARVIS."
+        needs = move or level != "green" or not state["green"]
+        if needs and not core.granted("move" if move else "copy", args, level):
+            if move:
+                return move_card(source, folder)
+            title = f"Копирование файла «{core.brief(source.name, 60)}»"
+            op = core.Op("file", "yellow", title, [("Действие", "Копирование файла"), ("Файл", source.name), ("Источник", core.place(source.parent)), ("Назначение", core.place(folder))],
+                         "Существующие файлы не изменятся.", lambda key: "Отменено, сэр. Ничего не изменено." if key == "deny" else carry(source, folder, False, asked=True),
+                         key=f"copy|{source}|{folder}")
+            core.add(op)
+            return op.voice + " Кнопки — на карточке; можно и словами: «разрешаю» или «отмена»."
+    result = transfer(source, folder, move)
+    if result["status"] == "conflict":
+        return conflict_card(source, folder, move, result.get("same", False))
+    finish(result, source, folder, move)
+    return report(result, source, folder, move)
+
+
+def undo():
+    """«Отмени последнее действие»: убрать свою копию или вернуть перенесённый файл. Ничего чужого не трогает."""
+    core = permit()
+    done = recall("done")
+    if not done:
+        return None
+    source, target = done["source"], done["target"]
+    try:
+        if not target.is_file() or core.digest(target) != done["digest"]:
+            remember(done=None)
+            return f"Сэр, файл {at(target.parent)} уже изменён или убран — не трогаю его."
+        if done["move"] and not done.get("partial"):
+            if source.exists():
+                return "Сэр, на прежнем месте уже лежит другой файл с таким именем — возвращать не стал."
+            shutil.move(str(target), str(source))
+            back = source.is_file() and core.digest(source) == done["digest"] and not target.exists()
+            text = "Отменил, сэр: файл возвращён на прежнее место." if back else "Сэр, вернуть файл не удалось — проверьте обе папки."
+        else:
+            if not source.is_file() or core.digest(source) != done["digest"]:
+                return "Сэр, исходного файла на прежнем месте нет — копию оставляю, чтобы ничего не потерять."
+            target.unlink()
+            text = "Отменил, сэр: копия убрана, исходный файл на месте." if not target.exists() else "Сэр, убрать копию не удалось."
+        if done.get("saved") and Path(done["saved"]).is_file() and not target.exists():
+            shutil.move(str(done["saved"]), str(target))
+            text += " Прежний файл возвращён из резерва."
+        remember(done=None, file=source)
+        return text
+    except OSError as error:
+        return "Не удалось отменить, сэр: " + explain(error)
+
+
+def another():
+    """«Нет, другую»: убрать сделанную копию и взять следующий похожий файл."""
+    candidates, index, done, dest = recall("candidates") or [], recall("index") or 0, recall("done"), recall("dest")
+    if not done or not dest:
+        return None
+    if index + 1 >= len(candidates):
+        return "Сэр, других похожих файлов я не нашёл. Назовите файл точнее или папку, где он лежит."
+    move = done["move"]
+    back = undo()
+    if back is None or not back.startswith("Отменил"):
+        return back
+    chosen = candidates[index + 1]
+    remember(file=chosen, candidates=candidates, index=index + 1)
+    return f"Понял, сэр — беру другой файл: «{chosen.name}». " + carry(chosen, dest, move)
+
+
+def status():
+    return ("Курьер " + ("включён" if load()["on"] else "выключен") + ". Понимаю просьбы о файлах сам, без облака: «скопируй картинку Закат из загрузок на рабочий стол», "
+            "«перенеси её в документы», «закинь туда же», «нет, другую», «отмени последнее действие», «открой загрузки», «найди файл отчёт в документах». "
+            f"С запуска: понято {STATS['understood']}, выполнено {STATS['done']}, не удалось {STATS['failed']}, вторым способом {STATS['second_way']}. «Курьер выключи / включи».")
+
+
+def handle(text, files=()):
+    """Просьба о файле, понятая на месте. Возвращает ответ или None (тогда фразу разбирает «мозг»)."""
+    if files or not isinstance(text, str):
+        return None
+    said = low(text)
+    if not said:
+        return None
+    if said in STATE_WORDS:
+        return status()
+    if OFF.match(said):
+        save(on=False)
+        return "Выключил, сэр: просьбы о файлах снова разбирает облачная модель. Вернуть: «Курьер включи»."
+    if ON.match(said):
+        save(on=True)
+        return "Включил, сэр: копирую, переношу и нахожу файлы сам."
+    if not load()["on"]:
+        return None
+    if UNDO.match(said):
+        return undo()
+    if OTHER.match(said):
+        return another()
+    if RETRY.match(said):
+        again = recall("retry")
+        if not again:
+            return None
+        remember(retry=None)
+        return carry(*again)
+    opening = OPEN.match(said)
+    if opening:
+        spans = find_places("в " + opening[1])
+        if spans and spans[0][0] == 0 and spans[0][1] >= len("в " + opening[1]) - 1:
+            return open_place(spans[0][2])
+        return None
+    finding = FIND.match(said)
+    if finding:
+        return find_file(finding[1])
+    intent = parse(text)
+    if intent is None:
+        return None
+    all_places = places()
+    folder = all_places[intent["dest"]] if intent["dest"] else (recall("source") if intent["back"] else recall("dest") if intent["there"] else None)
+    if folder is None:
+        return None                              # куда — непонятно: пусть разберёт «мозг»
+    if intent["query"]:
+        found = search(intent["query"], intent["kind"], intent["source"])
+        elsewhere = [item for item in found if not permit().same(item[2].parent, folder)]
+        if found and not elsewhere:              # нашёлся только в самой папке назначения
+            remember(file=found[0][2], candidates=[found[0][2]], index=0)
+            return f"Сэр, «{found[0][2].name}» уже лежит {at(folder)} — переносить нечего."
+        source, candidates = pick(elsewhere)
+        if not candidates:
+            return None                          # по названию не нашлось — «мозг» поищет шире или по виду
+    else:
+        source = recall("file")
+        candidates = recall("candidates") or ([source] if source else [])
+        wanted = suffixes(intent["kind"])
+        if source is None or (wanted and source.suffix.casefold() not in wanted) or not Path(source).is_file():
+            return None
+    STATS["understood"] += 1
+    move = intent["action"] == "move"
+    if source is None:
+        return choice_card(candidates, folder, move)
+    remember(file=Path(source), candidates=[Path(item) for item in candidates], index=[str(item) for item in candidates].index(str(source)) if source in candidates else 0)
+    return carry(source, folder, move)
+
+
+def open_place(key):
+    """Открыть обычную папку и проверить, что она есть."""
+    folder = places()[key]
+    if not folder.is_dir():
+        return f"Сэр, папки нет на месте: {LOCATIVE[key]} ничего не открыть."
+    if OPENER is None:
+        return None
+    try:
+        OPENER(str(folder))
+    except OSError as error:
+        return "Не удалось открыть папку, сэр: " + explain(error)
+    remember(dest=folder)
+    names = {"desktop": "рабочий стол", "downloads": "загрузки", "documents": "документы", "pictures": "изображения", "videos": "видео", "music": "музыку", "work": "рабочую папку JARVIS"}
+    return f"Открываю {names[key]}, сэр."
+
+
+def find_file(rest):
+    spans = find_places(rest)
+    source = spans[-1][2] if spans else None
+    for start, end, _, _ in reversed(spans):
+        rest = rest[:start] + " " + rest[end:]
+    tokens = words(rest)
+    kind, kind_word = kind_of(tokens)
+    query = [word for word in tokens if word not in DROP and word != kind_word]
+    if not query:
+        return None
+    found = search(query, kind, source)
+    if not found:
+        return None
+    core = permit()
+    best = found[0][2]
+    remember(file=best, candidates=[path for _, _, path in found[:6]], index=0)
+    text = f"Нашёл, сэр: «{best.name}» — {at(best.parent)}."
+    if len(found) > 1:
+        text += " Ещё похожие: " + "; ".join(f"«{core.brief(path.name, 50)}» ({at(path.parent)})" for _, _, path in found[1:4]) + "."
+    return text + " Могу скопировать или перенести — скажите куда."
+
+
+def install(core=None, app=None, auto=None):
+    """Подключает курьера. Прежние файлы не меняются — дополнения только в памяти."""
+    if auto is not None and not getattr(auto.handle, "jarvis_courier", False):
+        original = auto.handle
+
+        def handle_courier(text, files=()):
+            try:
+                reply = None if locked() else handle(text, files)   # под замком — ничего, даже если вход вызван в обход охраны
+            except Exception as error:
+                print("Courier:", type(error).__name__, str(error)[:200])
+                reply = None
+            return reply if reply is not None else original(text, files)
+
+        handle_courier.__dict__.update(getattr(original, "__dict__", {}))
+        handle_courier.jarvis_courier = True
+        auto.handle = handle_courier
+    try:  # «её» после поиска по виду или по имени: запомнить, какой файл нашёл «мозг»
+        import jarvis_agent
+
+        brain = jarvis_agent.Assistant
+        if not getattr(brain._raw_dispatch, "jarvis_courier", False):
+            dispatch = brain._raw_dispatch
+
+            def courier_dispatch(self, name, args):
+                result = dispatch(self, name, args)
+                try:
+                    if isinstance(result, dict):
+                        found = result.get("found")
+                        if isinstance(found, list) and found and isinstance(found[0], dict) and found[0].get("path"):
+                            note_file(found[0]["path"])
+                        elif result.get("destination") and result.get("verified"):
+                            note_file(result["destination"])
+                except Exception:
+                    pass
+                return result
+
+            courier_dispatch.__dict__.update(getattr(dispatch, "__dict__", {}))
+            courier_dispatch.jarvis_courier = True
+            brain._raw_dispatch = courier_dispatch
+    except Exception as error:
+        print("Courier (brain):", type(error).__name__)
+    return True
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    for extra in (Path(__file__).resolve().parent,):
+        sys.path.insert(0, str(extra))
+    if len(sys.argv) > 1:
+        intent = parse(" ".join(sys.argv[1:]))
+        print("понято:", intent)
+        if intent and intent["query"]:
+            for score, _, path in search(intent["query"], intent["kind"], intent["source"])[:5]:
+                print(f"  {score:.2f}  {path.name}  — {at(path.parent)}")
+    else:
+        print(status())

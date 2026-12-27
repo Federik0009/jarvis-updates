@@ -1,0 +1,254 @@
+"""Такт речи: голос JARVIS не читает вслух ссылки, пути, коды, ключи, разметку и технические простыни — на экране всё остаётся.
+
+Сам голос не меняется: это фильтр ТЕКСТА перед озвучкой. Он встаёт перед прежней очисткой (jarvis_speech.clean), через
+которую проходит всё, что JARVIS произносит, — ответы, поручения, студия, второй чат.
+
+Что не звучит: адреса сайтов и ссылки; пути Windows (остаётся имя файла или папки); коды подтверждения и случайные наборы
+букв и цифр («188C67»); хеши, UUID, ключи (sk-…, Bearer …); HTML и Markdown-разметка, таблицы; блоки кода; служебные ответы
+вида {"error": …}; длинные сообщения об ошибках (Traceback, WinError, …Error: …). Вместо них — одна короткая фраза в конце:
+«Ссылка у вас на экране», «Код у вас на экране», «Возникла ошибка, подробности на экране».
+Что звучит как раньше: числа, даты, цены, проценты, время, размеры (3440x1440), названия моделей и устройств, почта.
+
+На экране текст полный; исключение — ключи доступа: строка вида sk-… в ленте заменяется на «sk-…(скрыто)».
+
+Команды владельца: «Чистая речь» — состояние; «Чистая речь выключи» / «включи». Выбор: Documents\\JARVIS\\чистая-речь.json.
+Под замком команды модуля не выполняются.
+Проверка без окна: `py -3 jarvis_tact.py "текст"` — покажет, что прозвучит.
+Подключается из jarvis_attach.install(). Отключить: переименовать этот файл — озвучка станет прежней.
+"""
+import json
+import re
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+STORE = HOME / "Documents" / "JARVIS" / "чистая-речь.json"      # «речь.json» занят прежним модулем краткой озвучки
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+STATE_WORDS = {"чистая речь", "чистая речь состояние", "такт речи"}
+OFF = re.compile(r"^(?:чистая\s+речь\s+(?:выключи|отключи)\w*|(?:выключи|отключи)\s+чистую\s+речь)$")
+ON = re.compile(r"^(?:чистая\s+речь\s+(?:включи|верни)\w*|(?:включи|верни)\s+чистую\s+речь)$")
+FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
+TRACE = re.compile(r"Traceback \(most recent call last\):.*?(?:\n\s*\n|\Z)", re.S)
+JSONISH = re.compile(r"\{[^{}]*\"[^\"{}]{1,60}\"\s*:[^{}]*(?:\{[^{}]*\}[^{}]*)*\}")
+TAG = re.compile(r"</?[A-Za-z][^<>\n]{0,200}>")
+MD_IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+MD_LINK = re.compile(r"\[([^\]]+)\]\((?:https?://|www\.|/|#)[^)]*\)")
+URL = re.compile(r"(?:https?://|ftp://|www\.)[^\s<>\"«»]+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+/[^\s<>\"«»]*", re.I)
+SECRET = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._-]{12,}|\b(?:api[_-]?key|token|secret|password|пароль)\s*[=:]\s*\S+", re.I)
+SCREEN_SECRET = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}|(?<=Bearer )[A-Za-z0-9._-]{16,}")
+UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+WINPATH = re.compile(r"(?:[A-Za-z]:\\|\\\\[^\\\s]+\\)[^\n\"«»<>|*?→]*")
+POSIX = re.compile(r"(?<![\w.])(?:/[\w.\-]+){3,}/?")
+CODE_AFTER = re.compile(r"(подтверждаю|код\w*|code|id|идентификатор\w*|номер заявки)\s*[:№#]?\s*«?([A-Za-z0-9-]{4,})»?", re.I)
+INLINE = re.compile(r"`([^`\n]+)`")
+ERROR_LINE = re.compile(r"(?m)^.*(?:\b\w+(?:Error|Exception)\b\s*[:(]|\[WinError \d+\]|Error code: \d+|HTTPSConnectionPool|errno \d+).*$")
+TOKEN = re.compile(r"(?<![A-Za-zА-Яа-я0-9_])[A-Za-z0-9_]{6,}(?![A-Za-zА-Яа-я0-9_])")
+SIZE = re.compile(r"^\d+[xXхХ×]\d+$")
+EXT = re.compile(r"\.(?:jpe?g|png|webp|bmp|gif|mp4|mov|mkv|avi|mp3|wav|docx?|xlsx?|pptx?|pdf|txt|md|zip|rar|7z|json|csv|py|html?)$", re.I)
+NOTES = (("link", "Ссылка у вас на экране.", "Ссылки у вас на экране."), ("code", "Код у вас на экране.", "Код у вас на экране."),
+         ("error", "Возникла ошибка, подробности у вас на экране.", "Возникли ошибки, подробности у вас на экране."),
+         ("detail", "Подробности у вас на экране.", "Подробности у вас на экране."))
+STATS = {"said": 0, "filtered": 0}
+
+
+def load():
+    try:
+        data = json.loads(STORE.read_text("utf-8"))
+        data = data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        data = {}
+    return {"on": bool(data.get("on", True))}
+
+
+def save(**values):
+    state = load()
+    state.update(values)
+    STORE.parent.mkdir(parents=True, exist_ok=True)
+    STORE.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+    return state
+
+
+def locked():
+    try:
+        import jarvis_guard
+
+        return bool(jarvis_guard.locked())
+    except Exception:
+        return True
+
+
+def noise(token):
+    """Случайный набор букв и цифр (код, хеш, ключ), который незачем читать вслух. Числа и названия устройств — не шум."""
+    if token.isdigit() or token.isalpha() or SIZE.match(token):
+        return False
+    letters, digits = sum(char.isalpha() for char in token), sum(char.isdigit() for char in token)
+    if not letters or not digits:
+        return False
+    kinds = ["d" if char.isdigit() else "a" if char.isalpha() else "_" for char in token]
+    turns = sum(1 for before, after in zip(kinds, kinds[1:]) if before != after and "_" not in (before, after))
+    hexish = all(char in "0123456789abcdefABCDEF" for char in token)
+    if hexish and (len(token) >= 12 or (turns >= 2 and digits >= 2)):
+        return True
+    return len(token) >= 16 and turns >= 3
+
+
+def short_name(match):
+    """C:\\папка\\ещё папка\\Файл.jpg → «Файл»; путь к папке → её имя."""
+    path = match[0]
+    cut = re.match(r"^(.*?\.[A-Za-zА-Яа-я0-9]{1,5})(?=[\s,;:.)»\"]|$)", path)
+    rest = ""
+    if cut:
+        path, rest = cut[1], match[0][len(cut[1]):]
+    else:
+        stop = re.search(r"[,;]| — | - |\. ", path)
+        if stop:
+            path, rest = path[:stop.start()], match[0][stop.start():]
+    name = path.rstrip("\\ ").rsplit("\\", 1)[-1]
+    return EXT.sub("", name) + rest
+
+
+def spoken(text):
+    """Что из текста прозвучит. Экранный текст не меняется — это отдельная копия для голоса."""
+    text = str(text or "").replace("\r", "")
+    marks = {}
+
+    def note(kind):
+        marks[kind] = marks.get(kind, 0) + 1
+        return " "
+
+    text = FENCE.sub(lambda match: note("code"), text)
+    text = TRACE.sub(lambda match: note("error") + "\n", text)
+    text = re.sub(r"Результат операции:\s*\{.*", lambda match: note("detail"), text, flags=re.S)
+    for _ in range(3):
+        text, count = JSONISH.subn(lambda match: note("error" if re.search(r"\"error\"|\"ошибка\"", match[0]) else "detail") if len(match[0]) > 30 else match[0], text)
+        if not count:
+            break
+    text = ERROR_LINE.sub(lambda match: note("error") if len(match[0]) > 50 or "WinError" in match[0] else match[0], text)
+    text = MD_IMAGE.sub(r"\1", text)
+    text = MD_LINK.sub(lambda match: match[1] + note("link"), text)
+    text = TAG.sub(" ", text)
+    text = re.sub(r"&(?:nbsp|amp|lt|gt|quot);", " ", text)
+    text = SECRET.sub(" ", text)
+    text = URL.sub(lambda match: note("link"), text)
+    text = UUID.sub(" ", text)
+    for _ in range(4):                           # несколько путей в одной строке
+        text, count = WINPATH.subn(short_name, text)
+        if not count:
+            break
+    text = POSIX.sub(lambda match: " " + match[0].rstrip("/").rsplit("/", 1)[-1] + " ", text)
+    text = CODE_AFTER.sub(lambda match: match[0] if match[2].isalpha() or (match[2].isdigit() and len(match[2]) < 5) else match[1], text)
+    text = INLINE.sub(lambda match: match[1] if len(match[1]) <= 24 and not re.search(r"[(){}=;<>\\/]|\w\.\w+\(", match[1]) else note("code"), text)
+    text = TOKEN.sub(lambda match: " " if noise(match[0]) else match[0], text)
+    text = re.sub(r"(?m)^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$", "", text)        # строка-разделитель таблицы
+    text = re.sub(r"(?m)^\s*\|(.*)\|\s*$", lambda match: match[1].replace("|", ", "), text)   # строка таблицы → через запятую
+    text = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", text)
+    text = re.sub(r"(?m)^\s{0,3}>\s?", "", text)
+    text = re.sub(r"\*\*|__|~~|(?<!\w)[*_](?=\w)|(?<=\w)[*_](?!\w)", "", text)
+    text = re.sub(r"\(\s*\)|\[\s*\]|«\s*»|\"\s*\"", " ", text)                                 # пустые скобки и кавычки после вырезанного
+    text = re.sub(r":\s*(?=[—–])", " ", text)                                                  # «вот страница: — там…» → «вот страница — там…»
+    text = re.sub(r"[:—–-]\s*(?=[.!?\n]|$)", "", text)                                         # «вот ссылка: .» → «вот ссылка.»
+    text = re.sub(r"[ \t]+([,.;:!?])", r"\1", text)
+    text = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", text)
+    text = re.sub(r"(?m)^[\s,.;:—–-]+$", "", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    tail = " ".join(many if marks[kind] > 1 else one for kind, one, many in NOTES if kind in marks)
+    if tail:
+        if text and text[-1] not in ".!?…":
+            text += "."
+        text = (text + " " + tail).strip()
+    return text
+
+
+def mask(text):
+    """На экране ключи доступа не показываются."""
+    return SCREEN_SECRET.sub(lambda match: "sk-…(скрыто)" if match[0].startswith("sk-") else "…(скрыто)", str(text))
+
+
+def status():
+    return ("Чистая речь " + ("включена" if load()["on"] else "выключена") + ": вслух не читаю ссылки, пути, коды, ключи, разметку и технические простыни — "
+            "говорю коротко, что они у вас на экране. Числа, даты, цены и время звучат как раньше. "
+            f"С запуска: сказано фраз {STATS['said']}, из них с правкой {STATS['filtered']}. «Чистая речь выключи / включи».")
+
+
+def handle(text, files=()):
+    if files or not isinstance(text, str):
+        return None
+    said = re.sub(r"\s+", " ", NAME.sub("", text.strip()).strip(" \t.!?…")).casefold().replace("ё", "е")
+    if said in STATE_WORDS:
+        return status()
+    if OFF.match(said):
+        save(on=False)
+        return "Выключил, сэр: читаю вслух всё как раньше. Вернуть: «Чистая речь включи»."
+    if ON.match(said):
+        save(on=True)
+        return "Включил, сэр: ссылки, коды и пути оставляю на экране."
+    return None
+
+
+def install(core=None, app=None, auto=None):
+    """Ставит фильтр перед прежней очисткой текста для голоса. Прежние файлы не меняются — подмена только в памяти."""
+    wired = False
+    try:
+        import jarvis_speech
+
+        if not getattr(jarvis_speech.clean, "jarvis_tact", False):
+            earlier = jarvis_speech.clean
+
+            def clean(text):
+                STATS["said"] += 1
+                if not load()["on"]:
+                    return earlier(text)
+                try:
+                    changed = spoken(text)
+                except Exception as error:
+                    print("Tact:", type(error).__name__)
+                    return earlier(text)
+                if changed != str(text).replace("\r", "").strip():
+                    STATS["filtered"] += 1
+                return earlier(changed)
+
+            clean.jarvis_tact = True
+            jarvis_speech.clean = clean
+        wired = bool(core is not None and getattr(core.speak, "jarvis_speech", False))
+    except Exception as error:
+        print("Tact/speech:", type(error).__name__)
+    if core is not None and not wired and not getattr(core.speak, "jarvis_tact", False):   # быстрой озвучки нет — фильтр прямо перед голосом
+        speak = core.speak
+
+        def tactful(text):
+            STATS["said"] += 1
+            return speak(spoken(text) if load()["on"] else text)
+
+        tactful.__dict__.update(getattr(speak, "__dict__", {}))
+        tactful.jarvis_tact = True
+        core.speak = tactful
+    if app is not None and not getattr(app.append_message, "jarvis_tact", False):
+        earlier_message = app.append_message
+
+        def append_message(role, text, *args, **kwargs):
+            try:
+                text = mask(text) if isinstance(text, str) else text
+            except Exception:
+                pass
+            return earlier_message(role, text, *args, **kwargs)
+
+        append_message.__dict__.update(getattr(earlier_message, "__dict__", {}))
+        append_message.jarvis_tact = True
+        app.append_message = append_message
+    if auto is not None and not getattr(auto.handle, "jarvis_tact", False):
+        original = auto.handle
+
+        def handle_tact(text, files=()):
+            reply = None if locked() else handle(text, files)
+            return reply if reply is not None else original(text, files)
+
+        handle_tact.__dict__.update(getattr(original, "__dict__", {}))
+        handle_tact.jarvis_tact = True
+        auto.handle = handle_tact
+    return True
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    print(spoken(" ".join(sys.argv[1:])) if len(sys.argv) > 1 else status())

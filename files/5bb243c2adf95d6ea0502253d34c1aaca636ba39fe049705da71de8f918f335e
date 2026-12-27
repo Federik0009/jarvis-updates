@@ -1,0 +1,660 @@
+"""Ход работы: JARVIS показывает, над чем именно он сейчас работает, и изредка говорит об этом вслух.
+
+Раньше долгая работа шла молча: «Принято, это займёт 20 минут» — и тишина до конца; этап можно было узнать только командой
+«Статус студии» или «Статус поручения». Теперь, пока идёт долгая работа, поверх ленты висит карточка «ХОД РАБОТЫ»:
+  - видео: раскадровка → кадры (2 из 3) → оживление каждой сцены → монтаж и музыка, с часами;
+  - картинка, правка фото, оживление, увеличение: запуск студии → описание → работа видеокарты → сохранение;
+  - поручение (сложная задача): весь план по шагам — что сделано, что идёт сейчас, что впереди, и текущее действие;
+  - вдумчивый ответ дольше пяти секунд: что JARVIS делает прямо сейчас (читает файл, считает, ищет).
+На главных поворотах JARVIS коротко говорит вслух («Раскадровка готова, рисую кадры») — не чаще раза в 80 секунд.
+
+Команды: «Ход работы» (или «Что ты сейчас делаешь») — план текстом; «Не комментируй работу» / «Комментируй работу» —
+голос; «Скрой ход работы» / «Покажи ход работы» — карточка. Щелчок по заголовку карточки сворачивает её.
+
+Безопасность (не ослаблять):
+  - модуль только показывает и говорит: сам ничего не запускает, не останавливает и не меняет ход работы;
+  - на карточке — названия этапов и шагов плана; содержимое файлов, пароли и ключи туда не попадают (строки проверяются);
+  - под замком охраны карточка скрыта и голос молчит; команды под замком не выполняются (охрана снаружи);
+  - голос — прежняя функция речи JARVIS: кнопка «ГОЛОС: ВЫКЛ» глушит и эти реплики; сам голос не меняется;
+  - в поручениях инструментам добавлено одно число plan_step (номер шага плана) — оно снимается до выполнения
+    инструмента; новых обращений к модели и новых трат нет;
+  - в сеть модуль не ходит; на диск пишет только свою настройку Documents\\JARVIS\\ход работы.json.
+Подключается из jarvis_attach.install() перед охраной. Отключить: переименовать этот файл.
+Проверка без окна:  py -3 jarvis_flow.py say "фраза"   (как понята; ничего не делает)
+"""
+import copy
+import json
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STORE = HOME / "Documents" / "JARVIS" / "ход работы.json"
+FIELD = "plan_step"
+GAP = 80  # секунд между репликами о ходе работы
+QUIET_START = 20  # секунд после начала работы без реплик: JARVIS только что сказал «Принято»
+ANSWER_DELAY = 5  # секунд: карточка ответа появляется, только если ответ не готов за это время
+ROWS = 6
+SCENE = 5  # секунд в одной сцене видео (как в jarvis_create)
+BG, EDGE, HEAD, NOW, DONE, WAIT = "#10151c", "#b8782c", "#ffc170", "#ffe2b0", "#9a7a4c", "#6f6a60"
+
+WORD = r"(?:джарвис[,!. ]*)?"
+ASK = re.compile(rf"^\s*{WORD}(?:ход работы|покажи ход работы\??|что ты (?:сейчас )?делаешь|над чем (?:ты )?(?:сейчас )?работаешь|на каком ты этапе|как идёт работа|как идет работа)\s*[?.!]*\s*$", re.I)
+VOICE_OFF = re.compile(rf"^\s*{WORD}(?:не комментируй(?: работу)?|ход работы[:,]? (?:молча|без голоса)|работай молча)\s*[.!]*\s*$", re.I)
+VOICE_ON = re.compile(rf"^\s*{WORD}(?:комментируй(?: работу)?|ход работы[:,]? (?:с голосом|вслух)|озвучивай работу)\s*[.!]*\s*$", re.I)
+CARD_OFF = re.compile(rf"^\s*{WORD}(?:скрой|убери|спрячь) ход работы\s*[.!]*\s*$", re.I)
+CARD_ON = re.compile(rf"^\s*{WORD}(?:показывай|включи|верни) ход работы\s*[.!]*\s*$", re.I)
+RISKY = re.compile(r"парол|password|passwd|api[_ -]?key|secret|token|токен|bearer|sk-[A-Za-z0-9]{8,}|кодов\w* слов", re.I)
+VIDEO = re.compile(r"^видео")
+SECONDS = re.compile(r"на (\d+) секунд")
+OF = re.compile(r"(\d+) из (\d+)")
+ORDINAL = ["первую", "вторую", "третью", "четвёртую", "пятую", "шестую"]
+LABELS = {"google_security": "проверяю защиту", "save_report": "сохраняю отчёт", "create_folder": "создаю папку", "fin_calc": "считаю",
+          "trade_journal": "смотрю журнал сделок", "project_files": "читаю файлы проекта", "pc": "действую на компьютере",
+          "pc_more": "действую на компьютере", "create_media": "запускаю студию", "edit_last_picture": "правлю картинку",
+          "dub_video": "озвучиваю ролик", "make_video": "делаю видео", "memory": "сверяюсь с памятью", "web_search": "ищу в интернете"}
+RULE = ("\nХод работы. У твоих инструментов есть поле plan_step: ставь в нём номер шага своего плана (с 1), над которым работаешь "
+        "прямо сейчас; 0 — пока плана нет. Владелец видит по нему, какой шаг идёт, поэтому число должно быть честным.")
+
+
+def tidy(text, limit=90):
+    """Одна строка для карточки: без переводов строк, без секретов, не длиннее limit."""
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    if RISKY.search(text):
+        return "шаг скрыт: в нём есть слова о паролях или ключах"
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def load(store=None):
+    data = {"voice": True, "card": True}
+    try:
+        raw = json.loads((store or STORE).read_text(encoding="utf-8"))
+        for key in data:
+            if isinstance(raw.get(key), bool):
+                data[key] = raw[key]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return data
+
+
+def keep(data, store=None):
+    store = store or STORE
+    try:
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text(json.dumps({"voice": bool(data["voice"]), "card": bool(data["card"])}, ensure_ascii=False), encoding="utf-8")
+    except OSError as error:
+        print("Flow:", type(error).__name__)
+
+
+class Board:
+    """Одна работа: название, шаги плана, какой идёт сейчас, что делается прямо сейчас, часы."""
+
+    def __init__(self, kind, title, steps=(), hold=0):
+        self.kind, self.title = kind, tidy(title, 60)
+        self.steps, self.now, self.note, self.detail = [tidy(step) for step in steps][:20], 0, "", ""
+        self.started, self.ended, self.outcome, self.show_after = time.time(), None, "", time.time() + hold
+        self.lock = threading.RLock()
+
+    def plan(self, steps):
+        with self.lock:
+            self.steps, self.now, self.note = [tidy(step) for step in steps if str(step).strip()][:20], 0, ""
+
+    def go(self, index, note=""):
+        """Перейти к шагу index (с нуля). Возвращает True, если шаг сменился."""
+        with self.lock:
+            if self.ended or not self.steps:
+                return False
+            index = max(0, min(len(self.steps) - 1, int(index)))
+            changed, self.now, self.note = index != self.now, index, tidy(note, 40)
+            return changed
+
+    def add(self, step):
+        """Для ответа без плана: новая строка «что делаю»; одинаковые подряд не копятся."""
+        with self.lock:
+            step = tidy(step)
+            if self.ended or (self.steps and self.steps[-1] == step):
+                return
+            self.steps = (self.steps + [step])[-20:]
+            self.now = len(self.steps) - 1
+
+    def say(self, detail):
+        with self.lock:
+            self.detail = tidy(detail, 70)
+
+    def finish(self, outcome="готово"):
+        with self.lock:
+            if not self.ended:
+                self.ended, self.outcome = time.time(), outcome
+                if outcome == "готово":
+                    self.now, self.note, self.detail = len(self.steps), "", ""
+
+    def clock(self):
+        spent = int((self.ended or time.time()) - self.started)
+        return f"{spent // 60:02}:{spent % 60:02}"
+
+    def rows(self, limit=ROWS):
+        """Строки карточки: (знак, текст, состояние done / now / wait / info)."""
+        with self.lock:
+            steps, now, note = list(self.steps), self.now, self.note
+        marked = [("✓" if i < now else "▶" if i == now else "○", text + (f" · {note}" if i == now and note else ""),
+                   "done" if i < now else "now" if i == now else "wait") for i, text in enumerate(steps)]
+        if len(marked) <= limit:
+            return marked
+        room = limit - 2  # строки плана между сводками «сделано» и «впереди»
+        first = max(0, min(now - (1 if room >= 3 else 0), len(marked) - room))
+        if first <= 1:  # сводка «сделано» не нужна — её место занимает ещё один шаг
+            first, room = 0, limit - 1
+        shown, after = marked[first:first + room], len(marked) - first - room
+        if first:
+            shown.insert(0, ("✓", f"сделано шагов: {first}", "done"))
+        if after > 0:
+            shown.append(("○", f"впереди ещё шагов: {after}", "info"))
+        return shown
+
+    def head(self):
+        if self.ended:
+            return f"{self.outcome.upper()} · {self.title.upper()}"
+        return f"ХОД РАБОТЫ · {self.title.upper()}"
+
+    def text(self):
+        with self.lock:
+            steps, now, note, detail = list(self.steps), self.now, self.note, self.detail
+        lines = [f"{'Закончено (' + self.outcome + ')' if self.ended else 'Ход работы'}: {self.title} · {self.clock()}"]
+        for i, step in enumerate(steps):
+            mark = "✓" if i < now else "▶" if i == now else "·"
+            lines.append(f"{mark} {i + 1}. {step}" + (f" · {note}" if i == now and note else ""))
+        if detail and not self.ended:
+            lines.append("Сейчас: " + detail)
+        return "\n".join(lines)
+
+
+def video_plan(count):
+    count = max(1, min(12, int(count)))
+    scenes = ["Оживляю сцену"] if count == 1 else [f"Оживляю сцену {i} из {count}" for i in range(1, count + 1)]
+    return ["Пишу раскадровку", "Рисую кадры", *scenes, "Монтаж и музыка"]
+
+
+STUDIO_PLAN = ["Запускаю студию", "Готовлю описание", "Работает видеокарта", "Сохраняю результат"]
+
+
+class Flow:
+    def __init__(self, core=None, app=None, studio=None, store=None, locked=lambda: False, clock=time.time):
+        self.core, self.app, self.studio, self.store, self.locked, self.clock = core, app, studio, store, locked, clock
+        self.boards, self.last, self.seen, self.closing, self.verdict = {}, None, "", None, ""
+        self.spoke, self.said, self.lock, self.card = 0.0, [], threading.RLock(), None
+        self.answer_thread = None
+
+    # ── что показывать
+    def active(self):
+        """Главная идущая работа: поручение важнее студии, студия важнее ответа."""
+        with self.lock:
+            for kind in ("mission", "studio", "answer"):
+                board = self.boards.get(kind)
+                if board and time.time() >= board.show_after:
+                    return board
+        return None
+
+    def report(self):
+        with self.lock:
+            boards = [self.boards[kind] for kind in ("mission", "studio", "answer") if kind in self.boards]
+        if boards:
+            return "\n\n".join(board.text() for board in boards)
+        if self.last:
+            return "Сейчас я ничем долгим не занят, сэр. Последняя работа:\n" + self.last.text()
+        return "Сейчас я ничем долгим не занят, сэр. Когда возьмусь за видео, картинку или поручение — план появится поверх ленты."
+
+    def close(self, kind, outcome):
+        with self.lock:
+            board = self.boards.pop(kind, None)
+            if board:
+                board.finish(outcome)
+                self.last = board
+        self.draw(board)
+        return board
+
+    def draw(self, finished=None):
+        if self.card is not None:
+            self.card.request(finished)
+
+    # ── голос
+    def speak(self, text, board=None):
+        """Короткая реплика о ходе работы: не под замком, не поверх ответа и не чаще раза в GAP секунд."""
+        now = self.clock()
+        if not load(self.store)["voice"] or self.locked() or getattr(self.app, "busy", False):
+            return False
+        if now - self.spoke < GAP or (board is not None and now - board.started < QUIET_START):
+            return False
+        self.spoke = now
+        self.said = (self.said + [text])[-20:]
+        speak = getattr(self.core, "speak", None)
+        if speak is not None:
+            threading.Thread(target=self.voice, args=(speak, text), daemon=True).start()
+        return True
+
+    @staticmethod
+    def voice(speak, text):
+        try:
+            speak(text)
+        except Exception as error:
+            print("Flow: речь —", type(error).__name__)
+
+    # ── студия
+    def studio_task(self, task):
+        """Студия сменила текст задачи (jarvis_neon.Studio.task)."""
+        task = str(task or "")
+        with self.lock:
+            if task == self.seen:
+                return
+            self.seen = task
+            mission, board = self.boards.get("mission"), self.boards.get("studio")
+            if mission is not None:  # студия работает внутри поручения — это строка «сейчас» в его плане
+                if task:
+                    mission.say(task)
+                self.draw()
+                return
+            if not task:
+                if board is not None:
+                    self.closing = self.clock()
+                return
+            self.closing = None
+            if board is None:
+                self.verdict = ""
+                if VIDEO.search(task):
+                    seconds = SECONDS.search(task)
+                    board = Board("video", "Видео" + (f" на {seconds[1]} секунд" if seconds else ""), video_plan(int(seconds[1]) // SCENE if seconds else 1))
+                else:
+                    board = Board("studio", task[:1].upper() + task[1:], STUDIO_PLAN)
+                self.boards["studio"] = board
+        if board.kind == "video":
+            self.video_stage(board, task)
+        else:
+            board.say(task)
+        self.draw()
+
+    def video_stage(self, board, task):
+        of = OF.search(task)
+        index, total = (int(of[1]), int(of[2])) if of else (1, max(1, len(board.steps) - 3))
+        if of and len(board.steps) != total + 3:  # сцен оказалось не столько, сколько в названии
+            board.plan(video_plan(total))
+        board.say("")
+        if "раскадров" in task:
+            board.go(0)
+        elif "рисую кадр" in task:
+            if board.go(1, f"{index} из {total}"):
+                self.speak("Раскадровка готова. Рисую кадры.", board)
+            board.go(1, f"{index} из {total}")
+        elif "оживля" in task:
+            if board.go(1 + index):
+                if index == 1:
+                    self.speak("Кадры готовы. Оживляю сцену — это самая долгая часть." if total == 1 else
+                               f"Кадры готовы. Оживляю первую сцену из {total} — это самая долгая часть.", board)
+                else:
+                    self.speak(f"Сцена {index - 1} готова, взялся за {ORDINAL[index - 1] if index <= len(ORDINAL) else 'следующую'}.", board)
+        elif "собираю сцен" in task:
+            board.go(1 + index, "собираю кадры в сцену")
+        elif "монтаж" in task:
+            if board.go(len(board.steps) - 1):
+                self.speak("Сцены готовы. Собираю ролик и кладу музыку.", board)
+        else:
+            board.say(task)
+
+    def studio_stage(self, index):
+        """Общая задача студии дошла до этапа index (запуск, описание, видеокарта, сохранение)."""
+        task = getattr(self.studio, "task", "") or ""
+        if task:
+            self.studio_task(task)
+        board = self.boards.get("studio")
+        if board is not None and board.kind == "studio" and board.go(index):
+            self.draw()
+
+    def studio_said(self, text):
+        """Студия доложила итог — по нему карточка закрывается словом «готово» или «не получилось»."""
+        low = str(text or "").lower()[:160]
+        self.verdict = "готово" if "готово" in low else "остановлено" if "останов" in low else "не получилось"
+        if "studio" in self.boards and not (getattr(self.studio, "task", "") or ""):
+            self.closing = None
+            self.close("studio", self.verdict)
+
+    def tick(self):
+        """Раз в полсекунды: следит за задачей студии и обновляет часы на карточке."""
+        if self.studio is not None:
+            self.studio_task(getattr(self.studio, "task", "") or "")
+        if self.closing is not None and self.clock() - self.closing > 3 and "studio" in self.boards:
+            self.closing = None
+            self.close("studio", self.verdict or "завершено")
+        if self.active() is not None:
+            self.draw()
+
+    # ── поручение
+    def mission_start(self, task):
+        with self.lock:
+            self.boards["mission"] = Board("mission", "Поручение", ["Составляю план"])
+            self.boards["mission"].say(tidy(task, 70))
+        self.draw()
+
+    def mission_before(self, pilot, name, step):
+        board = self.boards.get("mission")
+        if board is None:
+            return
+        label = LABELS.get(name) or self.mission_labels().get(name) or "работаю"
+        board.say(f"шаг {getattr(pilot, 'step', 0)}: {label}")
+        if name not in ("plan", "finish") and isinstance(step, int) and not isinstance(step, bool) and step >= 1 and len(board.steps) > 1:
+            if board.go(step - 1):
+                with board.lock:
+                    words, total, now = board.steps[board.now], len(board.steps), board.now + 1
+                self.speak(f"Шаг {now} из {total}: {words[:70]}.", board)
+        self.draw()
+
+    def mission_after(self, name, args, result):
+        board = self.boards.get("mission")
+        if board is None:
+            return
+        if name == "plan" and isinstance(result, dict) and result.get("shown"):
+            steps = [str(s).strip() for s in (args or {}).get("steps", []) if str(s).strip()][:15]
+            if steps:
+                board.plan(steps)
+                self.speak(f"План готов: шагов — {len(steps)}. Начинаю.", board)
+        elif name == "finish":
+            self.close("mission", "готово" if (args or {}).get("success", True) else "не всё получилось")
+            return
+        self.draw()
+
+    def mission_end(self, pilot):
+        if "mission" in self.boards:
+            stopped = getattr(getattr(pilot, "cancel", None), "is_set", lambda: False)()
+            self.close("mission", "остановлено" if stopped else "завершено")
+
+    @staticmethod
+    def mission_labels():
+        try:
+            import jarvis_auto
+            return jarvis_auto.LABELS
+        except Exception:
+            return {}
+
+    # ── вдумчивый ответ
+    def answer_start(self, mode):
+        with self.lock:
+            board = Board("answer", "Думаю над ответом", ["Разбираю вопрос, ищу и сверяю сведения" if mode == "deep" else "Разбираю вопрос и ищу сведения"], hold=ANSWER_DELAY)
+            self.boards["answer"], self.answer_thread = board, threading.get_ident()
+        return board
+
+    def answer_tool(self, name):
+        board = self.boards.get("answer")
+        if board is not None and threading.get_ident() == self.answer_thread:
+            board.add(LABELS.get(name) or self.mission_labels().get(name) or "работаю с инструментом")
+            self.draw()
+
+    def answer_end(self, board):
+        with self.lock:
+            if self.boards.get("answer") is board:
+                self.boards.pop("answer")
+                self.answer_thread = None
+                board.finish("готово")
+                if time.time() >= board.show_after:
+                    self.last = board
+        self.draw()
+
+    # ── команды
+    def handle(self, text, files=()):
+        if files or not isinstance(text, str):
+            return None
+        if ASK.match(text):
+            return self.report()
+        for pattern, key, value, reply in ((VOICE_OFF, "voice", False, "Хорошо, работаю молча: ход работы — только на экране."),
+                                           (VOICE_ON, "voice", True, "Хорошо, буду коротко говорить о главных поворотах работы."),
+                                           (CARD_OFF, "card", False, "Карточку хода работы убрал. Вернуть — «Показывай ход работы»."),
+                                           (CARD_ON, "card", True, "Карточка хода работы снова будет появляться поверх ленты.")):
+            if pattern.match(text):
+                data = load(self.store)
+                data[key] = value
+                keep(data, self.store)
+                self.draw()
+                return reply
+        return None
+
+
+class Card:
+    """Карточка поверх ленты: заголовок с часами, строки плана, строка «сейчас». Рисуется только в потоке окна."""
+
+    def __init__(self, flow, app):
+        self.flow, self.app, self.frame, self.small, self.farewell, self.pending = flow, app, None, False, None, False
+        self.look, self.time = None, None
+
+    def request(self, finished=None):
+        if finished is not None:
+            self.farewell = (finished, time.time() + 6)  # законченная работа висит ещё шесть секунд
+        if not self.pending:
+            self.pending = True
+            self.app.ui_queue.put(self.paint)
+
+    def paint(self):
+        import tkinter as tk
+
+        self.pending = False
+        try:
+            board = self.flow.active()
+            if board is None and self.farewell and time.time() < self.farewell[1]:
+                board = self.farewell[0]
+            if board is None or self.flow.locked() or not load(self.flow.store)["card"]:
+                if self.frame is not None:
+                    self.frame.place_forget()
+                return
+            history = self.app.history
+            height = history.winfo_height()
+            rows = [] if self.small else board.rows(max(3, min(ROWS, (height // 2 - 60) // 23)))  # карточка не выше половины ленты
+            detail = "" if self.small or board.ended else board.detail
+            look = (id(board), board.head(), tuple(rows), detail, self.small, history.winfo_width() // 40)
+            if self.frame is None or not self.frame.winfo_exists():
+                self.frame, self.look = tk.Frame(history, bg=BG, highlightthickness=1, highlightbackground=EDGE, cursor="hand2"), None
+            if look != self.look:  # перерисовка только когда что-то сменилось; иначе идут одни часы
+                self.look = look
+                for child in self.frame.winfo_children():
+                    child.destroy()
+                head = tk.Frame(self.frame, bg=BG)
+                head.pack(fill="x", padx=10, pady=(6, 2))
+                tk.Label(head, text=board.head(), bg=BG, fg=HEAD, font=("Segoe UI", 9, "bold"), anchor="w").pack(side="left")
+                self.time = tk.Label(head, bg=BG, fg=HEAD, font=("Consolas", 10, "bold"))
+                self.time.pack(side="right")
+                colours = {"done": DONE, "now": NOW, "wait": WAIT, "info": WAIT}
+                for mark, text, state in rows:
+                    tk.Label(self.frame, text=f"{mark}  {text}", bg=BG, fg=colours[state], anchor="w", justify="left", wraplength=max(240, history.winfo_width() - 70),
+                             font=("Segoe UI", 10, "bold" if state == "now" else "normal")).pack(fill="x", padx=12)
+                if detail:
+                    tk.Label(self.frame, text="сейчас: " + detail, bg=BG, fg=DONE, anchor="w", font=("Segoe UI", 9, "italic")).pack(fill="x", padx=12, pady=(2, 0))
+                tk.Frame(self.frame, bg=BG, height=4 if self.small else 6).pack()
+                for widget in [self.frame, head, *self.frame.winfo_children(), *head.winfo_children()]:
+                    widget.bind("<Button-1>", self.toggle)
+                    widget.bind("<MouseWheel>", lambda event: history.yview_scroll(int(-event.delta / 120) * 3, "units"))
+            self.time.configure(text=board.clock() + ("  ▸" if self.small else "  ▾"))
+            if not self.frame.winfo_ismapped():
+                self.frame.place(x=4, y=4, relwidth=1.0, width=-8)  # относительно самой ленты (родителя карточки)
+                self.frame.lift()
+        except Exception as error:  # окно закрывается или лента пересоздана — карточка просто не рисуется
+            print("Flow: карточка —", type(error).__name__, str(error)[:120])
+
+    def toggle(self, event=None):
+        self.small = not self.small
+        self.paint()
+
+
+def track_schemas(auto_module, agent_tools=()):
+    """Добавляет инструментам поручения число plan_step. Меняются копии; общие с обычным разговором инструменты не трогаются."""
+    shared, changed = {id(tool) for tool in agent_tools}, 0
+    for index, tool in enumerate(auto_module.OWN_TOOLS):
+        parameters = tool.get("parameters") if isinstance(tool, dict) else None
+        if not isinstance(parameters, dict) or tool.get("name") == "plan" or id(tool) in shared or FIELD in parameters.get("properties", {}):
+            continue
+        fresh = copy.deepcopy(tool)
+        fresh["parameters"].setdefault("properties", {})[FIELD] = {"type": "integer", "description": "Номер шага плана, над которым работаешь сейчас (с 1); 0 — плана ещё нет."}
+        fresh["parameters"]["required"] = list(fresh["parameters"].get("required", [])) + [FIELD]
+        auto_module.OWN_TOOLS[index] = fresh
+        changed += 1
+    return changed
+
+
+def install(core=None, app=None, auto=None, studio=None):
+    locked = lambda: False
+    try:
+        import jarvis_guard
+        locked = jarvis_guard.locked
+    except Exception:
+        pass
+    flow = Flow(core, app, studio, locked=locked)
+    if app is not None:
+        flow.card = Card(flow, app)
+        app.jarvis_flow = flow
+
+        def loop():
+            while not app.stop_event.is_set():
+                try:
+                    flow.tick()
+                except Exception as error:
+                    print("Flow:", type(error).__name__)
+                time.sleep(.5)
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    if studio is not None and not getattr(studio.announce, "jarvis_flow", False):
+        announce = studio.announce
+
+        def announce_flow(text):
+            try:
+                flow.studio_said(text)
+            except Exception as error:
+                print("Flow:", type(error).__name__)
+            return announce(text)
+
+        announce_flow.jarvis_flow = True
+        studio.announce = announce_flow
+
+        def stage(name, before, after=None):
+            inner = getattr(studio, name, None)
+            if inner is None:
+                return
+
+            def staged(*args, **kwargs):
+                try:
+                    flow.studio_stage(before)
+                except Exception as error:
+                    print("Flow:", type(error).__name__)
+                result = inner(*args, **kwargs)
+                if after is not None:
+                    try:
+                        flow.studio_stage(after)
+                    except Exception as error:
+                        print("Flow:", type(error).__name__)
+                return result
+
+            staged.jarvis_flow = True
+            setattr(studio, name, staged)
+
+        stage("ensure", 0)
+        stage("english", 1)
+        stage("graph", 2, 3)
+
+    try:
+        import jarvis_auto
+        import jarvis_agent
+
+        if not getattr(jarvis_auto.Autopilot.tool, "jarvis_flow", False):
+            track_schemas(jarvis_auto, jarvis_agent.TOOLS)
+            if "Ход работы." not in jarvis_auto.RULES:
+                jarvis_auto.RULES += RULE
+            tool, run = jarvis_auto.Autopilot.tool, jarvis_auto.Autopilot.run
+
+            def tool_with_flow(self, name, args):
+                step = args.pop(FIELD, None) if isinstance(args, dict) else None  # число для карточки; инструмент его не видит
+                try:
+                    flow.mission_before(self, name, step)
+                except Exception as error:
+                    print("Flow:", type(error).__name__)
+                result = tool(self, name, args)
+                try:
+                    flow.mission_after(name, args, result[0] if isinstance(result, tuple) else result)
+                except Exception as error:
+                    print("Flow:", type(error).__name__)
+                return result
+
+            def run_with_flow(self, task):
+                try:
+                    flow.mission_start(task)
+                except Exception as error:
+                    print("Flow:", type(error).__name__)
+                try:
+                    return run(self, task)
+                finally:
+                    try:
+                        flow.mission_end(self)
+                    except Exception as error:
+                        print("Flow:", type(error).__name__)
+
+            for new, old in ((tool_with_flow, tool), (run_with_flow, run)):
+                new.__dict__.update(getattr(old, "__dict__", {}))
+                new.jarvis_flow = True
+            jarvis_auto.Autopilot.tool, jarvis_auto.Autopilot.run = tool_with_flow, run_with_flow
+
+        if not getattr(jarvis_agent.Assistant.ask, "jarvis_flow", False):
+            ask, dispatch = jarvis_agent.Assistant.ask, jarvis_agent.Assistant._raw_dispatch
+
+            def ask_flow(self, question):
+                mode = "fast"
+                try:
+                    import jarvis_expert
+                    if not getattr(getattr(self, "extended", None), "pending", None):
+                        mode = jarvis_expert.choose(str(question))[0]
+                        digest = sys.modules.get("jarvis_digest")
+                        if digest is not None and digest.topic(str(question)):
+                            mode = "deep"  # сводка из источников всегда долгая
+                except Exception:
+                    pass
+                if mode == "fast":
+                    return ask(self, question)
+                board = flow.answer_start(mode)
+                try:
+                    return ask(self, question)
+                finally:
+                    flow.answer_end(board)
+
+            def dispatch_flow(self, name, args):
+                try:
+                    flow.answer_tool(name)
+                except Exception as error:
+                    print("Flow:", type(error).__name__)
+                return dispatch(self, name, args)
+
+            for new, old in ((ask_flow, ask), (dispatch_flow, dispatch)):
+                new.__dict__.update(getattr(old, "__dict__", {}))
+                new.jarvis_flow = True
+            jarvis_agent.Assistant.ask, jarvis_agent.Assistant._raw_dispatch = ask_flow, dispatch_flow
+    except Exception as error:
+        print("Flow: поручения —", error)
+
+    if auto is not None and not getattr(auto.handle, "jarvis_flow", False):
+        original = auto.handle
+
+        def handle_flow(text, files=()):
+            try:
+                reply = flow.handle(text, files)
+            except Exception as error:
+                print("Flow:", type(error).__name__)
+                reply = None
+            return reply if reply is not None else original(text, files)
+
+        handle_flow.__dict__.update(getattr(original, "__dict__", {}))
+        handle_flow.jarvis_flow = True
+        auto.handle = handle_flow
+    return flow
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) > 2 and sys.argv[1] == "say":
+        phrase = " ".join(sys.argv[2:])
+        kinds = [name for name, pattern in (("ход работы", ASK), ("голос выключить", VOICE_OFF), ("голос включить", VOICE_ON),
+                                             ("карточку скрыть", CARD_OFF), ("карточку показывать", CARD_ON)) if pattern.match(phrase)]
+        print(kinds[0] if kinds else "не моя команда — пойдёт прежним путём")
+    else:
+        print(__doc__)

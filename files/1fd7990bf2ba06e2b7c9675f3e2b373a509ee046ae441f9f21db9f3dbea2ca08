@@ -1,0 +1,957 @@
+"""Разрешения: карточка с кнопками вместо «подтверждаю 188C67», уровни риска и согласие обычными словами.
+
+Разбор 26.12.2026. Раньше у JARVIS было три разных способа спросить разрешение:
+  1) файлы и нажатия в окнах («мозг», jarvis_extended.py) — владелец должен был напечатать «подтверждаю 188C67»; любое другое
+     сообщение стирало ожидающее действие, и просьбу приходилось начинать заново (отсюда новые коды по кругу);
+  2) действия с компьютером (jarvis_system.py) — «да» первым сообщением в течение двух минут;
+  3) вопрос поручения (jarvis_auto.py) — ответ текстом в окне.
+Этот модуль ничего из этого не ломает и не ослабляет: внутренние коды, сверка отпечатка файла, резервные копии и запретные
+папки остаются как были. Меняется только то, как владелец отвечает.
+
+Что добавляет (прежние файлы не меняются, всё — в памяти):
+— карточка «ТРЕБУЕТСЯ РАЗРЕШЕНИЕ» прямо в ленте окна: действие, файл, откуда, куда, что будет с прежними файлами, и кнопки
+  «Разрешить один раз», «Разрешить для этой задачи», «Отклонить». Нажатие продолжает именно ожидающее действие — новая
+  задача и новый код не создаются; двойное нажатие второй раз ничего не делает; карточка действует десять минут;
+— уровни риска. Зелёный (копия названного владельцем обычного файла в его обычную папку без замены, новый текстовый
+  черновик) выполняется сразу и проверяется. Жёлтый (перенос, замена, запись в существующий файл, нажатия в окнах,
+  закрытие программ) — карточка. Красный (выключение и перезагрузка, очистка корзины, нажатия со словами «отправить»,
+  «купить», «удалить», «войти», «оплатить») — карточка без «для этой задачи» и только кнопкой или словом «подтверждаю»;
+— согласие словами: «да», «даю добро», «разрешаю», «продолжай», «ок» относятся к ожидающему действию, а не создают новую
+  задачу; «нет», «отмена», «отклоняю» — отказ. Если ждут несколько действий — JARVIS перечисляет их и просит выбрать;
+— другое сообщение не отменяет ожидающее действие: можно заняться второй задачей и вернуться к карточке;
+— ответ после действия человеческим языком: «Готово, сэр. Изображение скопировано на рабочий стол» — с проверкой, что файл
+  на месте и совпадает с исходным.
+
+Команды владельца: «Разрешения» — состояние; «Разрешения строго» — спрашивать всё, даже зелёное; «Разрешения обычные»;
+«Карточки выключи» / «включи». Выбор: Documents\\JARVIS\\разрешения.json.
+
+Безопасность (не ослаблять): постоянного разрешения нет — «для этой задачи» действует десять минут, только на такое же
+действие в ту же папку (или то же окно) и никогда на красное. Каждое разрешение привязано к одному действию с его файлом,
+назначением и отпечатком: изменились параметры — новая карточка. Зелёное выполняется сразу только в обычном разговоре и
+только если в этом же ответе «мозг» не читал чужой текст (сайт, документ, окно); в поручениях всё по-прежнему. Запретные
+папки, системные каталоги, файлы паролей и ключей закрыты прежними проверками (jarvis_extended.local_path, FORBIDDEN).
+Программы и сценарии (exe, bat, cmd, ps1, vbs, lnk, reg, msi) сразу не копируются никогда. Под замком карточек нет и
+ничего не выполняется. UAC и защита Windows не затрагиваются.
+
+Проверка без окна: `py -3 jarvis_permit.py` — состояние. Подключается из jarvis_attach.install() перед охраной.
+Отключить: переименовать этот файл — вернутся прежние «подтверждаю КОД».
+"""
+import difflib
+import hashlib
+import json
+import re
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+HOME = Path.home()
+STORE = HOME / "Documents" / "JARVIS" / "разрешения.json"
+TTL, CLICK_FOR, GRANT_FOR = 600, 8, 600     # секунд: живёт карточка; свежесть нажатия; «для этой задачи»
+BG, EDGE, HEAD, NOW, DONE, WAIT, RED = "#10151c", "#b8782c", "#ffc170", "#ffe2b0", "#9a7a4c", "#6f6a60", "#e0563c"
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+READS_TEXT = {"read_document", "search_content", "desktop_inspect"}
+PROGRAMS = {".exe", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".lnk", ".reg", ".msi", ".scr", ".dll", ".sys", ".com", ".hta", ".jar", ".pif"}
+PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".jfif", ".heic", ".tif", ".tiff", ".svg", ".ico"}
+VIDEOS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".wmv", ".m4v"}
+SOUNDS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac"}
+PAPERS = {".doc", ".docx", ".pdf", ".txt", ".md", ".rtf", ".odt", ".xls", ".xlsx", ".csv", ".ppt", ".pptx"}
+PACKS = {".zip", ".rar", ".7z", ".tar", ".gz"}
+DRAFTS = {".txt", ".md", ".csv", ".json", ".rtf", ".log"}
+DANGER = re.compile(r"отправ|send|submit|опублик|publish|post\b|купи|buy|оплат|pay|заказ|order|удал|delete|remove|войти|вход|sign.?in|log.?in|парол|password|"
+                    r"перев[ео]д|transfer|установ|install|format|формат", re.I)
+RED_SYSTEM = {"shutdown", "restart", "logoff", "recycle_bin_empty", "program_kill"}
+FILLERS = {"сэр", "джарвис", "пожалуйста", "конечно", "это", "действие", "и", "ну", "уже", "я", "тебе", "вам", "его", "ее", "копирование", "перенос", "файл", "да",
+           "ладно", "так", "всё", "все", "же", "на", "то"}
+YES_WORDS = {"да", "ага", "угу", "давай", "делай", "можно", "разрешаю", "разрешить", "разреши", "ок", "окей", "ok", "yes", "подтверждаю", "хорошо", "добро", "даю",
+             "согласен", "согласна", "валяй", "действуй", "выполняй", "продолжай", "продолжи", "сделай", "как", "сказал", "сказала", "один", "раз"}
+NO_WORDS = {"нет", "не", "надо", "нужно", "отмена", "отмени", "отменить", "отклоняю", "отклонить", "отклони", "стоп", "отказ", "запрещаю", "делай", "разрешаю", "отбой"}
+CORE_YES = {"да", "ага", "угу", "давай", "делай", "можно", "разрешаю", "разрешить", "разреши", "ок", "окей", "ok", "yes", "подтверждаю", "хорошо", "добро",
+            "согласен", "согласна", "валяй", "действуй", "выполняй", "продолжай", "продолжи"}
+REFUSALS = {"нет", "отмена", "отмени", "отменить", "отклоняю", "отклонить", "отклони", "стоп", "отказ", "запрещаю", "отбой"}
+WIDE = re.compile(r"для этой задачи|на всю задачу|до конца задачи|дальше сам|для всей задачи")
+EXPLICIT = re.compile(r"^(?:да\W+)?(?:разрешаю|подтверждаю)\b")
+ORDINALS = (("перв", 1), ("втор", 2), ("трет", 3), ("четв", 4), ("1", 1), ("2", 2), ("3", 3), ("4", 4))
+STATE_WORDS = {"разрешения", "разрешения состояние", "помощь по разрешениям", "ожидающие действия", "что ждет разрешения"}
+STRICT_ON = re.compile(r"^разрешения\s+(?:строго|строгие|строгий режим)$")
+STRICT_OFF = re.compile(r"^разрешения\s+(?:обычные|обычный режим|как обычно)$")
+CARDS_OFF = re.compile(r"^(?:карточки\s+(?:выключи|отключи|убери)\w*|(?:выключи|отключи|убери)\s+карточки)$")
+CARDS_ON = re.compile(r"^(?:карточки\s+(?:включи|верни)\w*|(?:включи|верни)\s+карточки)$")
+OLD_ANSWER = "Для выполнения напиши"
+RULE = ("\n\nРазрешения и результат. Если инструмент вернул confirmation_required или waiting — владелец уже видит карточку с кнопками: не проси вводить коды и "
+        "не повторяй вызов. Результат с auto: true уже выполнен и проверен. Говори «готово» только когда инструмент подтвердил результат (verified, status); "
+        "иначе честно: выполнено частично, нужно действие владельца, не удалось или не удалось проверить. Если способ не сработал — выясни причину и попробуй "
+        "другой безопасный способ один раз; одинаковый вызов не повторяй. «Да», «продолжай», «её», «туда» относятся к прошлой просьбе.")
+
+LOCK = threading.RLock()
+TURN = threading.local()
+OPS = {}                      # id → Op, в порядке появления
+CLICK = {"id": "", "key": "", "time": 0.0}
+GRANTS = []                   # «для этой задачи»: {operation, scope, until}
+STATS = {"asked": 0, "allowed": 0, "denied": 0, "expired": 0, "auto": 0, "granted": 0, "repeats": 0}
+HOOKS = []                    # слушатели: функция(событие, действие) — для центра задач
+CARD = None
+APP = None
+PASS = object()               # ответ «передай слова владельца дальше» (поручение ждёт ответа)
+
+
+# ---- выбор владельца ------------------------------------------------------------------------------------------
+
+def load():
+    try:
+        data = json.loads(STORE.read_text("utf-8"))
+        data = data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        data = {}
+    return {"on": bool(data.get("on", True)), "green": bool(data.get("green", True)), "cards": bool(data.get("cards", True))}
+
+
+def save(**values):
+    state = load()
+    state.update(values)
+    STORE.parent.mkdir(parents=True, exist_ok=True)
+    STORE.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+    return state
+
+
+def plain(text):
+    return re.sub(r"\s+", " ", NAME.sub("", str(text or "").strip()).strip(" \t.!?…"))
+
+
+def low(text):
+    return plain(text).casefold().replace("ё", "е")
+
+
+def locked():
+    try:
+        import jarvis_guard
+
+        return bool(jarvis_guard.locked())
+    except Exception:
+        return True
+
+
+def emit(event, op):
+    for hook in list(HOOKS):
+        try:
+            hook(event, op)
+        except Exception as error:
+            print("Permit/hook:", type(error).__name__)
+
+
+# ---- слова для людей ------------------------------------------------------------------------------------------
+
+def noun(path):
+    """Чем назвать файл: («Изображение», «о») — слово и окончание для «скопирован…»."""
+    suffix = Path(str(path)).suffix.casefold()
+    if suffix in PICTURES:
+        return "Изображение", "о"
+    if suffix in VIDEOS:
+        return "Видео", "о"
+    if suffix in PAPERS:
+        return "Документ", ""
+    if suffix in PACKS:
+        return "Архив", ""
+    if suffix in SOUNDS:
+        return "Запись", "а"
+    return "Файл", ""
+
+
+def known():
+    return [(HOME / "Desktop", "на рабочий стол", "Рабочий стол"), (HOME / "Downloads", "в загрузки", "Загрузки"), (HOME / "Documents", "в документы", "Документы"),
+            (HOME / "Pictures", "в изображения", "Изображения"), (HOME / "Videos", "в видео", "Видео"), (HOME / "Music", "в музыку", "Музыка")]
+
+
+def same(a, b):
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return False
+
+
+def where(folder):
+    """«на рабочий стол», «в загрузки», «в папку «Имя»»."""
+    for root, phrase, _ in known():
+        if same(folder, root):
+            return phrase
+    return f"в папку «{Path(str(folder)).name or folder}»"
+
+
+def place(folder):
+    """Короткое название папки для карточки: «Загрузки», «Рабочий стол», «Документы › Отчёты»."""
+    folder = Path(str(folder))
+    for root, _, title in known():
+        if same(folder, root):
+            return title
+        try:
+            rest = folder.resolve().relative_to(root.resolve())
+            return title + " › " + " › ".join(rest.parts[-2:])
+        except (ValueError, OSError):
+            continue
+    return folder.name or str(folder)
+
+
+def brief(text, most=90):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= most else text[:most - 1] + "…"
+
+
+# ---- уровни риска ---------------------------------------------------------------------------------------------
+
+def closed(path):
+    try:
+        import jarvis_auto
+
+        return jarvis_auto.inside(path, jarvis_auto.FORBIDDEN)
+    except Exception:
+        return True
+
+
+def usual(folder):
+    """Обычная папка владельца: рабочий стол, загрузки, документы, изображения, видео, музыка и рабочая зона JARVIS (с подпапками)."""
+    roots = [root for root, _, _ in known()]
+    try:
+        import jarvis_auto
+
+        roots += list(jarvis_auto.ZONE)
+        return jarvis_auto.inside(folder, roots) and not closed(folder)
+    except Exception:
+        return False
+
+
+def risk(operation, args):
+    """green — сразу; yellow — карточка; red — карточка без «для этой задачи» и без согласия одним «да»."""
+    args = args or {}
+    if operation == "desktop":
+        return "red" if DANGER.search(f"{args.get('name', '')} {args.get('text', '')}") else "yellow"
+    if operation == "system":
+        return "red" if args.get("action") in RED_SYSTEM else "yellow"
+    path, destination = Path(str(args.get("path", ""))), args.get("destination") or ""
+    if closed(path) or (destination and closed(destination)):
+        return "red"
+    if operation == "copy":
+        ordinary = path.suffix.casefold() not in PROGRAMS and Path(destination).suffix.casefold() not in PROGRAMS
+        return "green" if destination and ordinary and usual(Path(destination).parent) else "yellow"
+    if operation == "write":
+        return "green" if args.get("before") is None and path.suffix.casefold() in DRAFTS and usual(path.parent) else "yellow"
+    return "yellow"            # перенос, уборка файла (копия сохраняется), всё остальное
+
+
+def tainted():
+    """В этом ответе «мозг» уже читал чужой текст (сайт, документ, окно)?"""
+    if getattr(TURN, "tainted", False):
+        return True
+    try:
+        import jarvis_savvy
+
+        return bool(getattr(jarvis_savvy.TURN, "tainted", False))
+    except Exception:
+        return False
+
+
+def scope(operation, args):
+    if operation == "desktop":
+        return "окно:" + str(args.get("title", ""))
+    target = args.get("destination") or args.get("path") or ""
+    return "папка:" + str(Path(str(target)).parent).casefold()
+
+
+def granted(operation, args, level):
+    """Есть ли действующее «разрешить для этой задачи» на такое же действие в ту же папку (то же окно)."""
+    if level == "red":
+        return False
+    now, mark = time.time(), scope(operation, args)
+    with LOCK:
+        GRANTS[:] = [grant for grant in GRANTS if grant["until"] > now]
+        return any(grant["operation"] == operation and grant["scope"] == mark for grant in GRANTS)
+
+
+def grant(operation, args):
+    with LOCK:
+        GRANTS.append({"operation": operation, "scope": scope(operation, args), "until": time.time() + GRANT_FOR})
+
+
+# ---- ожидающие действия ---------------------------------------------------------------------------------------
+
+class Op:
+    """Одно ожидающее действие: что показать на карточке и что выполнить после ответа владельца."""
+
+    def __init__(self, kind, level, title, rows=(), note="", run=None, buttons=None, phrases=None, key="", ttl=TTL, voice="", wide=True, aliases=None):
+        self.id, self.kind, self.risk, self.title, self.rows, self.note = uuid.uuid4().hex[:12], kind, level, title, list(rows), note
+        self.run, self.key, self.voice, self.state = run, key or title, voice or f"Сэр, необходимо ваше разрешение: {title[0].lower() + title[1:]}.", "waiting"
+        self.created = time.time()
+        self.expires = self.created + ttl
+        if buttons is None:
+            buttons = [("once", "Разрешить один раз")] + ([("task", "Разрешить для этой задачи")] if wide and level != "red" else []) + [("deny", "Отклонить")]
+        self.buttons = list(buttons)
+        self.phrases = {"once": "Разрешаю", "task": "Разрешаю для этой задачи", "deny": "Отклоняю"}
+        self.phrases.update({key: label for key, label in self.buttons if key not in self.phrases})
+        self.phrases.update(phrases or {})
+        self.aliases = aliases or {}
+        self.task = None
+
+    def match(self, text):
+        """Слова владельца → ключ кнопки этой карточки или None."""
+        for key, label in self.buttons:
+            if text == low(label) or text == low(self.phrases.get(key, "")) or text in self.aliases.get(key, ()):
+                return key
+        answer = consent(text)
+        keys = [key for key, _ in self.buttons]
+        if answer == "task" and "task" not in keys:
+            answer = "once"
+        if answer == "once" and "once" not in keys:      # карточка выбора («обе копии / заменить / отменить»): простое «да» ничего не выбирает
+            return None
+        return answer if answer in keys else None
+
+
+def waiting():
+    """Действия, которые ждут ответа; просроченные убираются."""
+    now, gone = time.time(), []
+    with LOCK:
+        for op in list(OPS.values()):
+            if op.state == "waiting" and op.expires <= now:
+                op.state = "expired"
+                OPS.pop(op.id, None)
+                STATS["expired"] += 1
+                gone.append(op)
+        found = [op for op in OPS.values() if op.state == "waiting"]
+    for op in gone:
+        emit("expired", op)
+    if gone:
+        paint()
+    return found
+
+
+def add(op):
+    with LOCK:
+        for other in list(OPS.values()):
+            if other.state == "waiting" and other.key == op.key and other.kind == op.kind:   # та же просьба ещё раз — одна карточка, а не две
+                other.state = "replaced"
+                OPS.pop(other.id, None)
+                STATS["repeats"] += 1
+                emit("replaced", other)
+        OPS[op.id] = op
+        STATS["asked"] += 1
+    emit("asked", op)
+    paint()
+    return op
+
+
+def take(op):
+    """Забрать действие в работу. Второй раз (двойное нажатие) — False."""
+    with LOCK:
+        if op.state != "waiting":
+            return False
+        op.state = "running"
+        return True
+
+
+def close(op, state):
+    with LOCK:
+        op.state = state
+        OPS.pop(op.id, None)
+        if state in ("allowed", "denied"):
+            STATS[state] += 1
+    emit(state, op)
+    paint()
+
+
+def paint():
+    if CARD is not None:
+        CARD.request()
+
+
+# ---- согласие словами -----------------------------------------------------------------------------------------
+
+def words(text):
+    return re.findall(r"[a-zа-я0-9]+", str(text or "").casefold().replace("ё", "е"))
+
+
+def mend(word):
+    """Опечатка в главном слове согласия: «разрешяю», «подтверждаю» → правильное слово."""
+    if len(word) < 6:
+        return word
+    near = difflib.get_close_matches(word, ["разрешаю", "подтверждаю", "отклоняю", "отменить", "продолжай", "запрещаю"], 1, .8)
+    return near[0] if near else word
+
+
+def consent(text):
+    """«once», «task», «deny» или None. Согласием считается только короткая реплика целиком из слов согласия."""
+    tokens = [mend(word) for word in words(text)]
+    if not tokens or len(tokens) > 9:
+        return None
+    wide = bool(WIDE.search(" ".join(tokens)))
+    if wide:
+        tokens = [word for word in tokens if word not in {"для", "этой", "задачи", "всю", "всей", "до", "конца", "дальше", "сам"}]
+        if not tokens:
+            return "task"
+    if tokens[0] in REFUSALS or tokens[:2] in (["не", "надо"], ["не", "нужно"], ["не", "делай"], ["не", "разрешаю"]):
+        return "deny" if all(word in NO_WORDS or word in FILLERS for word in tokens) else None
+    if not all(word in YES_WORDS or word in FILLERS for word in tokens):
+        return None
+    agreed = any(word in CORE_YES for word in tokens) or ("сделай" in tokens and ("сказал" in tokens or "сказала" in tokens))
+    return ("task" if wide else "once") if agreed else None
+
+
+def ordinal(text):
+    for stem, number in ORDINALS:
+        if any(word.startswith(stem) if not stem.isdigit() else word == stem for word in words(text)):
+            return number
+    return 0
+
+
+def take_click():
+    with LOCK:
+        fresh = CLICK["id"] and time.time() - CLICK["time"] <= CLICK_FOR
+        click = dict(CLICK) if fresh else None
+        CLICK.update(id="", key="", time=0.0)
+    return click
+
+
+def status():
+    state, ops = load(), waiting()
+    lines = ["Разрешения " + ("включены" if state["on"] else "выключены") + ": " +
+             ("безопасное делаю сразу, остальное — по карточке." if state["green"] else "строгий режим — спрашиваю каждое действие.") +
+             (" Карточки с кнопками включены." if state["cards"] else " Карточки выключены — отвечайте словами.")]
+    if ops:
+        lines.append("Ждут вашего ответа: " + "; ".join(f"{index}) {op.title}" for index, op in enumerate(ops, 1)) + ".")
+    else:
+        lines.append("Сейчас ничего не ждёт разрешения.")
+    lines.append(f"С запуска: запросов {STATS['asked']}, разрешено {STATS['allowed']}, отклонено {STATS['denied']}, выполнено сразу {STATS['auto'] + STATS['granted']}, "
+                 f"истекло {STATS['expired']}, повторных запросов {STATS['repeats']}.")
+    lines.append("«Разрешения строго» / «Разрешения обычные». «Карточки выключи» / «включи». Ответить можно кнопкой или словами: «разрешаю», «да», «отмена».")
+    return "\n".join(lines)
+
+
+def handle(text, files=()):
+    """Команды и ответы на карточку. Возвращает ответ, PASS (передать слова дальше — их ждёт поручение) или None."""
+    if files or not isinstance(text, str):
+        return None
+    said = low(text)
+    if not said:
+        return None
+    if said in STATE_WORDS:
+        return status()
+    if STRICT_ON.match(said):
+        save(green=False)
+        return "Принято, сэр: строгий режим — спрашиваю разрешение на каждое действие с файлами. Вернуть: «Разрешения обычные»."
+    if STRICT_OFF.match(said):
+        save(green=True)
+        return "Принято, сэр: безопасное делаю сразу и проверяю, на остальное показываю карточку."
+    if CARDS_OFF.match(said):
+        save(cards=False)
+        paint()
+        return "Выключил, сэр: карточек не будет — отвечайте словами «разрешаю» или «отмена». Вернуть: «Карточки включи»."
+    if CARDS_ON.match(said):
+        save(cards=True)
+        paint()
+        return "Включил, сэр: разрешение снова спрашиваю карточкой с кнопками."
+    if not load()["on"]:
+        return None
+    click, ops = take_click(), waiting()
+    if click:
+        op = OPS.get(click["id"])
+        if op is None or op.state != "waiting":
+            return "Сэр, это разрешение уже использовано или его срок вышел. Повторите просьбу, если она ещё нужна."
+        key = click["key"]
+    else:
+        if not ops:
+            return "Сэр, сейчас ничего не ждёт разрешения." if said in {"разрешаю", "отклоняю", "разрешаю для этой задачи"} else None
+        answers = [(op, op.match(said)) for op in ops]
+        if not any(key for _, key in answers):
+            number = ordinal(said)
+            if not (number and 1 <= number <= len(ops) and len(ops) > 1):
+                if consent(said) in ("once", "task"):   # «да» на карточке выбора: нужно назвать вариант
+                    return "Сэр, выберите вариант на карточке: " + ", ".join(f"«{label}»" for _, label in ops[0].buttons) + "."
+                return None                      # владелец занялся другим — ожидающее действие остаётся на карточке
+            rest = " ".join(word for word in words(said) if not any(word.startswith(stem) for stem, _ in ORDINALS))
+            op, key = ops[number - 1], ops[number - 1].match(rest) or "once"
+        elif len(ops) > 1:
+            number = ordinal(said)
+            if not (1 <= number <= len(ops)):
+                return ("Сэр, разрешения ждут несколько действий: " + "; ".join(f"{index}) {item.title}" for index, item in enumerate(ops, 1)) +
+                        ". Нажмите кнопку на нужной карточке или скажите «разрешаю первое».")
+            op, key = ops[number - 1], answers[number - 1][1] or "once"
+        else:
+            op, key = answers[0]
+        if op.risk == "red" and op.kind != "system" and key != "deny" and not EXPLICIT.match(said):   # действия с компьютером, как и раньше, ждут «да»
+            return "Сэр, это действие повышенного риска. Нажмите «Разрешить один раз» на карточке или скажите «подтверждаю»."
+    if op.kind == "mission":                     # ответа ждёт поручение: передать ему слова владельца
+        close(op, "allowed" if key != "deny" else "denied")
+        TURN.phrase = op.phrases.get(key, "Да")
+        return PASS
+    if not take(op):
+        return "Сэр, это действие уже выполняется."
+    try:
+        reply = op.run(key) if op.run else "Сэр, выполнить это действие нечем."
+    except Exception as error:
+        reply = f"Не удалось, сэр: {type(error).__name__}. Ничего не изменено."
+    close(op, "denied" if key == "deny" else "allowed")
+    return reply
+
+
+# ---- действия «мозга»: файлы и окна ---------------------------------------------------------------------------
+
+def digest(path, most=1_500_000_000):
+    """sha256 файла; для очень больших — размер и начало (быстро, а совпадение всё равно сверяется по размеру)."""
+    path = Path(path)
+    size = path.stat().st_size
+    sha = hashlib.sha256()
+    with path.open("rb") as stream:
+        left = most
+        while left > 0:
+            block = stream.read(min(1 << 20, left))
+            if not block:
+                break
+            sha.update(block)
+            left -= len(block)
+    return f"{size}:{sha.hexdigest()}"
+
+
+def verify(operation, args, result):
+    """Проверка результата по факту: файл на месте, совпадает, исходник цел или убран. Возвращает результат со status."""
+    if not isinstance(result, dict):
+        return {"error": "Неизвестный ответ инструмента.", "status": "не удалось подтвердить результат"}
+    if result.get("error"):
+        return dict(result, status="не удалось выполнить")
+    try:
+        if operation in ("copy", "move"):
+            source, target = Path(args["path"]), Path(args["destination"])
+            done = target.is_file() and bool(result.get("verified"))
+            if operation == "copy":
+                done = done and source.is_file() and source.stat().st_size == target.stat().st_size
+                return dict(result, status="выполнено и проверено" if done else "не удалось подтвердить результат", verified=done)
+            if done and source.exists():
+                return dict(result, status="выполнено частично: копия на месте, исходный файл убрать не удалось", verified=False)
+            return dict(result, status="выполнено и проверено" if done else "не удалось подтвердить результат", verified=done)
+        if operation == "write":
+            done = Path(args["path"]).is_file() and bool(result.get("verified"))
+            return dict(result, status="выполнено и проверено" if done else "не удалось подтвердить результат", verified=done)
+        if operation == "trash":
+            done = not Path(args["path"]).exists() and Path(str(result.get("recoverable_copy", ""))).is_file()
+            return dict(result, status="выполнено и проверено" if done else "не удалось подтвердить результат", verified=done)
+        done = bool(result.get("verified"))
+        return dict(result, status="выполнено и проверено" if done else "выполнено, результат не подтверждён")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        return dict(result, status="не удалось подтвердить результат: " + type(error).__name__, verified=False)
+
+
+def execute(agent, pend):
+    """Выполняет именно то действие, которое было подготовлено (тот же внутренний код, те же параметры), и проверяет результат."""
+    import jarvis_agent
+
+    token, _, operation, args = pend
+    agent.extended.pending = (token, time.monotonic() + 30, operation, args)
+    try:
+        result = jarvis_agent.confirm_checked(agent, "подтверждаю " + token)
+    except Exception as error:
+        result = {"error": str(error)[:300]}
+    finally:
+        if getattr(agent.extended, "pending", None) and agent.extended.pending[0] == token:
+            agent.extended.pending = None
+    return verify(operation, args, result)
+
+
+def told(operation, args, result):
+    """Ответ владельцу после действия — без кодов, путей и служебных слов."""
+    try:                                          # «её», «его» в следующей просьбе — этот файл
+        if result.get("verified") and operation in ("copy", "move", "write"):
+            import jarvis_courier
+
+            jarvis_courier.note_file(args.get("destination") or args.get("path"))
+    except Exception:
+        pass
+    status_text = str(result.get("status", ""))
+    if result.get("error"):
+        return f"Не удалось, сэр: {brief(result['error'], 200)} Ничего не изменено."
+    if operation == "desktop":
+        return "Готово, сэр. Действие в окне выполнено." if result.get("verified") else "Сэр, действие в окне выполнено, но подтвердить результат не удалось — посмотрите на окно."
+    name = Path(str(args.get("path", ""))).name
+    word, ending = noun(name)
+    if not status_text.startswith("выполнено и проверено"):
+        return f"Сэр, {status_text or 'результат подтвердить не удалось'}: «{name}»."
+    if operation == "copy":
+        return f"Готово, сэр. {word} скопирован{ending} {where(Path(args['destination']).parent)}."
+    if operation == "move":
+        return f"Готово, сэр. {word} перенесен{ending} {where(Path(args['destination']).parent)}."
+    if operation == "write":
+        return f"Готово, сэр. Файл «{name}» записан" + ("." if args.get("before") is None else ", прежняя версия сохранена в резервной копии.")
+    if operation == "trash":
+        return f"Готово, сэр. Файл «{name}» убран, копия сохранена у меня."
+    return "Готово, сэр."
+
+
+def card_rows(operation, args):
+    """Строки карточки: (название действия, строки, примечание)."""
+    if operation == "desktop":
+        typing = args.get("action") == "set_text"
+        title = "Ввод текста в окне" if typing else f"Нажатие «{brief(args.get('name') or 'элемент без названия', 50)}»"
+        rows = [("Действие", title), ("Окно", brief(args.get("title", ""), 70))]
+        if typing:
+            rows += [("Поле", brief(args.get("name") or "без названия", 50)), ("Текст", brief(args.get("text", ""), 140))]
+        return title, rows, "Я нажму только этот элемент и проверю результат."
+    source = Path(str(args.get("path", "")))
+    names = {"copy": "Копирование", "move": "Перенос", "write": "Запись", "trash": "Уборка"}
+    kind = noun(source)[0].lower()
+    title = f"{names.get(operation, operation)} {'изображения' if kind == 'изображение' else 'файла'} «{brief(source.name, 60)}»"
+    rows = [("Действие", f"{names.get(operation, operation)} {'изображения' if kind == 'изображение' else 'файла'}"), ("Файл", source.name)]
+    if operation in ("copy", "move"):
+        rows += [("Источник", place(source.parent)), ("Назначение", place(Path(args["destination"]).parent))]
+        note = "Существующие файлы не изменятся." + (" Исходный файл исчезнет из прежней папки." if operation == "move" else "")
+    elif operation == "write":
+        rows += [("Папка", place(source.parent)), ("Объём", f"{len(args.get('content', ''))} знаков")]
+        note = "Это новый файл." if args.get("before") is None else "Прежняя версия сохранится в резервной копии."
+    else:
+        rows += [("Папка", place(source.parent))]
+        note = "Файл исчезнет из папки; копия сохранится у JARVIS, его можно вернуть."
+    return title, rows, note
+
+
+def brain_op(agent, pend, level):
+    token, _, operation, args = pend
+    title, rows, note = card_rows(operation, args)
+
+    def run(key):
+        if key == "deny":
+            if getattr(agent.extended, "pending", None) and agent.extended.pending[0] == token:
+                agent.extended.pending = None
+            reply = "Отменено, сэр. Ничего не изменено."
+        else:
+            if key == "task":
+                grant(operation, args)
+            reply = told(operation, args, execute(agent, pend))
+        try:
+            agent.turns.append([{"role": "user", "content": ("Разрешаю: " if key != "deny" else "Отклоняю: ") + title}, {"role": "assistant", "content": reply}])
+        except Exception:
+            pass
+        return reply
+
+    op = Op("brain", level, title, rows, note, run, key=f"{operation}|{args.get('path', '')}|{args.get('destination', '')}|{args.get('name', '')}",
+            voice=f"Сэр, необходимо ваше разрешение: {title[0].lower() + title[1:]}.")
+    op.token = token
+    return op
+
+
+def system_op(pending):
+    """Действие с компьютером, которое ждёт «да» (jarvis_system): та же карточка, тот же срок — две минуты."""
+    import jarvis_system
+
+    question = brief(pending.get("question", "Действие с компьютером"), 160)
+    level = risk("system", pending)
+
+    def run(key):
+        reply = jarvis_system.confirm("да" if key != "deny" else "нет")
+        return reply or "Сэр, время на подтверждение вышло. Повторите просьбу."
+
+    left = max(5, jarvis_system.CONFIRM_WINDOW - (time.monotonic() - pending.get("time", time.monotonic())))
+    return Op("system", level, question.rstrip("?"), [("Действие", question)], "Выполню сразу после разрешения.", run, key="system|" + str(pending.get("time")),
+              ttl=left, voice=question, wide=False)
+
+
+def mission_op(question):
+    """Вопрос поручения с ответом «да / нет»: кнопки отвечают за владельца теми же словами."""
+    text = " ".join(str(question).split())
+    if "«да»" not in text.casefold():
+        return None
+    level = "red" if DANGER.search(text) else "yellow"
+    shown = re.sub(r"\s*Ответьте\s+«да».*$", "", text, flags=re.I).strip()
+    shown = re.sub(r"^Сэр,\s*", "", shown)
+    return Op("mission", level, brief(shown[:1].upper() + shown[1:], 200).rstrip("?"), [("Поручение спрашивает", brief(shown, 260))], "Ответ уйдёт поручению, и оно продолжит работу.",
+              None, phrases={"once": "Да", "task": "Да, дальше сам", "deny": "Нет"}, key="mission|" + text[:80], voice=text, wide="дальше сам" in text.casefold())
+
+
+# ---- карточка в окне ------------------------------------------------------------------------------------------
+
+def send(app, text):
+    """Отправляет слова так же, как если бы владелец их напечатал: через поле ввода и прежнюю кнопку отправки."""
+    try:
+        entry = app.entry
+        draft = entry.get("1.0", "end-1c")
+        entry.delete("1.0", "end")
+        entry.insert("1.0", text)
+        app.submit_text()
+        left = entry.get("1.0", "end-1c")
+        if left.strip() == text:                 # окно занято, а очереди сообщений нет — положить напрямую
+            entry.delete("1.0", "end")
+            app.typed_commands.put(text)
+            app.listen_event.set()
+        if draft.strip() and not entry.get("1.0", "end-1c").strip():
+            entry.insert("1.0", draft)
+    except Exception as error:
+        print("Permit/send:", type(error).__name__, str(error)[:120])
+
+
+class Card:
+    """Карточка «ТРЕБУЕТСЯ РАЗРЕШЕНИЕ» поверх нижней части ленты. Рисуется только в потоке окна."""
+
+    def __init__(self, app):
+        self.app, self.frame, self.look, self.pending, self.buttons = app, None, None, False, {}
+
+    def request(self):
+        if not self.pending:
+            self.pending = True
+            try:
+                self.app.ui_queue.put(self.paint)
+            except Exception:
+                self.pending = False
+
+    def hide(self):
+        if self.frame is not None:
+            try:
+                self.frame.place_forget()
+            except Exception:
+                pass
+        self.look = None
+
+    def paint(self):
+        import tkinter as tk
+
+        self.pending = False
+        try:
+            ops = [op for op in waiting() if op.buttons]
+            if not ops or locked() or not load()["cards"]:
+                return self.hide()
+            op, history = ops[0], self.app.history
+            history.update_idletasks()             # ширина ленты — настоящая, а не до раскладки окна
+            wide = max(300, history.winfo_width() - 60)
+            look = (op.id, len(ops), wide // 40)
+            if self.frame is None or not self.frame.winfo_exists():
+                self.frame, self.look = tk.Frame(history, bg=BG, highlightthickness=1), None
+            if look != self.look:
+                self.look, self.buttons = look, {}
+                edge = RED if op.risk == "red" else EDGE
+                self.frame.configure(highlightbackground=edge, highlightcolor=edge)
+                for child in self.frame.winfo_children():
+                    child.destroy()
+                tk.Label(self.frame, text="ТРЕБУЕТСЯ РАЗРЕШЕНИЕ" + (" · ПОВЫШЕННЫЙ РИСК" if op.risk == "red" else ""), bg=BG, fg=RED if op.risk == "red" else HEAD,
+                         font=("Segoe UI", 10, "bold")).pack(pady=(8, 4))
+                tk.Frame(self.frame, bg=edge, height=1).pack(fill="x", padx=12)
+                body = tk.Frame(self.frame, bg=BG)
+                body.pack(fill="x", padx=14, pady=(6, 2))
+                body.columnconfigure(1, weight=1)
+                for row, (label, value) in enumerate(op.rows):
+                    tk.Label(body, text=label, bg=BG, fg=DONE, font=("Segoe UI", 9), anchor="nw").grid(row=row, column=0, sticky="nw", padx=(0, 12), pady=1)
+                    tk.Label(body, text=value, bg=BG, fg=NOW, font=("Segoe UI", 10, "bold"), anchor="w", justify="left", wraplength=wide - 130).grid(row=row, column=1, sticky="w", pady=1)
+                if op.note:
+                    tk.Label(self.frame, text=op.note, bg=BG, fg=WAIT, font=("Segoe UI", 9, "italic"), anchor="w", justify="left", wraplength=wide - 20).pack(fill="x", padx=14, pady=(2, 4))
+                bar = tk.Frame(self.frame, bg=BG)
+                bar.pack(fill="x", padx=12, pady=(4, 6))
+                for index, (key, label) in enumerate(op.buttons):
+                    main, deny = index == 0, key == "deny"
+                    colours = (edge, "#10151c") if main else (BG, WAIT if deny else HEAD)
+                    button = tk.Label(bar, text=label, bg=colours[0], fg=colours[1], font=("Segoe UI", 10, "bold"), padx=12, pady=5, cursor="hand2",
+                                      highlightthickness=1, highlightbackground=WAIT if deny else edge)
+                    button.pack(side="left", padx=(0, 8))
+                    button.bind("<Button-1>", lambda event, item=op, choice=key: self.press(item, choice))
+                    button.bind("<Enter>", lambda event, widget=button, primary=main: widget.configure(bg="#d99a45" if primary else "#1b2330"))
+                    button.bind("<Leave>", lambda event, widget=button, colour=colours[0]: widget.configure(bg=colour))
+                    self.buttons[key] = button
+                tail = time.strftime("действует до %H:%M", time.localtime(op.expires)) + (f" · ждёт ещё действий: {len(ops) - 1}" if len(ops) > 1 else "")
+                tk.Label(self.frame, text=tail, bg=BG, fg=WAIT, font=("Segoe UI", 8)).pack(anchor="e", padx=12, pady=(0, 6))
+                for widget in [self.frame, body, bar]:
+                    widget.bind("<MouseWheel>", lambda event: history.yview_scroll(int(-event.delta / 120) * 3, "units"))
+            if not self.frame.winfo_ismapped():
+                self.frame.place(relx=0, rely=1.0, anchor="sw", x=4, y=-4, relwidth=1.0, width=-8)
+            self.frame.lift()
+        except Exception as error:
+            print("Permit: карточка —", type(error).__name__, str(error)[:120])
+
+    def press(self, op, key):
+        """Нажатие кнопки: запомнить, какое действие и какой ответ, спрятать карточку сразу и отправить слова владельца."""
+        with LOCK:
+            if op.state != "waiting" or (CLICK["id"] == op.id and time.time() - CLICK["time"] <= CLICK_FOR):
+                return                           # двойное нажатие
+            CLICK.update(id=op.id, key=key, time=time.time())
+        self.hide()
+        try:
+            self.app.set_mode("thinking", "ВЫПОЛНЯЮ" if key != "deny" else "ОТМЕНЯЮ")
+        except Exception:
+            pass
+        send(self.app, op.phrases.get(key, "Разрешаю"))
+
+
+# ---- подключение ----------------------------------------------------------------------------------------------
+
+def install(core=None, app=None, auto=None):
+    """Подключает разрешения. Прежние файлы не меняются — дополнения только в памяти."""
+    global CARD, APP
+    import jarvis_agent
+
+    APP = app
+    if app is not None and CARD is None:
+        CARD = Card(app)
+
+        def loop():                               # срок карточек и перерисовка
+            while not app.stop_event.is_set():
+                try:
+                    if OPS:
+                        waiting()
+                        paint()
+                except Exception as error:
+                    print("Permit:", type(error).__name__)
+                time.sleep(1)
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    if auto is not None and not getattr(auto.handle, "jarvis_permit", False):
+        original = auto.handle
+
+        def handle_permit(text, files=()):
+            try:
+                reply = None if locked() else handle(text, files)   # под замком — ничего, даже если вход вызван в обход охраны
+            except Exception as error:
+                print("Permit:", type(error).__name__, str(error)[:200])
+                reply = None
+            if reply is PASS:
+                return original(getattr(TURN, "phrase", "Да"), files)
+            return reply if reply is not None else original(text, files)
+
+        handle_permit.__dict__.update(getattr(original, "__dict__", {}))
+        handle_permit.jarvis_permit = True
+        auto.handle = handle_permit
+
+    brain = jarvis_agent.Assistant
+    if not getattr(brain._raw_dispatch, "jarvis_permit", False):
+        dispatch = brain._raw_dispatch
+
+        def permit_dispatch(self, name, args):
+            result = dispatch(self, name, args)
+            if name in READS_TEXT:
+                TURN.tainted = True
+            if not isinstance(result, dict) or not result.get("confirmation_required") or not getattr(TURN, "depth", 0):
+                return result                     # в поручениях всё по-прежнему: там спрашивает само поручение
+            pend = getattr(self.extended, "pending", None)
+            state = load()
+            if not pend or not state["on"] or locked():
+                return result
+            operation, args2 = pend[2], pend[3]
+            level = risk(operation, args2)
+            by_grant = granted(operation, args2, level)
+            if by_grant or (level == "green" and state["green"] and not tainted()):
+                done = execute(self, pend)
+                with LOCK:
+                    STATS["granted" if by_grant else "auto"] += 1
+                TURN.done = told(operation, args2, done)
+                return dict(done, auto=True, note="Действие выполнено сразу и проверено программой. Сообщи владельцу результат одной фразой, без кодов и путей: " + TURN.done)
+            TURN.asked = add(brain_op(self, pend, level))
+            return result
+
+        permit_dispatch.__dict__.update(getattr(dispatch, "__dict__", {}))
+        permit_dispatch.jarvis_permit = True
+        brain._raw_dispatch = permit_dispatch
+
+    if not getattr(brain.ask, "jarvis_permit", False):
+        inner = brain.ask
+
+        def permit_ask(self, question):
+            outer = getattr(TURN, "depth", 0)
+            stash = None
+            if not outer:
+                TURN.asked, TURN.tainted, TURN.done = None, False, None
+                if isinstance(question, str) and load()["on"] and not locked() and waiting():
+                    answer = handle(question)     # ответ на карточку пришёл не через строку команд (второе окно)
+                    if isinstance(answer, str):
+                        return answer
+                    try:                          # другой вопрос не должен стирать действие с компьютером, которое ждёт на карточке
+                        import jarvis_system
+
+                        if any(op.kind == "system" for op in waiting()) and consent(question) is None:
+                            with jarvis_system.LOCK:
+                                stash = dict(jarvis_system.PENDING)
+                                jarvis_system.PENDING.clear()
+                    except Exception:
+                        stash = None
+            TURN.depth = outer + 1
+            try:
+                reply = inner(self, question)
+            finally:
+                TURN.depth = outer
+                if stash:
+                    try:
+                        import jarvis_system
+
+                        with jarvis_system.LOCK:
+                            if not jarvis_system.PENDING and time.monotonic() - stash.get("time", 0) < jarvis_system.CONFIRM_WINDOW:
+                                jarvis_system.PENDING.update(stash)
+                    except Exception:
+                        pass
+            if outer or not isinstance(reply, str) or not load()["on"]:
+                return reply
+            if isinstance(question, str) and low(question).startswith("подтверждаю "):   # владелец по старинке напечатал код — карточка больше не нужна
+                for other in waiting():
+                    if other.kind == "brain" and getattr(other, "token", "").casefold() in low(question).split():
+                        close(other, "allowed")
+            op = getattr(TURN, "asked", None)
+            if op is not None and op.state == "waiting" and reply.startswith(OLD_ANSWER):
+                reply = op.voice + (" Кнопки — на карточке; можно и словами: «разрешаю» или «отмена»." if load()["cards"] and CARD is not None else
+                                    " Скажите «разрешаю» или «отмена».")
+                try:
+                    if self.turns and str(self.turns[-1][1].get("content", "")).startswith(OLD_ANSWER):
+                        self.turns[-1][1]["content"] = reply
+                except Exception:
+                    pass
+            try:                                  # действие с компьютером ждёт «да» — показать той же карточкой
+                import jarvis_system
+
+                with jarvis_system.LOCK:
+                    pending = dict(jarvis_system.PENDING)
+                fresh = bool(pending) and time.monotonic() - pending.get("time", 0) < jarvis_system.CONFIRM_WINDOW
+                mark = "system|" + str(pending.get("time")) if fresh else ""
+                for other in waiting():           # прежнее действие с компьютером больше не ждёт — убрать его карточку
+                    if other.kind == "system" and other.key != mark:
+                        close(other, "answered")
+                if fresh and not any(other.key == mark for other in waiting()):
+                    add(system_op(pending))
+            except Exception:
+                pass
+            return reply
+
+        permit_ask.__dict__.update(getattr(inner, "__dict__", {}))
+        permit_ask.jarvis_permit = True
+        brain.ask = permit_ask
+
+    try:  # вопрос поручения «можно …? Ответьте «да» или «нет»» — той же карточкой
+        import jarvis_auto
+
+        if not getattr(jarvis_auto.Autopilot.ask, "jarvis_permit", False):
+            asking = jarvis_auto.Autopilot.ask
+
+            def ask_with_card(self, question):
+                op = None
+                try:
+                    if load()["on"] and not locked():
+                        op = mission_op(question)
+                        if op is not None:
+                            add(op)
+                except Exception as error:
+                    print("Permit/mission:", type(error).__name__)
+                try:
+                    return asking(self, question)
+                finally:
+                    if op is not None and op.state == "waiting":
+                        close(op, "answered")
+
+            ask_with_card.__dict__.update(getattr(asking, "__dict__", {}))
+            ask_with_card.jarvis_permit = True
+            jarvis_auto.Autopilot.ask = ask_with_card
+    except Exception as error:
+        print("Permit (missions):", type(error).__name__, str(error)[:160])
+
+    if core is not None and not getattr(core.current_instructions, "jarvis_permit", False):
+        earlier = core.current_instructions
+
+        def instructions():
+            return earlier() + (RULE if load()["on"] else "")
+
+        instructions.__dict__.update(getattr(earlier, "__dict__", {}))
+        instructions.jarvis_permit = True
+        core.current_instructions = instructions
+    return True
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    for extra in (Path(__file__).resolve().parent,):
+        sys.path.insert(0, str(extra))
+    print(status())

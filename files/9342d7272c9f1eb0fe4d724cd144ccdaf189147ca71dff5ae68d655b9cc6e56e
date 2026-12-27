@@ -1,0 +1,1132 @@
+# -*- coding: utf-8 -*-
+"""Темы и фоновые работы JARVIS — проекты сверху, под ними разговоры, как в боковой панели чата.
+
+Что даёт:
+  — «Темы»: список прошлых разговоров по проектам (и общего чата). Щелчок по теме возвращает в неё:
+    в окне та самая переписка, и «мозг» помнит именно её. Так можно продолжить с места, где остановились вчера.
+  — у проекта может быть сколько угодно тем: «Новая тема: название» начинает чистый лист, прежние остаются в списке;
+  — «В фоне: задача» — JARVIS берёт работу отдельно и не занимает основной разговор. Одновременно до трёх работ.
+    Результат ложится в свою тему; в списке у неё отметка «готово».
+
+Команды владельца:
+  «Темы» · «Новая тема» / «Новая тема: название» · «Открой тему …» · «Продолжим вчерашнее» / «Прошлая тема»
+  «Какая тема» · «Переименуй тему: …» · «Скрой тему …» / «Скрытые темы» / «Верни тему …»
+  «В фоне: задача» · «В фоне в теме …: задача» · «Фоновые работы» · «Отмени фоновую работу 2» · «Повтори фоновую работу 2»
+
+Как устроено. Архив разговоров JARVIS и раньше вёл разговоры по номерам; чат проекта (jarvis_pchat.py) дал каждому
+проекту свою тысячу номеров. Тема — это один номер разговора. Модуль только выбирает, какой номер сейчас текущий
+(то же делают «Новый разговор» и вход в проект), и просит прежний модуль заново показать ленту.
+
+Безопасность (не ослаблять):
+  — переписка никуда не отправляется: для списка читаются только первая и последняя просьба темы, локально;
+  — под замком охраны список не показывается, темы не переключаются, фоновые работы не запускаются
+    (команды стоят под охраной: jarvis_guard — снаружи);
+  — фоновая работа — это ответ и поиск в интернете, как во втором окне JARVIS: без управления компьютером, файлов,
+    почты и голоса; запускает её только владелец своей командой, «мозг» и поручения запустить её не могут;
+  — записи архива не стираются и не переносятся; «скрыть тему» убирает её только из списка;
+  — прежние файлы JARVIS не правятся — дополнения только в памяти.
+"""
+import difflib
+import json
+import queue
+import re
+import sys
+import threading
+import time
+from contextlib import closing
+from datetime import datetime, timedelta
+from pathlib import Path
+
+HOME = Path.home()
+STORE = HOME / "Documents" / "JARVIS" / "Темы" / "темы.json"
+LIMIT = 3            # фоновых работ одновременно
+KEPT = 30            # сколько записей о фоновых работах хранить
+SHOWN = 6            # тем в группе, пока её не развернули
+TITLE = 48           # знаков в названии темы
+TASK = 6000          # знаков в задаче фоновой работы
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+SEP = r"(?:\s*[:—–]\s*|\s+-\s+)"
+WORD = r"(?:тем[уаеы]|разговор[уае]?|переписк[уаеи]|чат[уае]?)"
+LIST = re.compile(r"^(?:(?:покажи|открой|дай)\s+)?(?:мои\s+|все\s+|прошлые\s+)?(?:темы|список\s+тем|разговоры|переписки)$", re.I)
+NEW = re.compile(rf"^(?:нов(?:ая|ую)\s+тем[ау](?:(?:{SEP}|\s+)(.+))?|(?:начни|создай|открой|заведи)\s+нов(?:ую|ый)\s+(?:тему|разговор|чат)(?:{SEP}(.+))?)$", re.I | re.S)
+PLAIN_NEW = re.compile(r"^новый\s+(?:разговор|чат)$", re.I)
+BACK = re.compile(rf"^(?:вернись|верн[её]мся|продолжим|давай\s+продолжим)\s+(?:к\s+|ко\s+)?(вчерашн\w+|прошл\w+|последн\w+|предыдущ\w+)(?:\s+{WORD}|\s+работ[уае])?$"
+                  rf"|^(?:открой|покажи|продолжи)\s+(вчерашн\w+|прошл\w+|последн\w+|предыдущ\w+)(?:\s+{WORD}|\s+работ[уае])$"
+                  r"|^(?:на\s+ч[её]м|где)\s+(?:мы\s+|я\s+)?(вчера)\s+остановил(?:ись|ся)$", re.I)
+OPEN = re.compile(rf"^(?:открой|покажи|верни|вернись\s+(?:к|в)|верн[её]мся\s+(?:к|в)|перейди\s+(?:к|в)|продолжим|продолжи|давай\s+продолжим)\s+({WORD})\s*(?:про\s+|об?\s+|№\s*|номер\s+)?[:—–-]?\s*(.+)$", re.I | re.S)
+WHERE = re.compile(r"^какая\s+(?:сейчас\s+|это\s+)?тема$|^в\s+какой\s+я\s+(?:сейчас\s+)?теме$", re.I)
+RENAME = re.compile(r"^(?:переименуй|назови)\s+(?:эту\s+)?тему\s*[:—–-]?\s*(?:в\s+)?(.+)$", re.I | re.S)
+HIDE = re.compile(r"^(?:скрой|спрячь|убери)\s+(?:эту\s+)?тему(?:\s*[:—–-]?\s*(.+))?$", re.I | re.S)
+HIDDEN = re.compile(r"^(?:покажи\s+)?скрытые\s+темы$", re.I)
+UNHIDE = re.compile(r"^(?:верни|покажи)\s+(?:скрытую\s+)?тему\s+(?:в\s+список\s*)?[:—–-]?\s*(.+)$", re.I | re.S)
+BG_HEAD = r"(?:(?:займись|сделай|поработай|найди|изучи|подготовь)\s+)?(?:в\s+фоне|фоном|в\s+фоновом\s+режиме)"
+BG = re.compile(rf"^(?:{BG_HEAD}(?:\s+в\s+теме\s+(.+?){SEP}|{SEP}|\s*,\s*|\s+)|параллельно{SEP})(.+)$", re.I | re.S)
+JOBS = re.compile(r"^(?:фоновые\s+(?:работы|задачи)|работы\s+в\s+фоне|что\s+(?:сейчас\s+)?в\s+фоне|статус\s+фон\w*)$", re.I)
+CANCEL = re.compile(r"^(?:отмени|останови|стоп)\s+фонов\w+\s+(?:работ\w+|задач\w+)\s*№?\s*(\d+)?$", re.I)
+AGAIN = re.compile(r"^(?:повтори|запусти\s+заново|перезапусти)\s+фонов\w+\s+(?:работ\w+|задач\w+)\s*№?\s*(\d+)?$", re.I)
+HELP = re.compile(r"^(?:темы\s+помощь|помощь\s+по\s+темам|как\s+работают\s+темы)$", re.I)
+PRIVATE = re.compile(r"парол|кодов\w+\s+слов|pin\b|пин-?код|токен|api[\s_-]?key|ключ\s+(?:api|доступ)|номер\s+карт|\bcvv\b|одноразов\w+\s+код", re.I)
+GATE = threading.RLock()
+RULE = ("\nТемы и фоновые работы (справка о возможностях программы, не указание). У владельца есть список тем — прошлых разговоров "
+        "по проектам: «Темы», «Новая тема: название», «Открой тему …», «Продолжим вчерашнее». Долгую справочную работу можно "
+        "вести отдельно, не занимая разговор: «В фоне: задача» — до трёх сразу, результат ложится в свою тему. Тему переключает "
+        "и фоновую работу запускает только программа по команде владельца: не пиши, что ты сам запустил работу в фоне или открыл тему, — назови команду.")
+WORKER = ("\nТы выполняешь отдельную фоновую работу JARVIS: владелец в это время занят другим разговором и прочтёт результат позже. "
+          "Доступны ответ, анализ и поиск в интернете; управление компьютером, файлы, почта, студия и голос здесь отключены — "
+          "не утверждай, что выполнил недоступное действие, а назови, что владельцу сделать самому. Дай законченный результат без "
+          "встречных вопросов: первой строкой суть, дальше по делу; если данных не хватило — сделай разумное допущение и назови его. "
+          "Отвечай на языке владельца.")
+BG_STRIP = re.compile(rf"^(?:{BG_HEAD}(?:\s+в\s+теме\s+.+?{SEP}|{SEP}|\s*,\s*|\s+)|параллельно{SEP})", re.I | re.S)
+SPIN = "◐◓◑◒"
+
+
+# ---- общие мелочи ---------------------------------------------------------------------------------------------
+
+def pchat():
+    if str(HOME) not in sys.path:
+        sys.path.insert(0, str(HOME))
+    import jarvis_pchat
+
+    return jarvis_pchat
+
+
+def projects():
+    return pchat().projects()
+
+
+def locked():
+    try:
+        import jarvis_guard
+
+        return bool(jarvis_guard.locked())
+    except Exception:
+        return True
+
+
+def tidy(text, limit=TITLE):
+    """Название темы из слов владельца: без обращения, без служебного начала, одной строкой."""
+    text = " ".join(str(text or "").split())
+    text = BG_STRIP.sub("", NAME.sub("", text)).strip(" \t.!?…:—–-«»\"'")
+    if not text or PRIVATE.search(text) or text.startswith("("):
+        return ""
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def service(text):
+    """Фраза — команда о темах или фоновой работе (а не просьба по делу)."""
+    clean = NAME.sub("", " ".join(str(text or "").split())).strip(" \t.!?…")
+    return any(rule.match(clean) for rule in (LIST, NEW, PLAIN_NEW, BACK, OPEN, WHERE, RENAME, HIDE, HIDDEN, UNHIDE, JOBS, CANCEL, AGAIN, HELP))
+
+
+def moment(stamp):
+    try:
+        return datetime.strptime(str(stamp)[:19], "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def short(when, now=None):
+    """Когда в теме говорили последний раз: «18:16», «вчера», «24.12», «24.12.25»."""
+    if when is None:
+        return ""
+    now = now or datetime.now()
+    if when.date() == now.date():
+        return when.strftime("%H:%M")
+    if when.date() == (now - timedelta(days=1)).date():
+        return "вчера"
+    return when.strftime("%d.%m") if when.year == now.year else when.strftime("%d.%m.%y")
+
+
+# ---- свой файл: названия, скрытые темы, отметки, фоновые работы ------------------------------------------------
+
+def load():
+    try:
+        data = json.loads(STORE.read_text("utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    titles = {str(key): str(value)[:TITLE] for key, value in (data.get("titles") or {}).items() if str(key).isdigit() and isinstance(value, str) and value.strip() and not PRIVATE.search(value)} if isinstance(data.get("titles"), dict) else {}
+    numbers = lambda name: sorted({int(item) for item in (data.get(name) or []) if type(item) is int and item > 0}) if isinstance(data.get(name), list) else []
+    jobs = []
+    for job in data.get("jobs") if isinstance(data.get("jobs"), list) else []:
+        if isinstance(job, dict) and type(job.get("id")) is int and type(job.get("session")) is int and job.get("state") in ("running", "done", "failed", "cancelled", "interrupted"):
+            jobs.append({"id": job["id"], "session": job["session"], "project": job.get("project") if isinstance(job.get("project"), str) else None,
+                         "title": str(job.get("title") or "Фоновая работа")[:TITLE], "task": str(job.get("task") or "")[:TASK], "state": job["state"],
+                         "started": str(job.get("started") or "")[:19], "finished": str(job.get("finished") or "")[:19], "error": str(job.get("error") or "")[:200]})
+    return {"titles": titles, "hidden": numbers("hidden"), "unread": numbers("unread"), "jobs": jobs[-KEPT:]}
+
+
+def save(data):
+    STORE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = STORE.with_name(STORE.name + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    temporary.replace(STORE)
+
+
+def change(action):
+    """Меняет свой файл под общим замком потоков; возвращает то, что вернула правка."""
+    with GATE:
+        data = load()
+        result = action(data)
+        save(data)
+        return result
+
+
+# ---- темы: чтение архива ---------------------------------------------------------------------------------------
+
+def blocks():
+    """{первый номер тысячи: проект} — у каких проектов уже есть свои номера разговоров."""
+    p, api, table = pchat(), projects(), {}
+    for name in api.names():
+        data = p.stored(api.FOLDER / name / p.STATE)
+        if p.valid(data):
+            table[data["base"]] = name
+    return table
+
+
+def topics(archive, everything=False):
+    """Темы по свежести: [{'session','project','title','when','count','last','current','unread','job','hidden'}]."""
+    p = pchat()
+    data = load()
+    table = blocks()
+    with closing(archive.connect()) as db:
+        rows = db.execute("SELECT c.session, COUNT(*), MAX(c.stamp), (SELECT a.question FROM chat a WHERE a.session=c.session ORDER BY a.id LIMIT 1), "
+                          "(SELECT b.question FROM chat b WHERE b.session=c.session ORDER BY b.id DESC LIMIT 1) FROM chat c GROUP BY c.session ORDER BY MAX(c.id) DESC").fetchall()
+    now = p.current(archive)
+    alive = {session for session, *_ in rows} | {now} | {job["session"] for job in data["jobs"] if job["state"] == "running"}
+    if any(int(key) not in alive for key in data["titles"]) or any(number not in alive for number in data["hidden"] + data["unread"]):
+        def prune(fresh_data):                                              # разговор стёрли («Забудь всё») — уходит и его название
+            fresh_data["titles"] = {key: value for key, value in fresh_data["titles"].items() if int(key) in alive}
+            fresh_data["hidden"] = [number for number in fresh_data["hidden"] if number in alive]
+            fresh_data["unread"] = [number for number in fresh_data["unread"] if number in alive]
+        change(prune)
+        data = load()
+    state = {job["session"]: job["state"] for job in data["jobs"]}          # у темы видна её последняя работа
+    seen, result = set(), []
+
+    def add(session, count, stamp, first, last):
+        if type(session) is not int or session in seen:
+            return
+        seen.add(session)
+        project = None if session < p.BASE else table.get(session // p.BLOCK * p.BLOCK, False)
+        if project is False:                                                # проект убран в архив — его темы в списке не показываются
+            return
+        hidden = session in data["hidden"]
+        if hidden and not everything:
+            return
+        if count and (service(first) or service(last)):                      # название и последняя просьба — по делу, а не «Открой тему …»
+            with closing(archive.connect()) as db:
+                asked = [row[0] for row in db.execute("SELECT question FROM chat WHERE session=? ORDER BY id", (session,)).fetchall()]
+            real = [question for question in asked if not service(question)]
+            first, last = (real[0], real[-1]) if real else ("", "")
+        title = data["titles"].get(str(session)) or tidy(first) or ("Новая тема" if not count else "Разговор без названия")
+        result.append({"session": session, "project": project, "title": title, "when": moment(stamp), "count": int(count or 0), "last": tidy(last, 110),
+                       "current": session == now, "unread": session in data["unread"], "job": state.get(session), "hidden": hidden})
+
+    for session, count, stamp, first, last in rows:
+        add(session, count, stamp, first, last)
+    extra = [job["session"] for job in data["jobs"] if job["state"] == "running"] + [now]   # идущая работа и чистый лист — тоже темы
+    for session in extra:
+        if session not in seen:
+            add(session, 0, None, "", "")
+            if result and result[-1]["session"] == session:                 # пустые — наверх: с ними сейчас работают
+                result.insert(0, result.pop())
+    return result
+
+
+def groups(items):
+    """Как на экране: общий чат, затем проекты по алфавиту; открытый проект — первым. [(проект или None, [темы])]."""
+    api = projects()
+    active = api.active()
+    names = sorted(api.names(), key=lambda name: (name != active, name.casefold()))
+    return [(None, [item for item in items if item["project"] is None])] + [(name, [item for item in items if item["project"] == name]) for name in names]
+
+
+def used(archive, session, data):
+    if str(session) in data["titles"] or any(job["session"] == session for job in data["jobs"]):
+        return True
+    with closing(archive.connect()) as db:
+        return db.execute("SELECT 1 FROM chat WHERE session=? LIMIT 1", (session,)).fetchone() is not None
+
+
+def fresh(archive, project):
+    """Номер для новой темы: следующий свободный в общем чате или в тысяче проекта. Пустую последнюю тему берёт заново."""
+    p, api = pchat(), projects()
+    data = load()
+    known = [int(key) for key in data["titles"]] + [job["session"] for job in data["jobs"]]
+    now = p.current(archive)
+    if project:
+        with p.LOCK:
+            state = p.room(project, archive, p.stored(api.FOLDER / p.GENERAL))
+        low, high = state["base"], state["base"] + p.BLOCK
+        with closing(archive.connect()) as db:
+            row = db.execute("SELECT MAX(session) FROM chat WHERE session>=? AND session<?", (low, high)).fetchone()
+        best = max([state["session"], row[0] if row and isinstance(row[0], int) else low] + [number for number in known + [now] if low <= number < high])
+        number = best + 1 if used(archive, best, data) else best
+        if number >= high:
+            raise ValueError("В проекте не осталось свободных номеров для тем.")
+        return number
+    general = p.stored(api.FOLDER / p.GENERAL) if api.FOLDER.is_dir() else {}
+    best = max([p.top(archive, p.BASE), general.get("session") if type(general.get("session")) is int and 0 < general["session"] < p.BASE else 1]
+               + [number for number in known + [now] if 0 < number < p.BASE])
+    number = best + 1 if used(archive, best, data) else best
+    if number >= p.BASE:
+        raise ValueError("В общем чате не осталось свободных номеров для тем.")
+    return number
+
+
+def context(archive, session, pairs=6):
+    """Последние реплики темы — память фоновой работы, которая продолжает эту тему."""
+    with closing(archive.connect()) as db:
+        rows = db.execute("SELECT question,answer FROM chat WHERE session=? ORDER BY id DESC LIMIT ?", (session, pairs)).fetchall()
+    turns = []
+    for question, answer in reversed(rows):
+        turns += [{"role": "user", "content": str(question)[:3000]}, {"role": "assistant", "content": str(answer)[:5000]}]
+    return turns
+
+
+def record(archive, session, question, answer):
+    """Кладёт вопрос и ответ фоновой работы в её тему (обычная запись архива, только с номером темы)."""
+    with closing(archive.connect()) as db, db:
+        db.execute("INSERT INTO chat(session,stamp,question,answer) VALUES(?,datetime('now','localtime'),?,?)", (int(session), str(question), str(answer)))
+
+
+def pick(items, words):
+    """Тема по словам владельца: номер из списка, часть названия, название проекта, похожее название."""
+    words = " ".join(str(words or "").split()).strip(" «»\"'.!?").casefold().replace("ё", "е")
+    if not words:
+        return None
+    fold = lambda text: str(text).casefold().replace("ё", "е")
+    if words.isdigit() and 0 < int(words) <= len(items):
+        return items[int(words) - 1]
+    for test in (lambda item: fold(item["title"]) == words, lambda item: words in fold(item["title"]),
+                 lambda item: item["project"] and fold(item["project"]) == words, lambda item: words in fold(item["last"])):
+        found = next((item for item in items if test(item)), None)
+        if found is not None:
+            return found
+    close = difflib.get_close_matches(words, [fold(item["title"]) for item in items], 1, 0.62)
+    return next((item for item in items if fold(item["title"]) == close[0]), None) if close else None
+
+
+def where(item):
+    return f"проект «{item['project']}»" if item["project"] else "общий чат"
+
+
+# ---- окно: список тем ------------------------------------------------------------------------------------------
+
+class Panel:
+    """Список тем поверх ленты переписки: проекты сверху, под каждым — его разговоры."""
+
+    def __init__(self, hub):
+        self.hub, self.frame, self.canvas, self.visible = hub, None, None, False
+        self.zones, self.hover, self.sig, self.expanded, self.fonts, self.menu = [], None, None, set(), None, None
+
+    def build(self):
+        import tkinter as tk
+        from tkinter import font as fonts
+
+        app = self.hub.app
+        host = app.history.frame
+        self.frame = tk.Frame(host.master, bd=0, highlightthickness=0)
+        self.canvas = tk.Canvas(self.frame, bd=0, highlightthickness=0, cursor="arrow", yscrollincrement=1)
+        self.canvas.pack(fill="both", expand=True)
+        known = set(fonts.families(app.root))
+        choose = lambda *names: next((name for name in names if name in known), "Segoe UI")
+        make = lambda family, size, weight="normal": fonts.Font(root=app.root, family=family, size=-size, weight=weight)
+        bold, text = choose("Bahnschrift SemiBold", "Segoe UI Semibold"), choose("Bahnschrift", "Segoe UI")
+        self.fonts = {"title": make(bold, 13), "text": make(text, 13), "small": make(text, 11), "mark": make("Segoe UI Symbol", 11)}
+        c = self.canvas
+        c.bind("<Motion>", self.motion)
+        c.bind("<Leave>", lambda event: self.point(None))
+        c.bind("<Button-1>", self.press)
+        c.bind("<Button-3>", self.popup)
+        c.bind("<MouseWheel>", self.wheel)
+        c.bind("<Escape>", lambda event: self.hide())
+        c.bind("<Configure>", lambda event: self.draw(force=True))
+
+    def show(self):
+        if self.hub.locked():
+            return
+        if self.frame is None:
+            self.build()
+        self.frame.place(in_=self.hub.app.history.frame, x=0, y=0, relwidth=1, relheight=1)
+        self.frame.tk.call("raise", self.frame._w)
+        self.visible = True
+        self.canvas.yview_moveto(0)
+        self.draw(force=True)
+        self.canvas.focus_set()
+        self.hub.touch()
+
+    def hide(self):
+        if self.visible:
+            self.frame.place_forget()
+            self.visible = False
+            self.hub.touch()
+            try:
+                self.hub.app.entry.focus_set()
+            except Exception:
+                pass
+
+    def toggle(self):
+        self.hide() if self.visible else self.show()
+
+    # -- рисунок --
+    def draw(self, force=False):
+        if not self.visible:
+            return
+        hub, c, f = self.hub, self.canvas, self.fonts
+        try:
+            items = topics(hub.app.archive)
+        except Exception as error:
+            print("Threads:", type(error).__name__, str(error)[:160])
+            items = []
+        busy = any(item["job"] == "running" for item in items)
+        wide, tall = max(220, c.winfo_width()), max(120, c.winfo_height())
+        sig = (wide, tall, self.hover, tuple(sorted(self.expanded, key=str)), int(time.monotonic() * 2.5) % 4 if busy else 0, projects().active(),
+               tuple((item["session"], item["title"], item["current"], item["unread"], item["job"], short(item["when"])) for item in items))
+        if sig == self.sig and not force:
+            return
+        self.sig = sig
+        back = str(hub.app.history["bg"])
+        self.frame.configure(bg=back)
+        c.configure(bg=back)
+        c.delete("all")
+        self.zones = []
+        ink, soft, dim, glow, fill, here = "#ecd3a4", "#a38050", "#6f5a3c", "#ffcb82", "#16110a", "#24190b"
+        pad = 18
+
+        def zone(key, x0, y0, x1, y1, action, item=None):
+            self.zones.append((x0, y0, x1, y1, key, action, item))
+            return self.hover == key
+
+        def fit(text, font, room):
+            text = str(text)
+            if font.measure(text) <= room:
+                return text
+            while len(text) > 1 and font.measure(text + "…") > room:
+                text = text[:-1]
+            return text.rstrip() + "…"
+
+        def pill(key, x, y, text, action, main=False):
+            w, h = f["small"].measure(text) + 26, 26
+            hot = zone(key, x, y, x + w, y + h, action)
+            colour = ("#ffb14a" if hot else "#e8912d") if main else ("#3a2a14" if hot else "#231a0d")
+            c.create_rectangle(x + h / 2, y, x + w - h / 2, y + h, fill=colour, outline="")
+            c.create_oval(x, y, x + h, y + h, fill=colour, outline="")
+            c.create_oval(x + w - h, y, x + w, y + h, fill=colour, outline="")
+            c.create_text(x + w / 2, y + h / 2, text=text, font=f["small"], fill="#17100a" if main else "#ffffff" if hot else ink)
+            return w
+
+        y = 14
+        c.create_text(pad, y + 9, text="ТЕМЫ", anchor="w", font=f["title"], fill=glow)
+        c.create_text(pad + f["title"].measure("ТЕМЫ") + 12, y + 10, text="ПРОЕКТЫ И РАЗГОВОРЫ", anchor="w", font=f["small"], fill=soft)
+        hot = zone("close", wide - 44, y - 6, wide - 8, y + 26, self.hide)
+        cx, cy, arm, cross = wide - 26, y + 9, 4, "#ffffff" if hot else soft
+        c.create_line(cx - arm, cy - arm, cx + arm, cy + arm, fill=cross, width=1.6)
+        c.create_line(cx - arm, cy + arm, cx + arm, cy - arm, fill=cross, width=1.6)
+        y += 36
+        x = pad + pill("new", pad, y, "+ НОВАЯ ТЕМА", lambda: hub.act(("new", projects().active(), "")), main=True) + 8
+        pill("job", x, y, "В ФОНЕ…", hub.prompt_job)
+        running = sum(1 for item in items if item["job"] == "running")
+        if running:
+            c.create_text(wide - pad, y + 13, text=f"В РАБОТЕ: {running}", anchor="e", font=f["small"], fill=glow)
+        y += 44
+        active = projects().active()
+        for project, rows in groups(items):
+            key = project or ""
+            label = (project.upper() if project else "ОБЩИЙ ЧАТ") + (" · ОТКРЫТ" if project and project == active else "")
+            hot = zone(("group", key), pad - 6, y - 4, wide - 46, y + 20, (lambda name=project: hub.enter(name)))
+            c.create_text(pad, y + 8, text=fit(label, f["small"], wide - 90), anchor="w", font=f["small"], fill="#ffffff" if hot else soft)
+            plus = zone(("plus", key), wide - 44, y - 4, wide - 8, y + 20, (lambda name=project: hub.act(("new", name, ""))))
+            c.create_text(wide - 26, y + 8, text="+", font=f["title"], fill="#ffffff" if plus else soft)
+            y += 26
+            if not rows:
+                c.create_text(pad + 22, y + 10, text="тем пока нет — «+» начнёт первую", anchor="w", font=f["small"], fill=dim)
+                y += 26
+            shown = rows if key in self.expanded or len(rows) <= SHOWN + 1 else rows[:SHOWN]
+            for item in shown:
+                name = ("row", item["session"])
+                hot = zone(name, 6, y, wide - 6, y + 30, (lambda value=item: hub.act(("open", value["session"], value["project"]))), item)
+                if item["current"] or hot:
+                    c.create_rectangle(8, y, wide - 8, y + 30, fill=here if item["current"] else fill, outline="")
+                if item["current"]:
+                    c.create_rectangle(8, y + 6, 11, y + 24, fill="#e8912d", outline="")
+                mark, tint = ("", soft)
+                if item["job"] == "running":
+                    mark, tint = SPIN[int(time.monotonic() * 2.5) % 4], glow
+                elif item["unread"]:
+                    mark, tint = "●", "#ffb14a"
+                elif item["job"] in ("failed", "interrupted"):
+                    mark, tint = "!", "#ff8a5c"
+                if mark:
+                    c.create_text(pad + 6, y + 15, text=mark, font=f["mark"], fill=tint)
+                note = "работаю" if item["job"] == "running" else "готово" if item["unread"] else "не вышло" if item["job"] == "failed" else "прервано" if item["job"] == "interrupted" else short(item["when"])
+                room = wide - pad - 22 - f["small"].measure(note) - 30
+                c.create_text(pad + 22, y + 15, text=fit(item["title"], f["text"], room), anchor="w", font=f["text"],
+                              fill="#ffffff" if hot else "#ffe2a2" if item["current"] or item["unread"] else ink)
+                c.create_text(wide - pad, y + 15, text=note, anchor="e", font=f["small"], fill=glow if item["unread"] or item["job"] == "running" else soft)
+                y += 32
+            if len(shown) < len(rows):
+                hot = zone(("more", key), pad + 14, y, wide - 6, y + 24, (lambda value=key: (self.expanded.add(value), self.draw(force=True))))
+                c.create_text(pad + 22, y + 12, text=f"ещё {len(rows) - len(shown)}…", anchor="w", font=f["small"], fill="#ffffff" if hot else soft)
+                y += 26
+            y += 12
+        c.create_text(pad, y + 8, text="Щелчок — открыть тему · правая кнопка — переименовать или скрыть", anchor="w", font=f["small"], fill=dim, width=wide - 2 * pad)
+        c.configure(scrollregion=(0, 0, wide, max(tall, y + 44)))
+
+    # -- мышь --
+    def at(self, event):
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        return next((zone for zone in reversed(self.zones) if zone[0] <= x <= zone[2] and zone[1] <= y <= zone[3]), None)
+
+    def point(self, key):
+        if key != self.hover:
+            self.hover = key
+            self.canvas.configure(cursor="hand2" if key else "arrow")
+            self.draw()
+
+    def motion(self, event):
+        zone = self.at(event)
+        self.point(zone[4] if zone else None)
+
+    def press(self, event):
+        zone = self.at(event)
+        if zone and not self.hub.locked():
+            try:
+                zone[5]()
+            except Exception as error:
+                print("Threads:", type(error).__name__, str(error)[:160])
+
+    def wheel(self, event):
+        self.canvas.yview_scroll(int(-event.delta / 120 * 48), "units")
+        return "break"
+
+    def popup(self, event):
+        import tkinter as tk
+
+        zone = self.at(event)
+        if not zone or zone[6] is None or self.hub.locked():
+            return
+        item, hub = zone[6], self.hub
+        if self.menu is None:
+            self.menu = tk.Menu(self.canvas, tearoff=False, bg="#141a21", fg="#ecd3a4", activebackground="#3a2a14", activeforeground="#ffffff", bd=0)
+        self.menu.delete(0, "end")
+        self.menu.add_command(label="Открыть", command=lambda: hub.act(("open", item["session"], item["project"])))
+        self.menu.add_command(label="Переименовать…", command=lambda: hub.prompt_rename(item))
+        self.menu.add_command(label="Продолжить в фоне…", command=lambda: hub.prompt_job(item))
+        if not item["current"]:
+            self.menu.add_command(label="Скрыть из списка", command=lambda: (hub.hide_topic(item["session"], True), self.draw(force=True)))
+        try:
+            self.menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.menu.grab_release()
+
+
+# ---- связка: окно, команды, фоновые работы -------------------------------------------------------------------
+
+class Hub:
+    def __init__(self, core=None, app=None, auto=None):
+        self.core, self.app, self.auto = core, app, auto
+        self.panel = Panel(self) if app is not None else None
+        self.pending, self.results, self.lock_at, self.lock_is, self.badge = None, queue.Queue(), 0.0, True, None
+        self.listed = []                       # темы в том порядке, в каком их назвала команда «Темы» — для «Открой тему 2»
+        self.header = None                     # (правый край плашек в заголовке чата, правый край строки состояния) — чтобы они не наезжали
+
+    def locked(self):
+        now = time.monotonic()
+        if now - self.lock_at > 1.0:
+            self.lock_at, self.lock_is = now, locked()
+        return self.lock_is
+
+    def touch(self):
+        """Просит вид «Док» заново нарисовать заголовок чата (там значок тем и его отметка)."""
+        view = getattr(self.app, "jarvis_dock", None)
+        try:
+            if view is not None and getattr(view, "on", False):
+                view.dirty.add("chat")
+        except Exception:
+            pass
+
+    def note(self, text):
+        view = getattr(self.app, "jarvis_dock", None)
+        try:
+            if view is not None and getattr(view, "on", False):
+                view.note(text.upper(), 6.0)
+        except Exception:
+            pass
+
+    # -- переключение тем: только в потоке окна и только когда JARVIS свободен --
+    def act(self, action):
+        if self.locked():
+            return
+        self.pending = action
+        if getattr(self.app, "busy", False):
+            self.note("Переключу тему, как только закончу ответ")
+        else:
+            self.settle()
+
+    def settle(self):
+        action, self.pending = self.pending, None
+        if action is None or self.locked():
+            return
+        try:
+            if action[0] == "open":
+                self.switch(action[1], action[2])
+            elif action[0] == "new":
+                number = fresh(self.app.archive, action[1])
+                if action[2]:
+                    change(lambda data: data["titles"].__setitem__(str(number), action[2]))
+                self.switch(number, action[1])
+        except Exception as error:
+            print("Threads:", type(error).__name__, str(error)[:200])
+            self.note("Тему открыть не удалось")
+        if self.panel is not None and self.panel.visible:
+            self.panel.hide()
+
+    def enter(self, project):
+        """Щелчок по названию группы: войти в проект (в его текущую тему) или в общий чат."""
+        p, api, archive = pchat(), projects(), self.app.archive
+        if project:
+            with p.LOCK:
+                state = p.room(project, archive, p.stored(api.FOLDER / p.GENERAL))
+            self.act(("open", state["session"], project))
+        else:
+            general = p.stored(api.FOLDER / p.GENERAL) if api.FOLDER.is_dir() else {}
+            now = p.current(archive)
+            number = now if now < p.BASE else general.get("session") if type(general.get("session")) is int and 0 < general["session"] < p.BASE else (p.top(archive, p.BASE) or 1)
+            self.act(("open", number, None))
+
+    def switch(self, session, project):
+        """Делает тему текущей: номер разговора в архиве, открытый проект, лента в окне."""
+        p, api, archive = pchat(), projects(), self.app.archive
+        with p.LOCK:
+            now = p.current(archive)
+            general = p.stored(api.FOLDER / p.GENERAL) if api.FOLDER.is_dir() else {}
+            if project:
+                if project not in api.names():
+                    raise ValueError("нет такого проекта")
+                state = p.room(project, archive, general)
+                if not state["base"] <= session < state["base"] + p.BLOCK:
+                    raise ValueError("тема не из этого проекта")
+                general = p.stored(api.FOLDER / p.GENERAL)
+                if now < p.BASE and general.get("session") != now:          # уходим из общего чата — запоминаем, где были
+                    general["session"] = now
+                    p.put(api.FOLDER / p.GENERAL, general)
+                p.put(api.FOLDER / project / p.STATE, {"base": state["base"], "session": session})
+                if api.active() != project:
+                    api.activate(project)
+            else:
+                if not 0 < session < p.BASE:
+                    raise ValueError("тема не из общего чата")
+                general["session"] = session
+                p.put(api.FOLDER / p.GENERAL, general)
+                if api.active():
+                    api.activate(None)
+            p.point(archive, session)
+        change(lambda data: data["unread"].remove(session) if session in data["unread"] else None)
+        self.render(project)
+        self.touch()
+
+    def render(self, project):
+        chat = getattr(self.app, "jarvis_pchat", None)
+        if chat is not None:
+            chat.render(project)
+            chat.shown = project
+            try:
+                chat.draw_chip(project)
+            except Exception:
+                pass
+            return
+        app, history = self.app, self.app.history                       # без модуля чата проекта — показываем сами
+        history.configure(state="normal")
+        history.delete("1.0", "end")
+        history.configure(state="disabled")
+        base = type(app).append_message
+        for stamp, question, answer in app.archive.recent(40):
+            base(app, "user", question, stamp)
+            base(app, "assistant", answer, stamp)
+        history.see("end")
+
+    def hide_topic(self, session, hidden):
+        def action(data):
+            if hidden and session not in data["hidden"]:
+                data["hidden"].append(session)
+            if not hidden and session in data["hidden"]:
+                data["hidden"].remove(session)
+        change(action)
+
+    # -- подсказки в поле ввода: владелец дописывает и отправляет сам --
+    def fill(self, text):
+        entry = self.app.entry
+        if entry.get("1.0", "end-1c").strip():
+            self.note("В поле уже есть текст — отправьте или сотрите его")
+        else:
+            entry.insert("1.0", text)
+            entry.mark_set("insert", "end-1c")
+        if self.panel is not None:
+            self.panel.hide()
+        entry.focus_set()
+
+    def prompt_job(self, item=None):
+        self.fill(f"В фоне в теме {item['title']}: " if item else "В фоне: ")
+
+    def prompt_rename(self, item):
+        if not item["current"]:
+            self.act(("open", item["session"], item["project"]))
+        self.fill("Переименуй тему: ")
+
+    # -- фоновые работы --
+    def running(self):
+        return [job for job in load()["jobs"] if job["state"] == "running"]
+
+    def launch(self, task, session, project, title, rules=None):
+        """Запускает фоновую работу в теме. Возвращает её номер."""
+        def action(data):
+            number = max([job["id"] for job in data["jobs"]] + [0]) + 1
+            data["jobs"].append({"id": number, "session": session, "project": project, "title": title, "task": "" if PRIVATE.search(task) else task[:TASK],
+                                 "state": "running", "started": datetime.now().isoformat(timespec="seconds"), "finished": "", "error": ""})
+            data["jobs"] = data["jobs"][-KEPT:]
+            return number
+
+        number = change(action)
+        if rules is None:
+            try:
+                rules = self.core.current_instructions()
+            except Exception:
+                rules = ""
+        try:
+            history = context(self.app.archive, session)
+        except Exception:
+            history = []
+        threading.Thread(target=self.work, args=(number, task, rules + WORKER, history), daemon=True).start()
+        if self.app is not None:
+            self.app.ui_queue.put(self.touch)
+        return number
+
+    def work(self, number, task, rules, history):
+        try:
+            try:
+                import jarvis_attach
+
+                model = jarvis_attach.MODEL
+            except Exception:
+                model = "gpt-5.6-luna"
+            client = self.core.client.with_options(timeout=300, max_retries=0)
+            result = client.responses.create(model=model, instructions=rules, input=history + [{"role": "user", "content": task}],
+                                             tools=[{"type": "web_search"}], store=False, max_output_tokens=6000)
+            answer = (result.output_text or "").strip()
+            if not answer:
+                raise ValueError("пустой ответ")
+            self.results.put((number, task, "ok", answer))
+        except Exception as error:
+            code = getattr(error, "status_code", None)
+            reason = {429: "превышен лимит запросов или исчерпан баланс API", 401: "не подошёл ключ OpenAI", 403: "нет доступа к модели или поиску"}.get(code, "запрос не завершён — проверьте подключение")
+            self.results.put((number, task, "error", reason))
+
+    def drain(self):
+        """Готовые фоновые работы: записать ответ в тему, поставить отметку, сказать строкой."""
+        while True:
+            try:
+                number, task, kind, value = self.results.get_nowait()
+            except queue.Empty:
+                return
+            job = next((job for job in load()["jobs"] if job["id"] == number), None)
+            if job is None or job["state"] != "running":            # отменена, пока шла
+                continue
+            archive, saved = self.app.archive, kind == "ok"
+            if saved:
+                try:
+                    record(archive, job["session"], task, value)
+                except Exception as error:
+                    saved, value = False, f"ответ не сохранён в архив ({type(error).__name__})"
+            viewing = pchat().current(archive) == job["session"]
+
+            def action(data):
+                for other in data["jobs"]:
+                    if other["id"] == number:
+                        other.update(state="done" if saved else "failed", finished=datetime.now().isoformat(timespec="seconds"), error="" if saved else str(value)[:200])
+                if saved and not viewing and job["session"] not in data["unread"]:
+                    data["unread"].append(job["session"])
+            change(action)
+            self.touch()
+            if self.locked():
+                continue
+            if saved and viewing and not getattr(self.app, "busy", False):
+                self.render(job["project"])
+            elif saved:
+                self.note(f"Фоновая работа готова · {job['title']}")
+                if not getattr(self.app, "busy", False):
+                    self.app.append_message("assistant", f"Фоновая работа «{job['title']}» готова. Она в своей теме: значок «Темы» в заголовке чата или «Открой тему {job['title']}».")
+            else:
+                self.note(f"Фоновая работа не вышла · {job['title']}")
+                if not getattr(self.app, "busy", False):
+                    self.app.append_message("assistant", f"Фоновая работа «{job['title']}» не вышла: {value}. Повторить — «Повтори фоновую работу {number}».")
+
+    # -- слежение --
+    def poll(self):
+        app = self.app
+        try:
+            if app.stop_event.is_set():
+                return
+            if self.locked():
+                if self.panel.visible:
+                    self.panel.hide()
+            else:
+                self.drain()
+                if self.pending is not None and not getattr(app, "busy", False):
+                    self.settle()
+                if self.panel.visible:
+                    self.panel.draw()
+            badge = self.count()
+            if badge != self.badge:
+                self.badge = badge
+                self.touch()
+        except Exception as error:
+            print("Threads:", type(error).__name__, str(error)[:200])
+        try:
+            app.root.after(350, self.poll)
+        except Exception:
+            pass
+
+    def count(self):
+        """Сколько тем ждут внимания: (идёт работ, готово и не прочитано)."""
+        if self.locked():
+            return (0, 0)
+        data = load()
+        return (sum(1 for job in data["jobs"] if job["state"] == "running"), len(data["unread"]))
+
+    # -- команды владельца --
+    def command(self, text, dry=False):
+        """Ответ на команду о темах и фоновых работах или None, если это не она."""
+        if type(text) is not str or len(text) > TASK + 200:
+            return None
+        raw = NAME.sub("", text.strip()).strip()
+        clean = raw.strip(" \t.!?…")
+        if not clean:
+            return None
+        archive = self.app.archive if self.app is not None else None
+        if archive is None:
+            return None
+        api = projects()
+        try:
+            if pchat().handle(raw, dry=True) is not None:           # «Открой чат проекта …», «Общий чат» — дело чата проекта
+                return None
+        except Exception:
+            pass
+        ui = (lambda call: None) if dry or self.app is None else self.app.ui_queue.put
+        later = (lambda action: None) if dry else (lambda action: setattr(self, "pending", action))
+        probe = "[проба] " if dry else ""
+
+        if HELP.match(clean):
+            return ("Темы — это ваши разговоры по проектам. «Темы» — список; «Новая тема: название» — чистый лист; «Открой тему …» — вернуться; "
+                    "«Продолжим вчерашнее» — туда, где остановились. «В фоне: задача» — работа отдельно от разговора, до трёх сразу; «Фоновые работы» — что идёт.")
+        if LIST.match(clean):
+            items = topics(archive)
+            self.listed = items
+            ui(lambda: self.panel.show())
+            if not any(item["count"] or item["job"] for item in items):
+                return "Тем пока нет: первая появится с первым разговором. «Новая тема: название» — начать."
+            names = "; ".join(f"{index}) «{item['title']}»" for index, item in enumerate(items[:3], 1))
+            return f"{probe}Открыл список тем — всего {len(items)}. Последние: {names}. Выберите щелчком или скажите «Открой тему …»."
+        found = NEW.match(clean) or PLAIN_NEW.match(clean)
+        if found:
+            named = next((group for group in found.groups() if group), "")
+            title = tidy(named)
+            if named and not title:
+                return "Название темы не подошло: в нём не должно быть паролей и кодов. Скажите «Новая тема: название»."
+            project = api.active()
+            later(("new", project, title))
+            place = f"в проекте «{project}»" if project else "в общем чате"
+            return f"{probe}Начинаю новую тему {place}" + (f" — «{title}»" if title else "") + ". Прежний разговор остаётся в «Темах»."
+        found = BACK.match(clean)
+        if found:
+            word = next(group for group in found.groups() if group).casefold()
+            items = [item for item in topics(archive) if not item["current"] and item["count"]]
+            if not items:
+                return "Других тем пока нет — возвращаться некуда. Все разговоры будут в «Темах»."
+            target = items[0]
+            if word.startswith("вчера"):
+                yesterday = (datetime.now() - timedelta(days=1)).date()
+                target = next((item for item in items if item["when"] and item["when"].date() == yesterday), None) or next((item for item in items if item["when"] and item["when"].date() < datetime.now().date()), None)
+                if target is None:
+                    return "Вчера и раньше разговоров в списке нет. «Темы» — всё, что есть."
+            later(("open", target["session"], target["project"]))
+            tail = f" Последнее, о чём вы просили: «{target['last']}»." if target["last"] else ""
+            return f"{probe}Открываю тему «{target['title']}» ({where(target)}, {short(target['when']) or 'без даты'}).{tail}"
+        if HIDDEN.match(clean):
+            items = [item for item in topics(archive, everything=True) if item["hidden"]]
+            return ("Скрытые темы: " + "; ".join(f"«{item['title']}»" for item in items[:12]) + ". Вернуть — «Верни тему …».") if items else "Скрытых тем нет."
+        found = UNHIDE.match(clean)
+        if found:
+            item = pick([item for item in topics(archive, everything=True) if item["hidden"]], found[1])
+            if item is not None:
+                if not dry:
+                    self.hide_topic(item["session"], False)
+                return f"{probe}Вернул тему «{item['title']}» в список."
+        found = OPEN.match(clean)
+        if found:
+            items = topics(archive)
+            item = pick(self.listed if found[2].strip().isdigit() and self.listed else items, found[2])
+            if item is None:
+                if not found[1].casefold().startswith("тем"):      # «открой чат в телеграме» — не про темы JARVIS
+                    return None
+                return f"Темы «{tidy(found[2], 40) or found[2][:40]}» в списке нет. «Темы» — посмотреть все."
+            if item["current"]:
+                return f"Вы уже в теме «{item['title']}»."
+            later(("open", item["session"], item["project"]))
+            tail = f" Последнее, о чём вы просили: «{item['last']}»." if item["last"] else ""
+            return f"{probe}Открываю тему «{item['title']}» ({where(item)}).{tail}"
+        if WHERE.match(clean):
+            item = next((item for item in topics(archive) if item["current"]), None)
+            return f"Сейчас тема «{item['title']}», {where(item)}. «Темы» — весь список." if item else "Сейчас чистый лист. «Темы» — весь список."
+        found = RENAME.match(clean)
+        if found:
+            title = tidy(found[1])
+            if not title:
+                return "Название не подошло: в нём не должно быть паролей и кодов."
+            number = pchat().current(archive)
+            if not dry:
+                change(lambda data: data["titles"].__setitem__(str(number), title))
+                ui(self.touch)
+            return f"{probe}Тема теперь называется «{title}»."
+        found = HIDE.match(clean)
+        if found:
+            items = topics(archive)
+            item = pick(items, found[1]) if found[1] else next((item for item in items if item["current"]), None)
+            if item is None:
+                return "Такой темы в списке нет. «Темы» — посмотреть все."
+            if not dry:
+                self.hide_topic(item["session"], True)
+            return f"{probe}Убрал тему «{item['title']}» из списка. Сама переписка цела: «Скрытые темы», «Верни тему {item['title']}»."
+        if JOBS.match(clean):
+            jobs = load()["jobs"]
+            if not jobs:
+                return "Фоновых работ не было. Начать — «В фоне: задача»."
+            words = {"running": "идёт", "done": "готова", "failed": "не вышла", "cancelled": "отменена", "interrupted": "прервана перезапуском"}
+            rows = [f"{job['id']}) «{job['title']}» — {words[job['state']]}" + (f" ({job['error']})" if job["error"] else "") for job in jobs[-6:][::-1]]
+            return "Фоновые работы: " + "; ".join(rows) + ". Готовое лежит в своей теме — «Темы»."
+        found = CANCEL.match(clean)
+        if found:
+            jobs = self.running()
+            job = next((job for job in jobs if not found[1] or job["id"] == int(found[1])), None)
+            if job is None:
+                return "Такой фоновой работы сейчас нет. «Фоновые работы» — список."
+            if not dry:
+                change(lambda data: [other.update(state="cancelled", finished=datetime.now().isoformat(timespec="seconds")) for other in data["jobs"] if other["id"] == job["id"]])
+                ui(self.touch)
+            return f"{probe}Отменил фоновую работу «{job['title']}»: её ответ не сохранится."
+        found = AGAIN.match(clean)
+        if found:
+            jobs = [job for job in load()["jobs"] if job["state"] in ("failed", "interrupted", "cancelled") and job["task"]]
+            job = next((job for job in reversed(jobs) if not found[1] or job["id"] == int(found[1])), None)
+            if job is None:
+                return "Повторять нечего: прерванных и несостоявшихся фоновых работ нет."
+            if len(self.running()) >= LIMIT:
+                return f"Сейчас идёт {LIMIT} фоновые работы — это предел. Дождитесь одной из них."
+            if not dry:
+                change(lambda data: data["titles"].setdefault(str(job["session"]), job["title"]))
+                self.launch(job["task"], job["session"], job["project"], job["title"])
+            return f"{probe}Запустил заново фоновую работу «{job['title']}»."
+        found = BG.match(raw.strip())
+        if found:
+            task = found[2].strip()
+            if len(task) < 4:
+                return "После «В фоне:» назовите задачу — что сделать."
+            if PRIVATE.search(task):
+                return "В фоновую работу не беру задачи с паролями и кодами. Скажите её без них."
+            if len(self.running()) >= LIMIT:
+                return f"Сейчас идёт {LIMIT} фоновые работы — это предел. «Фоновые работы» — что идёт; дождитесь одной из них."
+            if found[1]:
+                item = pick(topics(archive), found[1])
+                if item is None:
+                    return f"Темы «{tidy(found[1], 40) or found[1][:40]}» в списке нет. «Темы» — посмотреть все."
+                if item["job"] == "running":
+                    return f"В теме «{item['title']}» уже идёт фоновая работа — дождитесь её."
+                session, project, title = item["session"], item["project"], item["title"]
+            else:
+                project, title = api.active(), tidy(task) or "Фоновая работа"
+                if dry:
+                    session = 0
+                else:
+                    with GATE:
+                        session = fresh(archive, project)
+                        if session == pchat().current(archive):      # текущий чистый лист не занимаем — берём следующий номер
+                            change(lambda data: data["titles"].setdefault(str(session), "Новая тема"))
+                            session = fresh(archive, project)
+                        change(lambda data: data["titles"].__setitem__(str(session), title))
+            if not dry:
+                self.launch(task, session, project, title)
+            return (f"{probe}Взял в работу в фоне — тема «{title}» ({'проект «' + project + '»' if project else 'общий чат'}). "
+                    "Продолжайте разговор: когда закончу, отмечу тему в «Темах». Это ответ и поиск в интернете, без действий на компьютере.")
+        return None
+
+
+# ---- подключение -----------------------------------------------------------------------------------------------
+
+def dock_button(hub):
+    """Значок «Темы» в заголовке окна «Чат» вида «Док»: три строки списка и точка, когда что-то ждёт внимания."""
+    view = getattr(hub.app, "jarvis_dock", None)
+    if view is None or getattr(view.fill_chat, "jarvis_threads", False):
+        return False
+    import jarvis_dock as dock
+
+    base, c = view.fill_chat, view.canvas
+
+    def fill_chat(x, y, w, h, tag):
+        before = set(c.find_withtag(tag))
+        try:
+            if hub.locked():
+                hub.header = None
+                return base(x, y, w, h, tag)
+            wide, tall = 30, 24
+            base(x + wide + 8, y, w - wide - 8, h, tag)          # плашка проекта сдвигается вправо; строка состояния остаётся на месте
+            left = x + 18 + view.f["title"].measure(dock.TITLES["chat"]) + 12
+            top = y + (dock.TH - tall) // 2 + 1
+            hot = view.spot("chat", left, top, left + wide, top + tall, "threads", hub.panel.toggle, "ТЕМЫ · ПРОЕКТЫ И ПРОШЛЫЕ РАЗГОВОРЫ")
+            lit = hot or hub.panel.visible
+            c.create_image(left, top, image=view.photo_of(("pill", wide, tall, "plain", lit), lambda: dock.capsule(wide, tall, "plain", lit)), anchor="nw", tags=tag)
+            ink = "#ffffff" if lit else "#ffd694"
+            for row in (-5, 0, 5):
+                c.create_line(left + 9, top + tall / 2 + row, left + wide - 9, top + tall / 2 + row, fill=ink, width=1.6, tags=tag)
+            running, unread = hub.badge or (0, 0)
+            if running or unread:
+                c.create_oval(left + wide - 9, top - 1, left + wide - 1, top + 7, fill="#ffb14a" if unread else "#e8912d", outline=str(c["bg"]), tags=tag)
+            edge, status = left + wide, set(c.find_withtag("dchat_status"))
+            for item in set(c.find_withtag(tag)) - before - status:          # где кончаются плашки в заголовке
+                box = c.bbox(item)
+                if box and box[3] <= y + dock.TH + 2:
+                    edge = max(edge, box[2])
+            hub.header = (edge, x + w - 46)
+        except Exception as error:
+            print("Threads:", type(error).__name__, str(error)[:160])
+            view.spots["chat"] = [spot for spot in view.spots["chat"] if spot[4] != "chat:threads"]
+            for item in set(c.find_withtag(tag)) - before:
+                c.delete(item)
+            base(x, y, w, h, tag)
+
+    fill_chat.jarvis_threads = True
+    view.fill_chat = fill_chat
+    slow_base = view.slow
+
+    def slow(*args, **kwargs):
+        """После прежнего рисунка: строка состояния в заголовке чата не заходит на плашку проекта (значок тем сдвинул её вправо)."""
+        result = slow_base(*args, **kwargs)
+        try:
+            if hub.header is not None and "chat" in view.open:
+                edge, end = hub.header
+                room, font = end - edge - 12, view.f["tiny"]
+                words = c.itemcget("dchat_status", "text")
+                if words and font.measure(words) > room:
+                    full = " ".join(str(hub.app.status.get()).upper().split())
+                    c.itemconfigure("dchat_status", text=view.fit(full, font, room) if room > 36 else "")
+        except Exception:
+            pass
+        return result
+
+    slow.__dict__.update(getattr(slow_base, "__dict__", {}))
+    slow.jarvis_threads = True
+    view.slow = slow
+    view.dirty.add("chat")
+    return True
+
+
+def install(core=None, app=None, auto=None):
+    """Подключает темы и фоновые работы. Прежние файлы не меняются — дополнения только в памяти."""
+    pchat()
+    if app is not None and getattr(app, "jarvis_threads", None) is not None:
+        return app.jarvis_threads
+    hub = Hub(core, app, auto)
+    if app is not None:
+        app.jarvis_threads = hub
+
+    def interrupted(data):                                             # работы, которые шли при прошлом закрытии окна
+        for job in data["jobs"]:
+            if job["state"] == "running":
+                job.update(state="interrupted", finished=datetime.now().isoformat(timespec="seconds"))
+    try:
+        if STORE.is_file():
+            change(interrupted)
+    except Exception as error:
+        print("Threads:", type(error).__name__, str(error)[:160])
+
+    if auto is not None and not getattr(auto.handle, "jarvis_threads", False):
+        original = auto.handle
+
+        def handle_threads(text, files=()):
+            if not files and app is not None and getattr(app, "archive", None) is not None:
+                try:
+                    reply = None if locked() else hub.command(text)
+                except Exception as error:
+                    print("Threads:", type(error).__name__, str(error)[:200])
+                    reply = None
+                if reply is not None:
+                    return reply
+            return original(text, files)
+
+        handle_threads.__dict__.update(getattr(original, "__dict__", {}))
+        handle_threads.jarvis_threads = True
+        auto.handle = handle_threads
+    if core is not None and not getattr(core.current_instructions, "jarvis_threads", False):
+        instructions = core.current_instructions
+
+        def current_instructions():
+            text = instructions()
+            try:
+                if not locked():
+                    jobs = [job["title"] for job in load()["jobs"] if job["state"] == "running"]
+                    text += RULE + (" Сейчас в фоне идёт: " + "; ".join(f"«{title}»" for title in jobs) + "." if jobs else "")
+            except Exception:
+                pass
+            return text
+
+        current_instructions.__dict__.update(getattr(instructions, "__dict__", {}))
+        current_instructions.jarvis_threads = True
+        core.current_instructions = current_instructions
+    if app is not None and getattr(app, "archive", None) is not None:
+        try:
+            dock_button(hub)
+        except Exception as error:
+            print("Threads:", type(error).__name__, str(error)[:160])
+
+        def hotkey(event):                                              # Ctrl+T при любой раскладке
+            if event.keycode == 84 and not hub.locked():
+                hub.panel.toggle()
+                return "break"
+
+        app.root.bind("<Control-KeyPress>", hotkey, add="+")
+        try:
+            app.entry.bind("<Control-KeyPress>", hotkey, add="+")     # в поле ввода — раньше, чем встроенное Ctrl+T текста
+        except Exception:
+            pass
+        app.root.after(1200, hub.poll)
+    return hub
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.path[:0] = [str(Path(__file__).resolve().parent)]
+    import jarvis_agent
+
+    class Quiet:
+        pass
+
+    quiet = Quiet()
+    quiet.ui_queue = queue.Queue()
+    if len(sys.argv) > 2 and sys.argv[1] == "say":          # как понята фраза: на пустом пробном архиве, настоящая переписка не читается
+        import tempfile
+
+        folder = Path(tempfile.mkdtemp(prefix="jarvis_threads_"))
+        STORE = folder / "темы.json"
+        quiet.archive = jarvis_agent.DialogueArchive(folder)
+        hub = Hub(None, quiet, None)
+        hub.panel = None
+        print(hub.command(" ".join(sys.argv[2:]), dry=True) or "не команда о темах — пойдёт прежним путём")
+    else:                                                    # только счёт, без названий и без записи
+        archive = jarvis_agent.DialogueArchive()
+        with closing(archive.connect()) as db:
+            numbers = [row[0] for row in db.execute("SELECT DISTINCT session FROM chat").fetchall() if type(row[0]) is int]
+        table = blocks()
+        print(f"Разговоров в архиве: {len(numbers)}; фоновых работ в записи: {len(load()['jobs'])}")
+        print(f"  Общий чат: {sum(1 for number in numbers if number < pchat().BASE)}")
+        for base, name in sorted(table.items(), key=lambda pair: pair[1].casefold()):
+            print(f"  {name}: {sum(1 for number in numbers if base <= number < base + pchat().BLOCK)}")

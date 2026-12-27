@@ -1,6 +1,6 @@
 {
  "channel": "stable",
- "date": "2026-12-25",
+ "date": "2026-12-27",
  "files": {
   "app/assets/core.png": {
    "sha256": "abf9ad8c5171438a55e765f31acb986dd911f0c35bcaa516a7282331f854de8f",
@@ -31,12 +31,16 @@
    "size": 13483496
   },
   "app/core_look3d.py": {
-   "sha256": "19fbcc0a99f00ece590932a95371ee255b1c1edc8d65e4fb1727f6a23c6c8e77",
-   "size": 3211
+   "sha256": "b4f7666200f18f39cf2f79f500e0a3513a98004fa0d5fc5aad80e5b59f252adc",
+   "size": 3527
   },
   "app/core_widget.py": {
-   "sha256": "8848de3fd8feaefb73eb4a606d0060c064c0a0c55f6cbfdaed9cb8b3180f0415",
-   "size": 20611
+   "sha256": "08f86cc6285d3eaa39c615878852d88da4731c7ad899c574c73835cf5b827c15",
+   "size": 21000
+  },
+  "app/guide.md": {
+   "sha256": "ec5eee30983eaffbf24aa865ecc548ba6fc8bf54a9763444a3d02dcd0c65a535",
+   "size": 51084
   },
   "app/jarvis.py": {
    "sha256": "056172b0bf5c3c9c7136e8a605a5968c2456c0e3c7e45abf2601b1242892d19f",
@@ -47,7 +51,7 @@
    "size": 9154
   },
   "app/jarvis_agent.py": {
-   "sha256": "5693daccf7c609006564b7dcac62be348b09d386a8f72873addc5e32f58b7092",
+   "sha256": "123c01fc7c5d77152f446f9183c4e93e28c2a662f948d1e147af8def882fc7d3",
    "size": 80369
   },
   "app/jarvis_arrive.py": {
@@ -55,8 +59,8 @@
    "size": 42216
   },
   "app/jarvis_attach.py": {
-   "sha256": "9018955bde7bf554cbec4ea01cdfda2e902513010ff45d49f23a1ae0e2372196",
-   "size": 68594
+   "sha256": "8fabf0ee6610ccbd11443f6166e1264678bfa9c96c3da7696ca71ed988e3e361",
+   "size": 71709
   },
   "app/jarvis_auto.py": {
    "sha256": "2a350f7ed100e9bb75544cb635322a30a2a44649e5deb2d0dc21fc11570446bd",
@@ -69,6 +73,10 @@
   "app/jarvis_brief.py": {
    "sha256": "fd0c6237af0c5ce2c0e7a948ba88fe25b1a27c8ce187007b845985b20c688243",
    "size": 20446
+  },
+  "app/jarvis_courier.py": {
+   "sha256": "c94e5235bb3016739dfd1ca7e97188220b45e6c29ce64f1098bd6727006e16d2",
+   "size": 47235
   },
   "app/jarvis_create.py": {
    "sha256": "72560d054f0a9398cfaaa722c0c4920ddfa728f447c5f2b693890fc11bb64cf5",
@@ -122,6 +130,10 @@
    "sha256": "62be57da32d95c9e24bd3277c7f99dc7334d68ed1d4b1c28cc107420f053ff12",
    "size": 90050
   },
+  "app/jarvis_flow.py": {
+   "sha256": "5bb243c2adf95d6ea0502253d34c1aaca636ba39fe049705da71de8f918f335e",
+   "size": 36039
+  },
   "app/jarvis_future.py": {
    "sha256": "c59c58a495d1cdc8c6656a43e8b3be975234402afd2ec441e2e91968031e5a2f",
    "size": 69472
@@ -147,8 +159,8 @@
    "size": 46185
   },
   "app/jarvis_health.py": {
-   "sha256": "5c611e9ed96813bb486ecc0aca0982228c3adcecf1daea7248879e3aaaff1337",
-   "size": 18137
+   "sha256": "84558e02bad6e7c2ea861d2afa8fe9a0cb7a892e857a95c40f2d8c4d2c56b215",
+   "size": 18656
   },
   "app/jarvis_hologram.py": {
    "sha256": "df7dba20e1533466ee9a96d55a14aeb2383fd30342afb1fc71a5740a35dcd83e",
@@ -202,6 +214,10 @@
    "sha256": "f983e45aed6784c85bb5294339db379ae65ad3bb530869f00446f035fb2b84a3",
    "size": 27932
   },
+  "app/jarvis_permit.py": {
+   "sha256": "1fd7990bf2ba06e2b7c9675f3e2b373a509ee046ae441f9f21db9f3dbea2ca08",
+   "size": 57565
+  },
   "app/jarvis_pfiles.py": {
    "sha256": "4b2a96bdbebe39dfe3282544a9b3ccf671bd85574da9b2c82cb04a86b381fece",
    "size": 50397
@@ -221,6 +237,10 @@
   "app/jarvis_plugins.py": {
    "sha256": "67e4a5de88cf38358b896e00d4ee11fdbf45ac952538d8f48301686217b3c8eb",
    "size": 31778
+  },
+  "app/jarvis_polish.py": {
+   "sha256": "b1583c6355aee19463f91fd522241b8cd9421ea95c330da2312e44047b9e7e9c",
+   "size": 51015
   },
   "app/jarvis_profile.py": {
    "sha256": "06ac06662b66becec99d7da7cad53f02a6066419d9e8550161ab24cb6189d0cd",
@@ -245,6 +265,10 @@
   "app/jarvis_retouch.py": {
    "sha256": "aa48311d42d3ec71926a761bc619ee67484b217cb741e07c96d6f59b2b16338f",
    "size": 16897
+  },
+  "app/jarvis_savvy.py": {
+   "sha256": "67cb9c4699882072aa21ec007e0ac0172f41fd0d28a6dff7c402a608d4de1a75",
+   "size": 54062
   },
   "app/jarvis_scene.py": {
    "sha256": "9e9fe3a62fcaa94c282cab5c602e8d91c8a7cb0a0a78558efcd60ef0a8bbd1bd",
@@ -274,6 +298,10 @@
    "sha256": "4ca26bf53bad9772174b3f7a4ccac904d1bd8700eec7f6a6248d68104b09f84e",
    "size": 23645
   },
+  "app/jarvis_sources.py": {
+   "sha256": "7d49f310f07afd69b81715d2a7a1709f8597f373f79bd217454a08ddb47766c3",
+   "size": 46066
+  },
   "app/jarvis_speech.py": {
    "sha256": "36eafc888399105a6ea838fd86b2a8d455ab54518e12e44bba00698f30d66d57",
    "size": 17708
@@ -290,13 +318,25 @@
    "sha256": "38e369a8c2b0b3089c1577c82129827c6dbde63071ab6d550b09543943c066f1",
    "size": 42977
   },
+  "app/jarvis_tact.py": {
+   "sha256": "ed81101056260008998bbfbbec8998c961155e8b919052a17c1db59920945010",
+   "size": 14767
+  },
   "app/jarvis_takeover.py": {
    "sha256": "71edb43645eae0e5ccc7b8ca4ba25bb769b8f5248216d51c402b15d49b8071a9",
    "size": 30974
   },
+  "app/jarvis_tasks.py": {
+   "sha256": "fc87b0d7c374caf59e7804073d7049894edbaf7ddb6ac891e081a5f077ea90cd",
+   "size": 47040
+  },
   "app/jarvis_tests.py": {
    "sha256": "67217981adfb54b6278b3d9d8a8d182f3ab9e0535c8f9c2e732860f99abf5df5",
    "size": 8132
+  },
+  "app/jarvis_threads.py": {
+   "sha256": "9342d7272c9f1eb0fe4d724cd144ccdaf189147ca71dff5ae68d655b9cc6e56e",
+   "size": 69327
   },
   "app/jarvis_update.py": {
    "sha256": "b3c8cb5a906576c8d2a1bd784e8dcee9629e7e2f6c5e9c028d5529f3507d4674",
@@ -307,12 +347,12 @@
    "size": 7631
   },
   "app/jarvis_version.json": {
-   "sha256": "d801aa29a7b6deb29f7bbc223ce5f763b6b6b3efb34d3b3d47ae0ac83a12559a",
-   "size": 4139
+   "sha256": "cb9b8d4d91d7bf91d5bfe72783b86e8256f45639513aa85b92b952aea41a5702",
+   "size": 5965
   },
   "app/jarvis_version.py": {
-   "sha256": "6d7cc4b591d272dd6b26180459b2e6aceeb5d8f32f6245fd331d6671b1adc2d3",
-   "size": 10965
+   "sha256": "ad10993faaa748e0b2dc7e0ad527639dd094dbd1655c0e388f6198d0e4fb02ae",
+   "size": 11703
   },
   "app/jarvis_video.py": {
    "sha256": "b957bb48a11edf9b505acbd52e49804b5294fbc43a257f39f65929b5478ff89d",
@@ -335,8 +375,8 @@
    "size": 29464
   },
   "app/product.json": {
-   "sha256": "8afa1b274904d315afd774986965f98c11f00b29f672af3f7973c4b55fc6379a",
-   "size": 787
+   "sha256": "3a108f2a149fd9beacb8bed4862160b1bd5a1f8c97de381866011b3f38969f85",
+   "size": 1438
   },
   "app/vosk-model-small-ru-0.22/README": {
    "sha256": "b662517cacda14945e159538d6dd8faff23bd706e024c4fb338b6013c9939b9e",
@@ -398,12 +438,15 @@
  "installer": null,
  "min_version": "1.0.0",
  "notes": [
-  "Первая отдельная версия: знакомство с новым владельцем, чистая память, свои ключи.",
-  "Настройки, окно памяти, резервная копия и сброс профиля.",
-  "Локальный «мозг» через Ollama как бесплатная замена OpenAI.",
-  "Система обновлений: проверка подписи, загрузка только изменённых файлов, копия и откат."
+  "Файлы обычными словами: «скопируй картинку из загрузок на рабочий стол», «перенеси её в документы» — без облака, с проверкой результата.",
+  "Разрешения карточкой с кнопками вместо кода; согласие словами «да», «даю добро», «отмена».",
+  "Голос не читает вслух ссылки, пути и коды. «Задачи» и «Полная диагностика».",
+  "Темы: список прошлых разговоров и возврат в любой; «В фоне: задача» — до трёх работ сразу.",
+  "Смекалка: ответ вместо «достигнут лимит шагов», знание себя, поиск картинки по описанию.",
+  "Поиск по нескольким сайтам с сильным источником по теме; карточка хода долгой работы; отделка окна.",
+  "«Версия» теперь называет номер выпуска: JARVIS 1.1."
  ],
  "product": "JARVIS",
  "runtime": "af54165b5ab0ddf54c51803a6dacaca9",
- "version": "1.0.0"
+ "version": "1.1.0"
 }

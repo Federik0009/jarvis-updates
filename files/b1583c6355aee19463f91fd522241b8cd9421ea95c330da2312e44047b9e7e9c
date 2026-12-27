@@ -1,0 +1,930 @@
+"""Отделка окна JARVIS: тот же вид «Док», те же цвета и то же ядро — но без «дешёвых» мелочей.
+
+Что меняется (только оформление, в памяти работающего окна; прежние файлы не правятся):
+  1. Переписка: **жирный**, *курсив*, `код`, заголовки «# …», списки «- …», цитаты и линии показываются настоящим
+     оформлением, без звёздочек и решёток. Текст владельца не трогается.
+  2. Время у реплик — одного короткого вида: «18:16», вчерашние — «вчера 18:16», старые — «24.12 18:16».
+  3. Плашка «ПРОЕКТЫ» больше не лежит поверх текста: в виде «Док» она стоит в заголовке окна «Чат».
+  4. Ядро видно целиком: окна «Развитие» и «Компьютер» стали узкими полосами сверху и снизу, ядро стоит между ними.
+  5. Три уровня рамок: окно — едва заметная кромка и чуть более светлое стекло; окно впереди — яркая кромка;
+     кнопки — заливкой, без рамок.
+  6. Окно «Проект» не пустует: под файлами — последние заметки или настройки проекта, без проекта — что он даёт.
+  7. Студия: плитки одного размера, ровными рядами; у видео — его первый кадр со значком «пуск»; дата — в подсказке.
+  8. В окнах три размера шрифта: заголовок и текст 13, мелкая подпись 11 (крупные цифры — отдельно).
+  9. Больше воздуха: поля в переписке, отступ над каждой репликой.
+ 10. «Мозг» знает, чем JARVIS занят: пока идёт видео, картинка или поручение, план из «Хода работы» и последняя
+     просьба владельца добавляются к правилам ответа — на вопрос своими словами он отвечает по делу.
+
+Команды владельца: «Выключи отделку» / «Включи отделку» (действует после перезапуска окна), «Отделка» — состояние.
+Выбор хранится в Documents\\JARVIS\\отделка.json. Отключить совсем: переименовать этот файл.
+
+Безопасность (не ослаблять): модуль ничего не выполняет по словам из переписки или из сети. Кнопки делают то же,
+что и раньше: вписывают команду в поле или открывают редактор проекта — со всеми проверками, охраной и вопросами «да».
+Под замком плашка проекта и подсказки проекта не рисуются. Единственная программа, которую модуль запускает сам, —
+ffmpeg с готовыми аргументами, чтобы взять один кадр из видео, и только из папки «Студия». В окно «Проект» попадает
+то же, что уже показывает команда «Проект» (заметки и настройки, прошедшие проверку на секреты). «Мозгу» передаётся
+только план идущей работы и последняя просьба владельца, под замком — ничего; журнал сторожа входов не читается.
+На диск пишет только свой выключатель, в сеть не ходит.
+Подключается из jarvis_attach.install() после «Хода работы», перед охраной.
+"""
+import datetime
+import io
+import json
+import math
+import re
+import subprocess
+import sys
+import time
+import tkinter as tk
+from pathlib import Path
+
+HOME = Path.home()
+PACKAGES = Path(__file__).resolve().parent / "packages"
+STORE = HOME / "Documents/JARVIS/отделка.json"
+PANEL, INPUT = "#0e1219", "#151b24"          # стекло окна и поле ввода: чуть светлее прежних, тот же тон
+GROWTH_H, COMPUTER_H = 96, 96                 # высота узких полос «Развитие» и «Компьютер»
+NAME = re.compile(r"^(?:джарвис|jarvis)[,\s]+", re.I)
+OFF = re.compile(r"^(?:выключи|отключи|убери)\s+отделку$")
+ON = re.compile(r"^(?:включи|верни)\s+отделку$")
+ASK = re.compile(r"^отделка$")
+
+# ---- переписка: разметка и время ------------------------------------------------------------------------------
+
+ROLES = ("user", "assistant", "JARVIS")
+HEAD = re.compile(r"^(Вы|Джарвис) · (.*)$")
+LONG = re.compile(r"^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)(?::\d\d)?(.*)$")
+FENCE = re.compile(r"^(?:```|~~~)[\w+#.-]{0,20}$")
+LINE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,}|={3,})$")
+TITLE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
+BULLET = re.compile(r"^(\s*)[-*+•]\s+(?=\S)")
+NUMBER = re.compile(r"^\s*\d{1,3}[.)]\s+\S")
+QUOTE = re.compile(r"^\s{0,3}>\s?")
+INLINE = re.compile(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*"                       # 1: жирный курсив
+                    r"|\*\*(?=\S)(.+?)(?<=\S)\*\*"                          # 2: жирный
+                    r"|(?<![\w`])`([^`\n]+)`(?!`)"                          # 3: код
+                    r"|(?<![\w*\\])\*(?![\s*])([^*\n]+?)(?<![\s*])\*(?![\w*])")  # 4: курсив
+MARKS = {1: ("md_bi", 3), 2: ("md_bold", 2), 3: ("md_code", 1), 4: ("md_it", 1)}
+
+
+def short_stamp(stamp, today=None):
+    """«2026-12-25 18:13:37» → «18:13»; вчера → «вчера 18:13»; раньше → «24.12 18:13». Прочее — как есть."""
+    found = LONG.match(str(stamp).strip())
+    if not found:
+        return str(stamp)
+    try:
+        day = datetime.date(int(found[1]), int(found[2]), int(found[3]))
+    except ValueError:
+        return str(stamp)
+    today = today or datetime.date.today()
+    clock = f"{found[4]}:{found[5]}"
+    if day == today:
+        lead = ""
+    elif day == today - datetime.timedelta(days=1):
+        lead = "вчера "
+    elif day.year == today.year:
+        lead = f"{day.day:02d}.{day.month:02d} "
+    else:
+        lead = f"{day.day:02d}.{day.month:02d}.{day.year % 100:02d} "
+    return lead + clock + found[6]
+
+
+def feed_tags(history):
+    """Виды оформления для переписки. Шрифт — тот же, что у ленты, только жирный, наклонный или мельче."""
+    from tkinter import font as fonts
+
+    base = fonts.Font(root=history, font=history.cget("font"))
+    family, size = base.actual("family"), int(base.actual("size")) or 11
+    step = 1 if size > 0 else -1
+    made = {"bold": fonts.Font(root=history, family=family, size=size, weight="bold"),
+            "it": fonts.Font(root=history, family=family, size=size, slant="italic"),
+            "bi": fonts.Font(root=history, family=family, size=size, weight="bold", slant="italic"),
+            "head": fonts.Font(root=history, family=family, size=size + step, weight="bold"),
+            "time": fonts.Font(root=history, family=family, size=size - 2 * step),
+            "code": fonts.Font(root=history, family="Consolas", size=size - step)}
+    history.jarvis_polish_fonts = made  # чтобы шрифты жили, пока живо окно
+    history.tag_configure("md_head", spacing1=7, spacing3=3)
+    history.tag_configure("md_time", font=made["time"], foreground="#8f7650")
+    history.tag_configure("md_bold", font=made["bold"], foreground="#ffe7c2")
+    history.tag_configure("md_it", font=made["it"])
+    history.tag_configure("md_bi", font=made["bi"], foreground="#ffe7c2")
+    history.tag_configure("md_h", font=made["head"], foreground="#ffcf85", spacing1=7, spacing3=3)
+    history.tag_configure("md_code", font=made["code"], foreground="#f0d3a0", background="#131820")
+    history.tag_configure("md_list", lmargin1=10, lmargin2=26)
+    history.tag_configure("md_list2", lmargin1=28, lmargin2=44)
+    history.tag_configure("md_num", lmargin1=10, lmargin2=30)
+    history.tag_configure("md_quote", lmargin1=14, lmargin2=14, foreground="#b9a888")
+    history.tag_configure("md_rule", foreground="#4c371e")
+    for tag in ("md_time", "md_bold", "md_bi", "md_h", "md_code"):
+        history.tag_raise(tag)
+    try:
+        history.tag_raise("sel")
+    except tk.TclError:
+        pass
+
+
+def dress_head(history, line, text):
+    found = HEAD.match(text)
+    if not found:
+        return
+    at = len(found[1])
+    if "md_time" in history.tag_names(f"{line}.{at + 1}"):
+        return  # уже оформлено
+    short = short_stamp(found[2])
+    if short != found[2]:
+        tags = history.tag_names(f"{line}.{at + 3}")
+        history.delete(f"{line}.{at + 3}", f"{line}.end")
+        history.insert(f"{line}.{at + 3}", short, tags)
+    history.tag_add("md_time", f"{line}.{at}", f"{line}.end")
+    history.tag_add("md_head", f"{line}.0", f"{line}.end+1c")
+
+
+def dress_inline(history, line):
+    for _ in range(3):  # вложенное: **жирный с `кодом`**
+        text = history.get(f"{line}.0", f"{line}.end")
+        if "*" not in text and "`" not in text:
+            return
+        found = list(INLINE.finditer(text))
+        if not found:
+            return
+        for match in reversed(found):
+            group = next(number for number in (1, 2, 3, 4) if match[number] is not None)
+            tag, wide = MARKS[group]
+            if "md_code" in history.tag_names(f"{line}.{match.start()}") and group != 3:
+                continue  # внутри кода звёздочки — это текст
+            history.delete(f"{line}.{match.end() - wide}", f"{line}.{match.end()}")
+            history.delete(f"{line}.{match.start()}", f"{line}.{match.start() + wide}")
+            history.tag_add(tag, f"{line}.{match.start()}", f"{line}.{match.start() + len(match[group])}")
+
+
+def dress_body(history, line, text, state):
+    """Одна строка ответа JARVIS. Возвращает True, если строка убрана целиком (ограда кода)."""
+    at, clean = f"{line}.0", text.strip()
+    if FENCE.match(clean):
+        state["fence"] = not state["fence"]
+        history.delete(at, f"{line}.end+1c")
+        return True
+    if state["fence"] or (clean.startswith("|") and clean.endswith("|") and len(clean) > 2):
+        history.tag_add("md_code", at, f"{line}.end")
+        return False
+    if not clean or "md_rule" in history.tag_names(at):
+        return False
+    if LINE.match(clean):
+        history.delete(at, f"{line}.end")
+        history.insert(at, "─" * 28, ("md_rule",))
+        return False
+    found = TITLE.match(text)
+    if found:
+        history.delete(f"{line}.{found.end(1)}", f"{line}.end")
+        history.delete(at, f"{line}.{found.start(1)}")
+        history.tag_add("md_h", at, f"{line}.end+1c")
+    else:
+        found = BULLET.match(text)
+        if found:
+            deep = len(found[1].expandtabs(4)) >= 2
+            tags = tuple(tag for tag in history.tag_names(f"{line}.{found.end()}") if tag != "sel")
+            history.delete(at, f"{line}.{found.end()}")
+            history.insert(at, "•  ", tags)
+            history.tag_add("md_list2" if deep else "md_list", at, f"{line}.end+1c")
+        elif NUMBER.match(text):
+            history.tag_add("md_num", at, f"{line}.end+1c")
+        else:
+            found = QUOTE.match(text)
+            if found:
+                history.delete(at, f"{line}.{found.end()}")
+                history.tag_add("md_quote", at, f"{line}.end+1c")
+    dress_inline(history, line)
+    return False
+
+
+def dress(history, start="1.0"):
+    """Оформляет ленту от места start до конца: время в шапках реплик и разметку в ответах JARVIS."""
+    was = str(history.cget("state"))
+    follow = history.yview()[1] >= 0.98
+    history.configure(state="normal")
+    try:
+        line = int(str(history.index(start)).split(".")[0])
+        role, state = None, {"fence": False}
+        while line <= int(str(history.index("end-1c")).split(".")[0]):
+            text = history.get(f"{line}.0", f"{line}.end")
+            tags = history.tag_names(f"{line}.0") if text else ()
+            if any(tag in tags for tag in ROLES) and HEAD.match(text):
+                role, state = ("user" if "user" in tags else "assistant"), {"fence": False}
+                dress_head(history, line, text)
+            elif role == "assistant" and "pchat" not in tags:
+                if dress_body(history, line, text, state):
+                    continue
+            line += 1
+    finally:
+        history.configure(state=was)
+    if follow:
+        history.see("end")
+
+
+def feed_install(app):
+    """Новые реплики, прежняя история и чат проекта — всё проходит через одно оформление."""
+    history = app.history
+    feed_tags(history)
+
+    def safe(start):
+        try:
+            dress(history, start)
+        except Exception as error:
+            print("Polish:", type(error).__name__, str(error)[:160])
+
+    known = app.append_message
+
+    def append_message(role, text, *args, **kwargs):
+        try:
+            start = history.index("end-1c")
+        except tk.TclError:
+            start = None
+        result = known(role, text, *args, **kwargs)
+        if start is not None:
+            safe(start)
+        return result
+
+    append_message.__dict__.update(getattr(known, "__dict__", {}))
+    append_message.jarvis_polish = True
+    app.append_message = append_message
+    chat = getattr(app, "jarvis_pchat", None)
+    if chat is not None and not getattr(chat.render, "jarvis_polish", False):
+        render = chat.render
+
+        def polished(*args, **kwargs):
+            result = render(*args, **kwargs)
+            safe("1.0")
+            return result
+
+        polished.jarvis_polish = True
+        chat.render = polished
+    safe("1.0")
+
+
+# ---- рисунки вида «Док» ---------------------------------------------------------------------------------------
+
+def blend(a, b, part):
+    return tuple(round(x + (y - x) * part) for x, y in zip(a, b))
+
+
+def colour(value):
+    value = value.lstrip("#")
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def plate(w, h, front=False):
+    """Стекло окна. Обычное окно — едва заметная кромка; окно впереди — яркая кромка и светлая черта у заголовка."""
+    from PIL import Image, ImageDraw
+    import jarvis_dock as dock
+
+    k, r = 2, 14
+    big = (w * k, h * k)
+    glass, amber = colour(PANEL), (255, 190, 110)
+    mask = Image.new("L", big, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, big[0] - 1, big[1] - 1], radius=r * k, fill=255)
+    body = Image.new("RGBA", big, glass + (255,))
+    sheen = Image.linear_gradient("L").resize(big).point(lambda v: max(0, 16 - v // 6))
+    body.paste(Image.new("RGBA", big, amber + (255,)), (0, 0), sheen)
+    body.putalpha(mask.point(lambda v: v * 240 // 255))
+    pen = ImageDraw.Draw(body)
+    edge = (226, 146, 58, 255) if front else blend(glass, amber, 0.16) + (255,)
+    pen.rounded_rectangle([0, 0, big[0] - 1, big[1] - 1], radius=r * k, outline=edge, width=k if front else max(1, k - 1))
+    if front:
+        pen.line([(r * k, k // 2), (min(big[0] - r * k, (r + w * 0.2) * k), k // 2)], fill=(255, 208, 132, 255), width=k + 1)
+    pen.line([(16 * k, dock.TH * k), (big[0] - 16 * k, dock.TH * k)], fill=blend(glass, amber, 0.11) + (255,), width=max(1, k - 1))
+    return body.resize((w, h), Image.LANCZOS)
+
+
+def capsule(w, h, kind="plain", hot=False):
+    """Кнопка: заливкой, без рамки. main — главная (тёплая), tile — плитка, ghost — пустое место (тонкая кромка)."""
+    from PIL import Image, ImageDraw
+
+    k = 3
+    image = Image.new("RGBA", (w * k, h * k), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(image)
+    box = [0, 0, w * k - 1, h * k - 1]
+    if kind == "main":
+        pen.rounded_rectangle(box, radius=h * k // 2, fill=(255, 180, 90, 255) if hot else (232, 139, 45, 255))
+    elif kind == "tile":
+        pen.rounded_rectangle(box, radius=10 * k, fill=(50, 36, 18, 250) if hot else (24, 21, 18, 240))
+    elif kind == "ghost":
+        pen.rounded_rectangle(box, radius=10 * k, outline=(255, 196, 120, 255) if hot else (78, 56, 30, 255), width=k if not hot else k + 2)
+    else:
+        pen.rounded_rectangle(box, radius=h * k // 2, fill=(74, 51, 23, 255) if hot else (40, 31, 19, 255))
+    return image.resize((w, h), Image.LANCZOS)
+
+
+def pill_wide(text):
+    import jarvis_dock as dock
+
+    return math.ceil(dock.face(22, 500).getlength(text) / 2) + 22
+
+
+def pills_rows(width, pills):
+    """Сколько строк нужно переключателям под полем ввода — по настоящей ширине надписей."""
+    rows, x = 1, 10
+    for text, _ in pills:
+        wide = pill_wide(text)
+        if x + wide > width - 8 and x > 10:
+            rows, x = rows + 1, 10
+        x += wide + 6
+    return rows if pills else 0
+
+
+def bar_art(width, height, box, pills, state, core=None):
+    """Строка ввода: поле-капсула, «+», «отправить», маленькое ядро «говорить»; переключатели — заливкой."""
+    from PIL import Image, ImageDraw
+    import jarvis_dock as dock
+
+    k = 2
+    image = Image.new("RGBA", (width * k, height * k), dock.rgb(dock.GLASS, 255))
+    pen = ImageDraw.Draw(image)
+    hover, spots = state.get("hover"), []
+    field = colour(dock.FIELD)
+    edge = (232, 139, 45, 255) if state.get("focus") else blend(field, (255, 190, 110), 0.14) + (255,)
+    pen.rounded_rectangle([2 * k, 2 * k, (width - 2) * k, (box - 2) * k], radius=min(20, box // 2 - 2) * k, fill=field + (255,), outline=edge, width=k if state.get("focus") else 1)
+    middle = box / 2
+
+    def round_button(key, x, radius, fill, ink, kind):
+        hot = hover == key
+        pen.ellipse([(x - radius) * k, (middle - radius) * k, (x + radius) * k, (middle + radius) * k], fill=fill(hot))
+        dock.glyph(pen, kind, x * k, middle * k, radius * 0.5 * k, ink(hot), k)
+        spots.append((x - radius - 3, middle - radius - 3, x + radius + 3, middle + radius + 3, key))
+
+    round_button("attach", 25, 14, lambda hot: (74, 51, 23, 255) if hot else (40, 31, 19, 255), lambda hot: (255, 226, 162, 255) if hot else (230, 186, 125, 255), "attach")
+    round_button("send", width - 66, 15, lambda hot: (255, 180, 90, 255) if hot else (232, 139, 45, 255), lambda hot: (23, 16, 10, 255), "send")
+    x, radius, mode = width - 27, 17, state.get("mode")
+    ring = (143, 208, 255, 255) if mode == "listening" else (255, 226, 162, 255) if hover == "mic" else (150, 100, 46, 255)
+    pen.ellipse([(x - radius) * k, (middle - radius) * k, (x + radius) * k, (middle + radius) * k], fill=(8, 9, 12, 255), outline=ring, width=k + (1 if mode == "listening" or hover == "mic" else 0))
+    if core is not None:
+        side = (radius * 2 - 2) * k
+        mask = Image.new("L", (side, side), 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, side - 1, side - 1], fill=255)
+        image.paste(core.resize((side, side), Image.LANCZOS), (int((x - radius + 1) * k), int((middle - radius + 1) * k)), mask)
+    else:
+        pen.ellipse([(x - 6) * k, (middle - 6) * k, (x + 6) * k, (middle + 6) * k], fill=(232, 139, 45, 255))
+    spots.append((x - radius - 3, middle - radius - 3, x + radius + 3, middle + radius + 3, "mic"))
+    font, px, py = dock.face(11 * k, 500), 10, box + 8
+    fills = {"on": (58, 41, 19, 255), "off": (27, 23, 19, 255), "dead": (20, 18, 16, 255)}
+    inks = {"on": (255, 208, 136, 255), "off": (150, 126, 92, 255), "dead": (92, 78, 58, 255)}
+    for number, (text, kind) in enumerate(pills):
+        wide = pill_wide(text)
+        if px + wide > width - 8 and px > 10:
+            px, py = 10, py + 30
+        hot = hover == number
+        pen.rounded_rectangle([px * k, py * k, (px + wide) * k, (py + 22) * k], radius=11 * k, fill=(74, 51, 23, 255) if hot else fills.get(kind, (40, 31, 19, 255)))
+        pen.text(((px + wide / 2) * k, (py + 11) * k), text, font=font, fill=(255, 255, 255, 255) if hot else inks.get(kind, (230, 186, 125, 255)), anchor="mm")
+        spots.append((px, py, px + wide, py + 22, number))
+        px += wide + 6
+    return image.resize((width, height), Image.LANCZOS), spots
+
+
+FRAMES = {}  # первый кадр видео: (путь, время изменения) → картинка
+
+
+def first_frame(path, moment):
+    """Один кадр видео из папки «Студия». Программа и аргументы — готовые, из переписки сюда ничего не попадает."""
+    from PIL import Image
+    import jarvis_dock as dock
+
+    key = (str(path), moment)
+    if key in FRAMES:
+        return FRAMES[key]
+    picture = None
+    try:
+        if path.parent.resolve() == dock.STUDIO.resolve() and path.suffix.lower() in dock.FILM and path.is_file() and not path.is_symlink():
+            import jarvis_attach
+
+            for seek in (["-ss", "1"], []):  # ролик короче секунды — берём самый первый кадр
+                done = subprocess.run([jarvis_attach.tool("ffmpeg"), "-nostdin", "-loglevel", "error", *seek, "-i", str(path), "-frames:v", "1",
+                                       "-vf", "scale=480:-2", "-f", "image2pipe", "-c:v", "png", "-"],
+                                      capture_output=True, timeout=20, creationflags=0x08000000 | 0x00004000)  # без окна, с пониженным приоритетом
+                if done.stdout:
+                    picture = Image.open(io.BytesIO(done.stdout), formats=("PNG",))
+                    picture.load()
+                    picture = picture.convert("RGB")
+                    break
+    except Exception:
+        picture = None
+    if len(FRAMES) > 24:
+        FRAMES.clear()
+    FRAMES[key] = picture
+    return picture
+
+
+def thumb(path, w, h):
+    """Плитка студии: все одного размера, со скруглёнными углами; у видео — первый кадр и значок «пуск»."""
+    from PIL import Image, ImageDraw, ImageOps
+    import jarvis_dock as dock
+
+    k, film = 3, path.suffix.lower() not in dock.IMAGES
+    if not film:
+        with Image.open(path) as picture:
+            picture.draft("RGB", (w * 2, h * 2))
+            picture = ImageOps.fit(picture.convert("RGB"), (w, h), method=Image.Resampling.LANCZOS)
+    else:
+        try:
+            moment = path.stat().st_mtime
+        except OSError:
+            moment = 0
+        frame = first_frame(path, moment)
+        picture = ImageOps.fit(frame, (w, h), method=Image.Resampling.LANCZOS) if frame is not None else Image.new("RGB", (w, h), (20, 17, 14))
+    picture = picture.convert("RGBA")
+    if film:
+        radius = max(9, min(15, h // 4))
+        mark = Image.new("RGBA", (w * k, h * k), (0, 0, 0, 0))
+        pen = ImageDraw.Draw(mark)
+        cx, cy, rr = w * k / 2, h * k / 2, radius * k
+        pen.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=(8, 9, 12, 170), outline=(255, 196, 120, 235), width=max(2, k))
+        pen.polygon([(cx - rr * 0.3, cy - rr * 0.46), (cx + rr * 0.5, cy), (cx - rr * 0.3, cy + rr * 0.46)], fill=(255, 214, 150, 255))
+        picture.alpha_composite(mark.resize((w, h), Image.LANCZOS))
+    mask = Image.new("L", (w * k, h * k), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w * k - 1, h * k - 1], radius=10 * k, fill=255)
+    picture.putalpha(mask.resize((w, h), Image.LANCZOS))
+    return picture
+
+
+# ---- вид «Док»: места окон и их содержимое --------------------------------------------------------------------
+
+def lay_class(base):
+    class Lay(base):
+        """Те же места окон, но ядро стоит между узкими полосами «Развитие» и «Компьютер» и видно целиком."""
+
+        def __init__(self, w, h, native=560):
+            super().__init__(w, h, native)
+            self.compact = False
+            try:
+                m, top, low = self.m, self.top, self.low
+                left, right = m + self.rects["chat"][2] + 14, w - m - self.rects["project"][2] - 14
+                column, tall = right - left, low - top
+                extra = int(max(280, min(470, column)))
+                self.compact = extra >= 340
+                up, down = (GROWTH_H, COMPUTER_H) if self.compact else (150, 138)
+                room = tall - up - down - 12 - 22  # зазоры у полос и строка состояния под ядром
+                self.core = int(max(200, min(self.core, column * 1.04, room / 0.956)))  # кольца ядра уже его картинки
+                self.cx = (left + right) / 2
+                self.cy = top + up + 6 + room / 2
+                x = int(self.cx - extra / 2)
+                self.rects["growth"] = (x, top, extra, up)
+                self.rects["computer"] = (x, low - down, extra, down)
+                self.status = min(self.cy + self.core * 0.478 + 13, low - down - 12)
+            except Exception as error:
+                print("Polish:", type(error).__name__, str(error)[:160])
+
+    return Lay
+
+
+def locked():
+    try:
+        import jarvis_guard
+
+        return bool(jarvis_guard.locked())
+    except Exception:
+        return True
+
+
+NOTES = {"at": 0.0, "name": None, "data": None}
+
+
+def project_lines(name):
+    """Заметки и настройки открытого проекта — те же, что показывает команда «Проект» (уже проверены на секреты)."""
+    now = time.monotonic()
+    if NOTES["name"] != name or now - NOTES["at"] > 3.0:
+        try:
+            import jarvis_projects
+
+            data = jarvis_projects.load(name)
+            NOTES.update(at=now, name=name, data={"notes": [str(item["text"]) for item in data["notes"]][::-1], "settings": [str(line) for line in data["settings"]]})
+        except Exception:
+            NOTES.update(at=now, name=name, data={"notes": [], "settings": []})
+    return NOTES["data"]
+
+
+def dock_install(app, view):
+    """Меняет рисунки и содержимое окон вида «Док». Файл вида не правится — только то, что уже в памяти."""
+    import jarvis_dock as dock
+
+    if getattr(dock, "jarvis_polish", False):
+        return
+    dock.jarvis_polish = True
+    dock.Lay = lay_class(dock.Lay)
+    dock.plate, dock.capsule, dock.bar_art, dock.pills_rows, dock.thumb = plate, capsule, bar_art, pills_rows, thumb
+    listed = dock.studio_list
+    dock.studio_list = lambda count: listed(max(8, count))  # чтобы хватало на ровные ряды
+    old_glass, old_field = dock.GLASS, dock.FIELD
+    dock.GLASS, dock.FIELD = PANEL, INPUT
+    TH, f, c = dock.TH, view.f, view.canvas
+    for key, size in (("title", 13), ("bold", 13), ("text", 13), ("small", 11), ("tiny", 11), ("status", 11)):
+        try:
+            f[key].configure(size=-size)
+        except (tk.TclError, KeyError):
+            pass
+
+    def recolour(widget):
+        """Уже покрашенные детали окна «Чат» — в новый тон стекла."""
+        try:
+            for name in ("bg", "background"):
+                now = str(widget.cget(name)).lower()
+                if now == old_glass:
+                    widget.configure(**{name: PANEL})
+                elif now == old_field:
+                    widget.configure(**{name: INPUT})
+                break
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            recolour(child)
+
+    def air():
+        """Воздух в переписке: поля шире, строки не слипаются."""
+        view.set(app.history, padx=18, pady=12, spacing1=1, spacing2=2, spacing3=2)
+        try:
+            app.history.pack_configure(padx=6, pady=(4, 2))
+        except tk.TclError:
+            pass
+
+    applied = view.apply
+
+    def apply(first=False):
+        was = view.on
+        applied(first)
+        if view.on and not was:
+            air()
+
+    view.apply = apply
+    if view.on:
+        recolour(view.panel)
+        air()
+
+    # -- окно «Чат»: плашка проекта в заголовке, а не поверх текста
+    chat = getattr(app, "jarvis_pchat", None)
+    if chat is not None and not getattr(chat.draw_chip, "jarvis_polish", False):
+        chip = chat.draw_chip
+
+        def draw_chip(name):
+            if view.on:
+                if chat.chip is not None and chat.key is not None:
+                    chat.chip.place_forget()
+                chat.key = None
+                return None
+            return chip(name)
+
+        draw_chip.jarvis_polish = True
+        chat.draw_chip = draw_chip
+        if view.on and chat.chip is not None:
+            chat.chip.place_forget()
+            chat.key = None
+
+    def editor():
+        kit = getattr(app, "jarvis_pkit", None)
+        if kit is not None and not locked():
+            kit.show()
+        elif kit is None:
+            view.say("Проекты")
+
+    def leave():
+        if locked():
+            return
+        try:
+            import jarvis_projects
+
+            jarvis_projects.activate(None)
+        except Exception as error:
+            print("Polish:", type(error).__name__, str(error)[:160])
+
+    chat_base = view.fill_chat
+
+    def fill_chat(x, y, w, h, tag):
+        before = set(c.find_withtag(tag))
+        try:
+            state = view.state or {}
+            name = state.get("name")
+            if (name or state.get("names")) and not locked():
+                font, left = f["status"], x + 18 + f["title"].measure(dock.TITLES["chat"]) + 14
+                label = view.fit(str(name).upper() if name else "ПРОЕКТЫ", font, max(60, w * 0.34))
+                picture = None
+                try:
+                    import jarvis_picons
+
+                    picture = jarvis_picons.photo(name, 16, c, hot=True) if name else None
+                except Exception:
+                    picture = None
+                lead = 30 if picture is not None else 13
+                wide, tall = lead + font.measure(label) + (30 if name else 13), 24
+                py = y + (TH - tall) // 2 + 1
+                over = view.spot("chat", left, py, left + wide - (24 if name else 0), py + tall, "projects", editor, "РЕДАКТОР ПРОЕКТА · ПРОМТЫ · ФАЙЛЫ")
+                out = view.spot("chat", left + wide - 24, py, left + wide, py + tall, "leave", leave, "ВЫЙТИ В ОБЩИЙ ЧАТ") if name else False
+                hot = over or out
+                c.create_image(left, py, image=view.photo_of(("pill", wide, tall, "plain", hot), lambda: capsule(wide, tall, "plain", hot)), anchor="nw", tags=tag)
+                if picture is not None:
+                    view.chat_icon = picture
+                    c.create_image(left + 16, py + tall / 2, image=picture, tags=tag)
+                c.create_text(left + lead, py + tall / 2, text=label, anchor="w", fill="#ffffff" if over else "#ffd694" if name else "#e6ba7d", font=font, tags=tag)
+                if name:
+                    cx, cy, arm, ink = left + wide - 14, py + tall / 2, 3.5, "#ffffff" if out else "#be8442"
+                    c.create_line(cx - arm, cy - arm, cx + arm, cy + arm, fill=ink, width=1.6, tags=tag)
+                    c.create_line(cx - arm, cy + arm, cx + arm, cy - arm, fill=ink, width=1.6, tags=tag)
+            c.create_text(x + w - 46, y + TH / 2 + 1, text="", anchor="e", fill=dock.SOFT, font=f["tiny"], tags=(tag, "dchat_status"))
+        except Exception as error:
+            print("Polish:", type(error).__name__, str(error)[:160])
+            view.spots["chat"] = [spot for spot in view.spots["chat"] if spot[4] == "chat:hide"]
+            for item in set(c.find_withtag(tag)) - before:
+                c.delete(item)
+            chat_base(x, y, w, h, tag)
+
+    view.fill_chat = fill_chat
+
+    # -- окно «Развитие»: узкая полоса
+    growth_base = view.fill_growth
+
+    def fill_growth(x, y, w, h, tag):
+        gauges = view.gauges()
+        if not getattr(view.lay, "compact", False) or gauges is None:
+            return growth_base(x, y, w, h, tag)
+        growth = gauges.level
+        left, right, top = x + 20, x + w - 20, y + TH + 10
+        part = min(1.0, max(0.0, float(growth.get("part", 0) or 0)))
+        waiting = bool(growth.get("waiting"))
+        note = "ЕСТЬ ПРЕДЛОЖЕНИЯ" if waiting else f"ДО СЛЕДУЮЩЕГО · {round(100 * (1 - part))}%"
+        c.create_text(x + 18 + f["title"].measure(dock.TITLES["growth"]) + 14, y + TH / 2 + 1, text=note, anchor="w", fill=dock.GLOW if waiting else dock.SOFT, font=f["tiny"], tags=tag)
+        edge = x + w - 46
+        hot = view.spot("growth", edge - f["tiny"].measure("УЛУЧШИСЬ") - 10, y + 6, edge + 4, y + TH - 6, "better", lambda: view.say("Улучшись", send=False), "ВПИШЕТ КОМАНДУ В ПОЛЕ")
+        c.create_text(edge, y + TH / 2 + 1, text="УЛУЧШИСЬ", anchor="e", fill="#ffffff" if hot else dock.BRIGHT, font=f["tiny"], tags=tag)
+        cells = [("УРОВЕНЬ", growth.get("level", 1))] + [(str(title), value) for title, value in growth.get("rows", [])][:4]
+        gap = 18
+        wide = (right - left - gap * (len(cells) - 1)) / len(cells)
+        for number, (title, value) in enumerate(cells):  # тот же рисунок, что у показателей компьютера: подпись, число, у уровня — полоска
+            gx = left + number * (wide + gap)
+            c.create_text(gx, top + 6, text=view.fit(title, f["tiny"], wide), anchor="w", fill=dock.SOFT, font=f["tiny"], tags=tag)
+            c.create_text(gx, top + 25, text=view.fit(value, f["bold"], wide), anchor="w", fill=dock.HOT if number == 0 else dock.WARM, font=f["bold"], tags=tag)
+        c.create_rectangle(left, top + 38, left + wide, top + 41, fill="#241a0e", outline="", tags=tag)
+        if part > 0:
+            c.create_rectangle(left, top + 38, left + wide * part, top + 41, fill=dock.GLOW, outline="", tags=tag)
+
+    view.fill_growth = fill_growth
+
+    # -- окно «Компьютер»: узкая полоса из четырёх показателей
+    computer_base = view.fill_computer
+
+    def fill_computer(x, y, w, h, tag):
+        gauges = view.gauges()
+        if not getattr(view.lay, "compact", False) or gauges is None:
+            return computer_base(x, y, w, h, tag)
+        left, right, top = x + 20, x + w - 20, y + TH + 10
+        items = list(gauges.values.items())[:4]
+        gap = 18
+        wide = (right - left - gap * (len(items) - 1)) / max(1, len(items))
+        for number, (title, value) in enumerate(items):
+            gx = left + number * (wide + gap)
+            goal = (value or 0) / 100
+            shown = view.meters[title] = view.meters.get(title, 0.0) + (goal - view.meters.get(title, 0.0)) * 0.5
+            hot = goal > 0.9
+            c.create_text(gx, top + 6, text=view.fit(title, f["tiny"], wide), anchor="w", fill=dock.SOFT, font=f["tiny"], tags=tag)
+            c.create_text(gx, top + 25, text="—" if value is None else f"{round(shown * 100)}%", anchor="w", fill=dock.RED if hot else dock.WARM, font=f["bold"], tags=tag)
+            if title == "ВИДЕОКАРТА" and gauges.heat:
+                c.create_text(gx + wide, top + 26, text=f"{gauges.heat}°C", anchor="e", fill=dock.SOFT, font=f["tiny"], tags=tag)
+            c.create_rectangle(gx, top + 38, gx + wide, top + 41, fill="#241a0e", outline="", tags=tag)
+            if value is not None and shown > 0.005:
+                c.create_rectangle(gx, top + 38, gx + wide * min(1.0, shown), top + 41, fill=dock.RED if hot else dock.GLOW, outline="", tags=tag)
+
+    view.fill_computer = fill_computer
+
+    # -- окно «Проект»: свободное место занято делом
+    project_base = view.fill_project
+
+    def block(left, right, top, floor, title, lines, tag, action=None, tip=""):
+        """Подпись и несколько строк с точками. Возвращает, сколько строк поместилось."""
+        count = min(len(lines), int((floor - top - 22) // 20))
+        if count < 1:
+            return 0
+        hot = view.spot("project", left, top, right, top + 22 + count * 20, "more:" + title, action, tip) if action else False
+        c.create_line(left, top, right, top, fill="#2a2015", tags=tag)
+        c.create_text(left, top + 14, text=title, anchor="w", fill="#ffffff" if hot else dock.SOFT, font=f["tiny"], tags=tag)
+        for number, line in enumerate(lines[:count]):
+            ly = top + 34 + number * 20
+            c.create_oval(left + 2, ly - 2, left + 6, ly + 2, fill=dock.BRIGHT, outline="", tags=tag)
+            c.create_text(left + 14, ly, text=view.fit(line, f["small"], right - left - 16), anchor="w", fill="#ecd3a4" if hot else dock.WARM, font=f["small"], tags=tag)
+        return count
+
+    def fill_project(x, y, w, h, tag):
+        project_base(x, y, w, h, tag)
+        try:
+            state = view.state
+            if state is None or locked():
+                return
+            left, right, top, low = x + 18, x + w - 18, y + TH + 14, y + h - 16
+            name = state["name"]
+            if not name:
+                row = top + 52
+                for _ in state["names"]:
+                    if row + 36 > low - 40:
+                        break
+                    row += 40
+                if not state["names"]:
+                    row += 24
+                block(left, right, row + 8, low - 40, "ЧТО ДАЁТ ПРОЕКТ",
+                      ["свой чат: память только этого дела", "свои файлы, промты и главный промт", "значок и название — видно, над чем работа", "«Улучши проект» — предложу настройки"], tag)
+                return
+            files, grid, floor = state["files"], top + 68, low - 38
+            if files is None:
+                used = grid + 26
+            elif not files:
+                used = grid + max(40, min(96, floor - grid - 6)) + 4
+            else:
+                columns = 2 if right - left >= 330 else 1
+                room = max(1, int((floor - grid + 8) // 54)) * columns
+                used = grid + math.ceil(min(len(files), room) / columns) * 54 - 4
+            data = project_lines(name)
+            if data["notes"]:
+                block(left, right, used + 10, floor, "ПОСЛЕДНИЕ ЗАМЕТКИ", data["notes"], tag, lambda: view.say("Память проекта"), "ВСЕ ЗАМЕТКИ ПРОЕКТА")
+            elif data["settings"]:
+                block(left, right, used + 10, floor, "НАСТРОЙКИ ПРОЕКТА", data["settings"], tag, lambda: view.say("Проект"), "ЧТО В ПРОЕКТЕ")
+            else:
+                block(left, right, used + 10, floor, "С ЧЕГО НАЧАТЬ",
+                      ["«Цель проекта: …» — зачем это дело", "«Настройка проекта: …» — как его вести", "«Запомни в проекте: …» — заметка на будущее"], tag)
+        except Exception as error:
+            print("Polish:", type(error).__name__, str(error)[:160])
+
+    fill_project.__dict__.update(getattr(project_base, "__dict__", {}))
+    fill_project.jarvis_polish = True
+    view.fill_project = fill_project
+
+    # -- окно «Студия»: ровные ряды одинаковых плиток, дата — в подсказке
+    studio_base = view.fill_studio
+
+    def fill_studio(x, y, w, h, tag):
+        before = set(c.find_withtag(tag))
+        try:
+            left, right, top, low = x + 18, x + w - 18, y + TH + 12, y + h - 16
+            columns, wide, tall, rows = view.studio_grid(w, h)
+            shown = view.studio[:rows * columns]
+            if len(shown) > columns:
+                shown = shown[:len(shown) // columns * columns]  # неполный последний ряд не показываем
+            if not shown:
+                c.create_text(left, top + 10, text="Здесь появятся картинки и видео студии." if rows else "", anchor="w", fill=dock.SOFT, font=f["small"], tags=tag)
+            for number, (path, moment, _) in enumerate(shown):
+                tx, ty = left + (number % columns) * (wide + 10), top + (number // columns) * (tall + 28)
+                stamp = short_stamp(datetime.datetime.fromtimestamp(moment).strftime("%Y-%m-%d %H:%M"))
+                tip = ("ОТКРЫТЬ · " + path.stem.upper())[:44] + " · " + stamp.upper()
+                hot = view.spot("studio", tx, ty, tx + wide, ty + tall + 20, f"open:{number}", lambda path=path: view.show(path), tip)
+                picture = view.thumbs.get((str(path), moment, wide, tall))
+                if picture is not None:
+                    c.create_image(tx, ty, image=picture, anchor="nw", tags=tag)
+                else:
+                    c.create_image(tx, ty, image=view.photo_of(("tile", wide, tall, False), lambda: capsule(wide, tall, "tile")), anchor="nw", tags=tag)
+                if hot:
+                    c.create_image(tx, ty, image=view.photo_of(("ring", wide, tall), lambda: capsule(wide, tall, "ghost", True)), anchor="nw", tags=tag)
+                c.create_text(tx + 2, ty + tall + 12, text=view.fit(path.stem, f["tiny"], wide - 4), anchor="w", fill="#ffffff" if hot else dock.WARM, font=f["tiny"], tags=tag)
+            px = left
+            for text, phrase in (("КАРТИНКА", "Нарисуй "), ("ВИДЕО", "Создай видео: "), ("КАРТОЧКА", "Сделай карточку: ")):
+                if px + f["status"].measure(text) + 26 > right:
+                    break
+                px += view.pill("studio", px, low - 28, text, lambda phrase=phrase: view.say(phrase, send=False), tip="ВПИШЕТ НАЧАЛО КОМАНДЫ — ДОПИШИТЕ, ЧТО НУЖНО") + 8
+        except Exception as error:
+            print("Polish:", type(error).__name__, str(error)[:160])
+            view.spots["studio"] = [spot for spot in view.spots["studio"] if spot[4] == "studio:hide"]
+            for item in set(c.find_withtag(tag)) - before:
+                c.delete(item)
+            studio_base(x, y, w, h, tag)
+
+    view.fill_studio = fill_studio
+
+    # всё нарисованное раньше — заново, уже по-новому
+    view.images.clear()
+    view.thumbs.clear()
+    view.sigs, view.dirty, view.size, view.photo_size, view.bar_key = {}, set(dock.WINDOWS) | {"dock", "top"}, None, None, None
+    try:
+        view.bar.configure(bg=PANEL)
+    except tk.TclError:
+        pass
+
+
+# ---- «мозг» знает, чем JARVIS занят ---------------------------------------------------------------------------
+
+ASKED = []  # последние просьбы владельца: (время, текст) — только в памяти, для строки «с чего началась работа»
+
+
+def remember(text):
+    text = " ".join(str(text or "").split())
+    if 3 <= len(text) <= 600:
+        ASKED.append((time.time(), text[:240]))
+        del ASKED[:-8]
+
+
+def flow_note(app):
+    """Что сейчас в работе — словами карточки «Ход работы». Пусто, если ничего не идёт или окно под замком."""
+    flow = getattr(app, "jarvis_flow", None)
+    if flow is None or locked():
+        return ""
+    try:
+        with flow.lock:
+            boards = [flow.boards[kind] for kind in ("mission", "studio") if kind in flow.boards]  # сам ответ на вопрос работой не считаем
+            last = flow.last
+        lines = []
+        if boards:
+            lines.append("СЕЙЧАС В РАБОТЕ (то же владелец видит на карточке «Ход работы»; время в первой строке — сколько работа уже идёт):")
+            for board in boards:
+                lines.append(board.text())
+                asked = [text for moment, text in ASKED if moment <= board.started]  # просьба записывается до начала работы
+                if asked:
+                    lines.append("Просьба владельца, с которой началась эта работа: «" + asked[-1] + "»")
+        elif last is not None and getattr(last, "kind", "") != "answer" and last.ended and time.time() - last.ended < 1800:
+            lines.append("ПОСЛЕДНЯЯ ЗАКОНЧЕННАЯ РАБОТА:")
+            lines.append(last.text())
+        if not lines:
+            return ""
+        lines.append("Если владелец спрашивает, чем ты занят, что за видео или картинка делается, на каком этапе работа и сколько осталось, — "
+                     "отвечай по этим сведениям, коротко и своими словами: что делается, какой шаг идёт, что впереди. Сколько осталось, назови только "
+                     "примерно и только если это видно из плана. Не говори, что не знаешь, и не выдумывай того, чего здесь нет.")
+        return "\n\n" + "\n".join(lines)[:1600]
+    except Exception:
+        return ""
+
+
+def brain_install(core, app, auto):
+    if core is not None and not getattr(core.current_instructions, "jarvis_polish", False):
+        persona = core.current_instructions
+
+        def instructions():
+            return persona() + flow_note(app)
+
+        instructions.__dict__.update(getattr(persona, "__dict__", {}))
+        instructions.jarvis_polish = True
+        core.current_instructions = instructions
+
+
+# ---- выключатель и подключение --------------------------------------------------------------------------------
+
+def load():
+    try:
+        data = json.loads(STORE.read_text("utf-8"))
+        return {"on": bool(data.get("on", True))} if isinstance(data, dict) else {"on": True}
+    except (OSError, ValueError):
+        return {"on": True}
+
+
+def save(data):
+    try:
+        STORE.parent.mkdir(parents=True, exist_ok=True)
+        STORE.write_text(json.dumps({"on": bool(data.get("on", True))}, ensure_ascii=False), "utf-8")
+    except OSError as error:
+        print("Polish:", type(error).__name__, error)
+
+
+def install(core=None, app=None, auto=None):
+    """Ставит отделку. Любая её часть при ошибке пропускается — окно остаётся прежним."""
+    if app is not None and getattr(app, "jarvis_polish", None) is not None:
+        return app.jarvis_polish
+    state = {"on": load()["on"], "parts": []}
+    if app is not None:
+        app.jarvis_polish = state
+    if auto is not None and not getattr(auto.handle, "jarvis_polish", False):
+        original = auto.handle
+
+        def handle_polish(text, files=()):
+            clean = " ".join(NAME.sub("", str(text or "").strip()).strip(" \t.!?…").casefold().replace("ё", "е").split()) if isinstance(text, str) else ""
+            if clean and not files:
+                if OFF.match(clean):
+                    save({"on": False})
+                    return "Отделку окна выключу, сэр: после перезапуска окно будет таким, как до неё. Вернуть — «Включи отделку»."
+                if ON.match(clean):
+                    save({"on": True})
+                    return "Отделка окна включена." + ("" if state["on"] else " Она появится после перезапуска окна.")
+                if ASK.match(clean):
+                    return ("Отделка окна " + ("включена" if load()["on"] else "выключена") + ": разметка в переписке, короткое время, плашка проекта в заголовке, "
+                            "ядро целиком, ровные плитки студии. «Выключи отделку» — вернуть прежний вид после перезапуска.")
+                remember(text)
+            return original(text, files)
+
+        handle_polish.__dict__.update(getattr(original, "__dict__", {}))
+        handle_polish.jarvis_polish = True
+        auto.handle = handle_polish
+    if not state["on"]:
+        return state
+    try:
+        brain_install(core, app, auto)
+        state["parts"].append("brain")
+    except Exception as error:
+        print("Polish:", type(error).__name__, str(error)[:160])
+    if app is None:
+        return state
+    if str(PACKAGES) not in sys.path:
+        sys.path.insert(0, str(PACKAGES))
+    try:
+        feed_install(app)
+        state["parts"].append("feed")
+    except Exception as error:
+        print("Polish:", type(error).__name__, str(error)[:160])
+    try:
+        view = getattr(app, "jarvis_dock", None)
+        if view is not None:
+            dock_install(app, view)
+            state["parts"].append("dock")
+    except Exception as error:
+        print("Polish:", type(error).__name__, str(error)[:160])
+    return state
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    print("Отделка окна JARVIS:", "включена" if load()["on"] else "выключена", "| выбор хранится в", STORE)
+    print("Команды владельца в окне JARVIS: «Отделка», «Выключи отделку», «Включи отделку».")
