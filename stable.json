@@ -35,8 +35,8 @@
    "size": 3527
   },
   "app/core_widget.py": {
-   "sha256": "08f86cc6285d3eaa39c615878852d88da4731c7ad899c574c73835cf5b827c15",
-   "size": 21000
+   "sha256": "a7db4b02e83fe3cbe1d331453e5e5e273a817bd33884e36f96d70a297fd46b06",
+   "size": 21471
   },
   "app/guide.md": {
    "sha256": "ec5eee30983eaffbf24aa865ecc548ba6fc8bf54a9763444a3d02dcd0c65a535",
@@ -51,7 +51,7 @@
    "size": 9154
   },
   "app/jarvis_agent.py": {
-   "sha256": "123c01fc7c5d77152f446f9183c4e93e28c2a662f948d1e147af8def882fc7d3",
+   "sha256": "fb3a10712e30cf3c37a0ab4cc9ff370ec2595eb2b3e0e81b538c6f992c6a50c0",
    "size": 80369
   },
   "app/jarvis_arrive.py": {
@@ -243,8 +243,8 @@
    "size": 51015
   },
   "app/jarvis_profile.py": {
-   "sha256": "06ac06662b66becec99d7da7cad53f02a6066419d9e8550161ab24cb6189d0cd",
-   "size": 69195
+   "sha256": "ce42a542da4c7438621cc0534412e93031e37bfba403db05b23e86b99c761f7a",
+   "size": 70362
   },
   "app/jarvis_projects.py": {
    "sha256": "02e93545893410a3444cba542f38c4084c5c7329b607f0bc8d7babcdd893eb96",
@@ -347,8 +347,8 @@
    "size": 7631
   },
   "app/jarvis_version.json": {
-   "sha256": "cb9b8d4d91d7bf91d5bfe72783b86e8256f45639513aa85b92b952aea41a5702",
-   "size": 5965
+   "sha256": "965100dd8921b09d1288bc01082e87f85d6cf010d1635bea474464e94e8dd303",
+   "size": 6117
   },
   "app/jarvis_version.py": {
    "sha256": "ad10993faaa748e0b2dc7e0ad527639dd094dbd1655c0e388f6198d0e4fb02ae",
@@ -375,8 +375,8 @@
    "size": 29464
   },
   "app/product.json": {
-   "sha256": "3a108f2a149fd9beacb8bed4862160b1bd5a1f8c97de381866011b3f38969f85",
-   "size": 1438
+   "sha256": "4b56982ccc6e5406417a8daff641c4322a11ddbfc6e9df1073e367fac9c98414",
+   "size": 1590
   },
   "app/vosk-model-small-ru-0.22/README": {
    "sha256": "b662517cacda14945e159538d6dd8faff23bd706e024c4fb338b6013c9939b9e",
@@ -438,6 +438,7 @@
  "installer": null,
  "min_version": "1.0.0",
  "notes": [
+  "Надпись под ядром на рабочем столе получает новый номер сразу после обновления",
   "Файлы обычными словами: «скопируй картинку из загрузок на рабочий стол», «перенеси её в документы» — без облака, с проверкой результата.",
   "Разрешения карточкой с кнопками вместо кода; согласие словами «да», «даю добро», «отмена».",
   "Голос не читает вслух ссылки, пути и коды. «Задачи» и «Полная диагностика».",
@@ -448,5 +449,5 @@
  ],
  "product": "JARVIS",
  "runtime": "af54165b5ab0ddf54c51803a6dacaca9",
- "version": "1.1.0"
+ "version": "1.1.1"
 }
