@@ -1,0 +1,729 @@
+"""Видимость 3D-ядра в окне JARVIS (вид «Док»): прозрачность, яркость, свечение, скорость — голосом, текстом и мышью.
+
+При долгой работе ядро может мешать читать сообщения. Ядро само не меняется: те же кадры, геометрия, цвета и
+вращение; этот модуль только подмешивает к готовому кадру фон (прозрачность), приглушает цвет (яркость) и ореол
+(свечение) и ведёт свой счёт кадров (скорость, остановка). Чат, кнопки и окна не затрагиваются.
+
+Команды (подтверждения не нужно, перезапуск не нужен):
+  «Ядро мешает» — прозрачность 80%; «Сделай ядро прозрачнее / менее прозрачным» — на 15%;
+  «Сделай ядро прозрачным на 90%»; «Убери ядро», «Сделай ядро невидимым»; «Верни ядро»;
+  «Ядро слишком яркое»; «Яркость ядра 60%»; «Свечение ядра 30%»; «Скорость ядра 50%»;
+  «Останови вращение ядра» / «Оживи ядро»; «Верни стандартный вид»;
+  «Включи / Выключи режим концентрации»; «Настройки ядра»; «… только на этот раз» — не запоминать.
+Мышью: значок-глаз справа от строки состояния под ядром — меню с ползунками.
+
+Настройки — Documents\\JARVIS\\ядро.json, отдельно для каждого профиля JARVIS. Полностью скрытое ядро не
+рисуется. В сеть модуль не ходит, ничего не запускает; под замком охраны команды и меню не работают.
+Подключение: 5 строк в jarvis_attach.install() перед профилем и охраной. Отключить: переименовать файл.
+"""
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STORE = HOME / "Documents" / "JARVIS" / "ядро.json"
+FADE, WAKE = 0.75, 0.9                 # секунды плавного перехода; пауза перед уходом к сохранённому виду при запуске
+STEP = 0.15                            # «прозрачнее» / «менее прозрачным»
+BOTHER = 0.80                          # «ядро мешает»
+FOCUS = {"opacity": 0.10, "brightness": 0.80, "glow": 0.30, "speed": 0.35}
+STANDARD = {"opacity": 1.0, "brightness": 1.0, "glow": 1.0, "speed": 1.0, "paused": False}
+ONCE_FOR = 180                         # секунд после правки, пока действует отдельная команда «только на этот раз»
+NAME = re.compile(r"^(?:эй[, ]+)?(?:джарвис|jarvis)[\s,.!:—-]*", re.I)
+ONCE = re.compile(r"[,\s]*(?:но\s+)?(?:только\s+)?(?:на|в)\s+этот\s+раз$|[,\s]*(?:пока\s+)?временно$|[,\s]*не\s+запоминай$")
+CORE = r"(?:ядр[оауе]м?|голограмм\w*)"
+ASK = re.compile(r"^(?:что|кто|как|почему|зачем|сколько|где|когда|какой|какая|какое|какие|чем|расскажи|объясни|найди|напиши|нарисуй|создай|поручение)\b")
+NUMBER = re.compile(r"(\d{1,3})\s*(?:%|процент\w*)?")
+
+
+def clamp(value, low=0.0, high=1.0):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return high
+    if value != value:
+        return high
+    return max(low, min(high, value))
+
+
+def clean(state):
+    """Настройки из файла или команды — только известные поля в допустимых пределах."""
+    state = state if isinstance(state, dict) else {}
+    out = {"opacity": clamp(state.get("opacity", 1.0)), "brightness": clamp(state.get("brightness", 1.0)), "glow": clamp(state.get("glow", 1.0)),
+           "speed": clamp(state.get("speed", 1.0), 0.0, 2.0), "paused": state.get("paused") is True}
+    for extra in ("before", "focus"):
+        inner = state.get(extra)
+        if isinstance(inner, dict):
+            out[extra] = {key: value for key, value in clean({k: v for k, v in inner.items() if k not in ("before", "focus")}).items()}
+    return out
+
+
+def profile():
+    """Чьи настройки: имя из профиля JARVIS, а пока профиля нет — пользователь Windows."""
+    name = ""
+    try:
+        import jarvis_profile
+
+        name = str(jarvis_profile.name() or "")
+    except Exception:
+        name = ""
+    name = name or os.environ.get("USERNAME") or "владелец"
+    return re.sub(r"[^\w .-]", "", name)[:40] or "владелец"
+
+
+def load():
+    try:
+        data = json.loads(STORE.read_text("utf-8"))
+        return clean((data.get("profiles") or {}).get(profile()))
+    except Exception:
+        return clean(None)
+
+
+def save(state):
+    try:
+        try:
+            data = json.loads(STORE.read_text("utf-8"))
+        except Exception:
+            data = {}
+        if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
+            data = {"profiles": {}}
+        data["profiles"][profile()] = clean(state)
+        STORE.parent.mkdir(parents=True, exist_ok=True)
+        spare = STORE.with_name(STORE.name + ".tmp")
+        spare.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8", newline="\n")
+        os.replace(spare, STORE)
+        return True
+    except Exception as error:
+        print("Orb:", type(error).__name__, str(error)[:160])
+        return False
+
+
+def locked():
+    try:
+        import jarvis_guard
+
+        return bool(jarvis_guard.locked())
+    except Exception:
+        return True
+
+
+def percent(value):
+    return f"{round(clamp(value, 0, 2) * 100)}%"
+
+
+# ---- разбор слов ----------------------------------------------------------------------------------------------
+
+def amount(text):
+    """Число процентов из фразы: «на 90%», «90 процентов», «наполовину»."""
+    if re.search(r"наполовину|на\s+половину|вполовину", text):
+        return 0.5
+    found = NUMBER.search(text)
+    if not found:
+        return None
+    return clamp(int(found[1]) / 100, 0.0, 2.0)
+
+
+def parse(text):
+    """Команда о ядре → (действие, значение, только_на_этот_раз) или None. Вопросы и чужие просьбы не трогает."""
+    if not isinstance(text, str):
+        return None
+    low = " ".join(NAME.sub("", text.strip()).strip(" \t.!?…").casefold().replace("ё", "е").split())
+    if not low or len(low) > 90 or len(low.split()) > 11:
+        return None
+    once = bool(ONCE.search(low))
+    if once:
+        low = ONCE.sub("", low).strip(" ,")
+        if not low or low in ("только", "это"):
+            return ("once", None, True)
+    if low in ("только на этот раз", "на этот раз"):
+        return ("once", None, True)
+    if ASK.match(low) or "?" in text:
+        return None
+
+    def done(action, value=None):
+        return (action, value, once)
+
+    if re.search(r"режим\w*\s+(?:концентрац\w*|фокус\w*|сосредоточ\w*)|^(?:включи\s+)?концентраци\w*$", low):
+        return done("focus_off" if re.search(r"\b(?:выключи|отключи|выйди|убери|сними|заверши|хватит)\b", low) else "focus_on")
+    if re.fullmatch(r"(?:верни|восстанови|включи|поставь|сделай)\s+стандартн\w+\s+(?:вид|настройк\w+)(?:\s+ядра)?", low):
+        return done("standard")
+    if not re.search(rf"\b{CORE}", low):
+        return None
+    if re.search(r"\bядер\b|процессор|linux|линукс|атом|реактор|земл|планет|шарик|шарф|сферы?\s+(?:на|ai|google)|рабоч\w+\s+стол", low):
+        return None
+    number = amount(low)
+    if re.search(r"стандартн|по\s+умолчанию|как\s+был[ао]?\s+(?:раньше|сначала|изначально)|сбрось|обычн\w+\s+вид|исходн", low):
+        return done("standard")
+    if re.fullmatch(rf"(?:настройк\w+|состояние|вид|меню|прозрачность|видимость)\s+{CORE}|{CORE}", low):
+        return done("status")
+    if re.search(r"вращ|анимаци|крутит|крути|движени|двига|оживи|замри|заморо|разморо|замедл|ускор|медленн|быстре|скорост", low):
+        if re.search(r"скорост", low) and number is not None:
+            return done("speed", number)
+        if re.search(r"замедл|медленн", low):
+            return done("slower")
+        if re.search(r"ускор|быстре", low):
+            return done("faster")
+        if re.search(r"оживи|запусти|включи|верни|продолж|разморо|возобнов|пусть\s+(?:снова\s+)?(?:вращ|крут|двиг)|\bвращай\b|\bкрути\b", low) and not re.search(r"\bне\s+(?:вращ|крут|двиг)", low):
+            return done("resume")
+        if re.search(r"останови|остановись|стоп|замри|заморо|выключи|отключи|убери|прекрати|хватит|\bне\s+(?:вращ|крут|двиг)|пауз", low):
+            return done("pause")
+        return None
+    if re.search(r"свечени|светит|сияни|ореол|блик", low):
+        if number is not None:
+            return done("glow", number)
+        if re.search(r"убери|выключи|отключи|без\s", low):
+            return done("glow", 0.0)
+        if re.search(r"верни|включи|полн", low):
+            return done("glow", 1.0)
+        return done("glow_up" if re.search(r"прибав|добав|больше|сильнее|усиль|увелич", low) else "glow_down")
+    if re.search(r"ярк|слепит|режет\s+глаза|тускл|темнее|приглуши|притуши|светлее", low):
+        if re.search(r"яркост", low) and number is not None:
+            return done("brightness", number)
+        if re.search(r"слишком|очень|чересчур|сильно|слепит|режет", low) and re.search(r"ярк|слепит|режет", low):
+            return done("too_bright")
+        if re.search(r"ярче|светлее|прибав|добав|увелич|усиль", low):
+            return done("brighter")
+        return done("dimmer")
+    if re.search(r"прозрачн|видим|бледн|заметн|плотн|видн", low):
+        if number is not None:
+            # «прозрачным на 90%» — прозрачность; «видимость 30%» — наоборот
+            return done("opacity", clamp(number) if re.search(r"видимост|заметност|плотност", low) else 1.0 - clamp(number))
+        if re.search(r"невидим|не\s*видим|полностью\s+прозрачн|совсем\s+прозрачн", low):
+            return done("hide")
+        if re.search(r"менее\s+прозрачн|меньше\s+прозрачн|не\s+так(?:им)?\s+прозрачн|плотнее|заметнее|виднее|четче|непрозрачн|не\s*прозрачн", low):
+            return done("opacity", 1.0) if re.search(r"непрозрачн|не\s*прозрачн", low) and not re.search(r"менее|меньше|не\s+так", low) else done("denser")
+        if re.search(r"прозрачнее|более\s+прозрачн|больше\s+прозрачн|побольше\s+прозрачн|бледнее|еще\s+прозрачн", low):
+            return done("thinner")
+        if re.search(r"\bвидим\w*", low):
+            return done("show")
+        if re.search(r"прозрачн", low):
+            return done("thinner")
+        return None
+    if re.search(r"мешает|отвлекает|раздражает|надоел|устал\w*\s+глаз|глаза\s+устал|утомля", low):
+        return done("bother")
+    if re.search(r"\b(?:убери|скрой|спрячь|выключи|отключи|погаси|удали|исчезни)\b|не\s+показывай|\bбез\s+ядра\b", low):
+        return done("hide")
+    if re.search(r"\b(?:верни|покажи|включи|проявись|появись|зажги|восстанови)\b", low):
+        return done("show")
+    return None
+
+
+# ---- состояние и рисунок --------------------------------------------------------------------------------------
+
+class Proxy:
+    """Вместо набора кадров вида «Док»: те же кадры, но ядро на своём месте выходит с нужной видимостью."""
+
+    def __init__(self, real, orb):
+        self.__dict__["real"], self.__dict__["orb"] = real, orb
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def __setattr__(self, name, value):
+        setattr(self.real, name, value)
+
+    def over(self, number, ground):
+        orb = self.orb
+        if not orb.alive or ground is not getattr(orb.view, "ground", None):
+            return self.real.over(number, ground)  # маленькое ядро кнопки «говорить» и всё прочее — как было
+        try:
+            return orb.picture(number, ground)
+        except Exception as error:
+            orb.fault(error)
+            return self.real.over(number, ground)
+
+
+class Orb:
+    def __init__(self, app, view, dock):
+        self.app, self.view, self.dock, self.canvas = app, view, dock, view.canvas
+        self.alive, self.faults = True, 0
+        self.saved = load()                                  # что записано на диск
+        self.live = {key: self.saved[key] for key in STANDARD}  # что должно быть на экране
+        self.before, self.focus = self.saved.get("before"), self.saved.get("focus")
+        self.shown = dict(STANDARD)                           # что на экране сейчас (плавно идёт к live)
+        self.start, self.since = dict(self.shown), None       # откуда идёт переход и когда начался
+        self.born = None
+        self.clock, self.spin, self.stamp = 0.0, 0.0, None       # свой счёт кадров и угол колец (скорость, остановка)
+        self.key, self.cache, self.black = None, None, {}
+        self.rings_plain = True
+        self.undo_saved, self.changed_at = None, 0.0
+        self.menu = None
+        self.real_pack, self.real_paint = view.pack, view.paint
+        view.pack = Proxy(view.pack, self)
+        view.paint = self.paint
+        self.watch()
+
+    # -- сохранение --
+    def record(self):
+        state = dict(self.live)
+        if self.before:
+            state["before"] = self.before
+        if self.focus:
+            state["focus"] = self.focus
+        return state
+
+    def set(self, once=False, **changes):
+        """Новые значения: сразу на экран (плавно); на диск — если не «только на этот раз»."""
+        for key, value in changes.items():
+            if key == "paused":
+                self.live[key] = bool(value)
+            elif key in self.live:
+                self.live[key] = clamp(value, 0.0, 2.0 if key == "speed" else 1.0)
+        self.start, self.since = dict(self.shown), time.monotonic()
+        self.undo_saved, self.changed_at = (None if once else dict(self.saved)), time.monotonic()
+        if not once:
+            self.saved = self.record()
+            save(self.saved)
+        self.refresh_menu()
+
+    def forget_last(self):
+        """Отдельная команда «только на этот раз»: вид остаётся, на диск возвращается прежняя запись."""
+        if self.undo_saved is None or time.monotonic() - self.changed_at > ONCE_FOR:
+            return False
+        self.saved, self.undo_saved = self.undo_saved, None
+        save(self.saved)
+        return True
+
+    # -- счёт кадров и плавный переход --
+    def standard(self):
+        s = self.shown
+        return s["opacity"] >= 0.996 and s["brightness"] >= 0.996 and s["glow"] >= 0.996 and abs(s["speed"] - 1.0) < 0.004 and not s["paused"] and self.since is None
+
+    def advance(self, now):
+        if self.born is None:
+            self.born = now
+            if self.live != self.shown:
+                self.since, self.start = now + WAKE, dict(self.shown)  # при запуске ядро встаёт как всегда и потом плавно уходит к сохранённому виду
+        if self.since is not None and now >= self.since:
+            part = min(1.0, (now - self.since) / FADE)
+            ease = part * part * (3 - 2 * part)
+            for key in ("opacity", "brightness", "glow", "speed"):
+                self.shown[key] = self.start[key] + (self.live[key] - self.start[key]) * ease
+            if part >= 1.0:
+                self.shown.update(self.live)
+                self.since = None
+        if self.since is None or now >= self.since:
+            self.shown["paused"] = self.live["paused"]
+        pack = self.real_pack
+        if self.stamp is None:
+            self.clock = now * pack.fps  # тот же кадр, что показал бы вид без модуля (и что ждёт прилёт ядра)
+        else:
+            step = (now - self.stamp) * (0.0 if self.shown["paused"] else self.shown["speed"])
+            self.clock += step * pack.fps
+            self.spin += step * (14 + 70 * getattr(self.view, "power", 0.2))  # угол колец: стоит, когда стоит ядро
+        self.stamp = now
+
+    def picture(self, number, ground):
+        from PIL import Image, ImageChops
+
+        s, pack = self.shown, self.real_pack
+        frame = int(self.clock) % pack.count
+        if s["opacity"] <= 0.004:
+            return ground  # скрытое ядро не раскрывается и не рисуется
+        key = (frame, round(s["opacity"], 3), round(s["brightness"], 3), round(s["glow"], 3), id(ground))
+        if key == self.key and self.cache is not None:
+            return self.cache
+        if s["opacity"] >= 0.996 and s["brightness"] >= 0.996 and s["glow"] >= 0.996:
+            out = pack.over(frame, ground)
+        else:
+            size = ground.size[0]
+            colour, alpha = pack.pair(frame, size)
+            if s["glow"] < 0.996:  # ореол — там, где ядро полупрозрачно; плотные части остаются
+                g = s["glow"]
+                weight = alpha.point([round(255 * (g + (1 - g) * max(0.0, min(1.0, (v - 70) / 130)))) for v in range(256)])
+                alpha = ImageChops.multiply(alpha, weight)
+                colour = ImageChops.multiply(colour, Image.merge("RGB", (weight, weight, weight)))
+            if s["brightness"] < 0.996:
+                b = 0.12 + 0.88 * s["brightness"]
+                colour = colour.point([round(v * b) for v in range(256)] * 3)
+            if size not in self.black:
+                self.black = {size: Image.new("RGB", (size, size), (0, 0, 0))}
+            out = ImageChops.add(colour, Image.composite(self.black[size], ground, alpha))
+            if s["opacity"] < 0.996:
+                out = Image.blend(ground, out, s["opacity"])
+        self.key, self.cache = key, out
+        return out
+
+    def paint(self, t, mode, enabled=True):
+        view = self.view
+        if not self.alive:
+            return self.real_paint(t, mode, enabled)
+        try:
+            now = time.monotonic()
+            self.advance(now)
+            pack = self.real_pack
+            s = self.shown
+            want = (int(self.clock) % pack.count, round(s["opacity"], 3), round(s["brightness"], 3), round(s["glow"], 3)) if s["opacity"] > 0.004 else "hidden"
+            if want != getattr(self, "drawn", None):
+                view.index = -1                                   # нужен новый кадр
+            else:
+                view.index = int(time.monotonic() * pack.fps) % pack.count  # ничего не изменилось — вид кадр не перерисует
+            self.drawn = want
+        except Exception as error:
+            self.fault(error)
+        self.real_paint(t, mode, enabled)
+        if not self.alive:
+            return
+        try:
+            self.rings()
+            self.eye()
+        except Exception as error:
+            self.fault(error)
+
+    def rings(self):
+        """Кольца-дуги вокруг ядра: та же прозрачность, яркость и скорость, что у ядра."""
+        c, s, view = self.canvas, self.shown, self.view
+        if self.standard():
+            if not self.rings_plain:
+                for item in c.find_withtag("dring"):
+                    c.itemconfigure(item, state="normal")
+                self.rings_plain = True
+            return
+        self.rings_plain = False
+        part = s["opacity"] * (0.25 + 0.75 * s["glow"]) * (0.35 + 0.65 * s["brightness"])
+        for index, item in enumerate(c.find_withtag("dring")):
+            if part < 0.03:
+                c.itemconfigure(item, state="hidden")
+                continue
+            angle = (self.spin * (1 if index < 2 else -0.6) + index * 180) % 360
+            c.itemconfigure(item, state="normal", start=angle, outline=self.dock.mix(self.dock.NIGHT, c.itemcget(item, "outline"), part))
+
+    # -- значок-глаз и меню --
+    def place(self):
+        lay = self.view.lay
+        box = self.canvas.bbox("dstat")  # сразу за строкой состояния под ядром: всегда на виду и ничего не закрывает
+        return (box[2] + 24 if box else lay.cx + 150), lay.status
+
+    def eye(self):
+        c, view = self.canvas, self.view
+        if view.lay is None:
+            return
+        x, y = self.place()
+        hidden = self.live["opacity"] <= 0.004
+        sig = (round(x), round(y), hidden, bool(self.menu), getattr(self, "eye_hot", False))
+        if sig != getattr(self, "eye_sig", None) or not c.find_withtag("deye"):
+            self.eye_sig = sig
+            c.delete("deye")
+            ink = "#ffffff" if getattr(self, "eye_hot", False) or self.menu else self.dock.GLOW if hidden else self.dock.WARM
+            c.create_oval(x - 15, y - 12, x + 15, y + 12, fill="", outline="", tags=("deye", "deye_hit"))
+            c.create_polygon(x - 10, y, x - 5, y - 5, x, y - 6.5, x + 5, y - 5, x + 10, y, x + 5, y + 5, x, y + 6.5, x - 5, y + 5, smooth=True, fill="", outline=ink, width=1.4, tags="deye")
+            c.create_oval(x - 2.6, y - 2.6, x + 2.6, y + 2.6, fill=ink, outline="", tags="deye")
+            if hidden:
+                c.create_line(x - 9, y + 7, x + 9, y - 7, fill=ink, width=1.6, tags="deye")
+            c.tag_bind("deye", "<Button-1>", self.eye_click)
+            c.tag_bind("deye", "<Enter>", lambda event: self.eye_hover(True))
+            c.tag_bind("deye", "<Leave>", lambda event: self.eye_hover(False))
+        if c.find_withtag("dstat"):
+            c.tag_raise("deye", "dstat")
+
+    def eye_hover(self, hot):
+        self.eye_hot = hot
+        try:
+            self.canvas.configure(cursor="hand2" if hot else "")
+        except Exception:
+            pass
+
+    def eye_click(self, event=None):
+        if locked():
+            return "break"
+        if self.menu is not None:
+            self.close_menu()
+        else:
+            self.open_menu()
+        return "break"
+
+    def outside(self, event=None):
+        if self.menu is not None and time.monotonic() - getattr(self, "menu_at", 0.0) > 0.3:
+            self.close_menu()
+
+    def close_menu(self):
+        menu, self.menu = self.menu, None
+        if menu is not None:
+            try:
+                menu["window"].destroy()
+            except Exception:
+                pass
+
+    def open_menu(self):
+        import tkinter as tk
+
+        dock, root = self.dock, self.app.root
+        back, ink, soft = "#0b0e14", dock.WARM, dock.SOFT
+        window = tk.Toplevel(root)
+        window.withdraw()
+        window.overrideredirect(True)
+        window.configure(bg=dock.FAINT)
+        frame = tk.Frame(window, bg=back, padx=14, pady=12)
+        frame.pack(padx=1, pady=1)
+        tk.Label(frame, text="ЯДРО", bg=back, fg=dock.GLOW, font=("Segoe UI Semibold", 10)).grid(row=0, column=0, sticky="w")
+        close = tk.Label(frame, text="✕", bg=back, fg=soft, font=("Segoe UI", 10), cursor="hand2")
+        close.grid(row=0, column=1, sticky="e")
+        close.bind("<Button-1>", lambda event: self.close_menu())
+
+        def button(text, action, row, column=0, span=2):
+            item = tk.Label(frame, text=text, bg="#17120b", fg=ink, font=("Segoe UI", 10), padx=10, pady=5, cursor="hand2", anchor="w")
+            item.grid(row=row, column=column, columnspan=span, sticky="ew", pady=(6, 0), padx=(0, 0 if column or span == 2 else 4))
+            item.bind("<Button-1>", lambda event: action())
+            item.bind("<Enter>", lambda event: item.configure(bg="#2a1c0c", fg="#ffffff"))
+            item.bind("<Leave>", lambda event: item.configure(bg="#17120b", fg=ink))
+            return item
+
+        once = tk.BooleanVar(window, False)
+        parts = {"once": once, "window": window, "scales": {}, "busy": False}
+        parts["show"] = button("", lambda: self.do("show" if self.live["opacity"] <= 0.004 else "hide", None, once.get()), 1)
+
+        def scale(row, title, key, top, turn=False):
+            tk.Label(frame, text=title, bg=back, fg=soft, font=("Segoe UI", 9), anchor="w").grid(row=row, column=0, sticky="w", pady=(10, 0))
+            value = tk.Label(frame, text="", bg=back, fg=ink, font=("Segoe UI", 9), anchor="e", width=5)
+            value.grid(row=row, column=1, sticky="e", pady=(10, 0))
+
+            def moved(raw):
+                if parts["busy"]:
+                    return
+                number = float(raw) / 100
+                number = 1.0 - number if turn else number
+                if abs(number - self.live[key]) < 0.004:
+                    return  # ползунок встал на уже действующее значение
+                self.set(once.get(), **{key: number})
+
+            bar = tk.Scale(frame, from_=0, to=top, orient="horizontal", showvalue=False, command=moved, length=230, sliderlength=18, width=9, bd=0,
+                           highlightthickness=0, bg=dock.BRIGHT, troughcolor="#221a10", activebackground=dock.GLOW, fg=ink, relief="flat", sliderrelief="flat")
+            bar.grid(row=row + 1, column=0, columnspan=2, sticky="ew")
+            parts["scales"][key] = (bar, value, turn)
+
+        scale(2, "Прозрачность", "opacity", 100, True)
+        scale(4, "Яркость", "brightness", 100)
+        scale(6, "Интенсивность свечения", "glow", 100)
+        scale(8, "Скорость вращения", "speed", 200)
+        parts["pause"] = button("", lambda: self.do("resume" if self.live["paused"] else "pause", None, once.get()), 10)
+        parts["focus"] = button("", lambda: self.do("focus_off" if self.focus else "focus_on", None, once.get()), 11)
+        button("Восстановить стандартные настройки", lambda: self.do("standard", None, once.get()), 12)
+        tk.Checkbutton(frame, text="Только на этот раз (не запоминать)", variable=once, bg=back, fg=soft, selectcolor="#17120b", activebackground=back,
+                       activeforeground=ink, font=("Segoe UI", 9), bd=0, highlightthickness=0, anchor="w").grid(row=13, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        frame.columnconfigure(0, weight=1)
+        self.menu, self.menu_at = parts, time.monotonic()
+        if not getattr(self, "bound", False):
+            self.bound = True
+            self.canvas.bind("<Button-1>", self.outside, add="+")  # щелчок мимо меню закрывает его
+        self.refresh_menu()
+        window.update_idletasks()
+        x, y = self.place()
+        px = self.canvas.winfo_rootx() + int(x) - window.winfo_reqwidth() + 16
+        py = self.canvas.winfo_rooty() + int(y) - window.winfo_reqheight() - 18
+        window.geometry(f"+{max(8, px)}+{max(8, py)}")
+        window.deiconify()
+        window.lift()
+        window.bind("<Escape>", lambda event: self.close_menu())
+        try:
+            window.attributes("-topmost", True)
+        except Exception:
+            pass
+
+    def refresh_menu(self):
+        menu = self.menu
+        if menu is None:
+            return
+        try:
+            menu["busy"] = True
+            for key, (bar, value, turn) in menu["scales"].items():
+                number = self.live[key]
+                bar.set(round((1.0 - number if turn else number) * 100))
+                value.configure(text=percent(1.0 - number if turn else number))
+            menu["show"].configure(text="👁  Показать ядро" if self.live["opacity"] <= 0.004 else "👁  Скрыть ядро")
+            menu["pause"].configure(text="Оживить анимацию" if self.live["paused"] else "Остановить анимацию")
+            menu["focus"].configure(text="Выключить режим концентрации" if self.focus else "Режим концентрации")
+        except Exception:
+            self.menu = None
+        finally:
+            menu["busy"] = False
+
+    def watch(self):
+        """Дважды в секунду: вид выключили или окно заблокировали — глаз и меню убрать."""
+        try:
+            if not self.alive or self.app.stop_event.is_set():
+                return
+            if not getattr(self.view, "on", False):
+                self.canvas.delete("deye")
+                self.eye_sig = None
+                self.close_menu()
+            elif self.menu is not None and (locked() or self.app.root.state() != "normal" and self.app.root.state() != "zoomed"):
+                self.close_menu()
+            self.app.root.after(500, self.watch)
+        except Exception:
+            pass
+
+    def fault(self, error):
+        self.faults += 1
+        print("Orb:", type(error).__name__, str(error)[:160])
+        if self.faults >= 5 and self.alive:  # не мешать окну: вернуть вид как был
+            self.alive = False
+            try:
+                self.view.pack, self.view.paint = self.real_pack, self.real_paint
+                self.view.index = -1
+                self.canvas.delete("deye")
+                for item in self.canvas.find_withtag("dring"):
+                    self.canvas.itemconfigure(item, state="normal")
+                self.close_menu()
+            except Exception:
+                pass
+
+    # -- действия --
+    def describe(self):
+        live = self.live
+        if live["opacity"] <= 0.004:
+            words = ["Ядро скрыто"]
+        else:
+            words = ["Ядро: прозрачность " + percent(1 - live["opacity"])]
+        words.append("яркость " + percent(live["brightness"]))
+        words.append("свечение " + percent(live["glow"]))
+        words.append("вращение остановлено" if live["paused"] else "скорость " + percent(live["speed"]))
+        text = ", ".join(words) + "."
+        if self.focus:
+            text += " Включён режим концентрации."
+        return text
+
+    def do(self, action, value=None, once=False):
+        """Выполняет действие и возвращает короткий ответ. Вызывается из потока окна."""
+        live = self.live
+        tail = " Только на этот раз — запоминать не буду." if once else ""
+        if action == "once":
+            return "Хорошо, не запоминаю: после перезапуска ядро будет как прежде." if self.forget_last() else "Не вижу недавней правки ядра. Скажите, например: «Убери ядро только на этот раз»."
+        if action == "status":
+            return self.describe() + " Значок-глаз под ядром открывает ползунки; «Верни стандартный вид» — как было."
+        if action in ("hide", "bother", "thinner", "denser", "opacity", "show") and self.focus and action != "show":
+            self.focus = None
+        if action == "hide":
+            if live["opacity"] > 0.004:
+                self.before = {key: live[key] for key in STANDARD}
+            self.set(once, opacity=0.0)
+            return "Ядро скрыто. «Верни ядро» — вернуть." + tail
+        if action == "bother":
+            if live["opacity"] > 1 - BOTHER + 0.004:
+                self.before = {key: live[key] for key in STANDARD}
+            self.set(once, opacity=1 - BOTHER)
+            return "Ядро прозрачно на 80%. «Верни ядро» — вернуть." + tail
+        if action == "show":
+            if self.focus:
+                return self.do("focus_off", None, once)
+            before, self.before = self.before, None
+            target = clamp((before or {}).get("opacity", 1.0))
+            if target <= live["opacity"] + 0.004:
+                target = 1.0
+            self.set(once, opacity=target)
+            return ("Ядро на месте." if target >= 0.996 else f"Вернул ядро: прозрачность {percent(1 - target)}.") + tail
+        if action in ("thinner", "denser"):
+            target = clamp(live["opacity"] + (-STEP if action == "thinner" else STEP))
+            if abs(target - live["opacity"]) < 0.004:
+                return "Прозрачнее уже некуда — ядро скрыто. «Верни ядро» — вернуть." if action == "thinner" else "Ядро и так полностью видно."
+            self.set(once, opacity=target)
+            return ("Ядро скрыто. «Верни ядро» — вернуть." if target <= 0.004 else f"Прозрачность ядра {percent(1 - target)}.") + tail
+        if action == "opacity":
+            target = clamp(value)
+            if target <= 0.004 and live["opacity"] > 0.004:
+                self.before = {key: live[key] for key in STANDARD}
+            self.set(once, opacity=target)
+            return ("Ядро скрыто. «Верни ядро» — вернуть." if target <= 0.004 else f"Прозрачность ядра {percent(1 - target)}.") + tail
+        if action == "too_bright":
+            self.set(once, brightness=clamp(live["brightness"] - 0.30, 0.2), glow=clamp(live["glow"] - 0.40, 0.1))
+            return f"Приглушил: яркость {percent(self.live['brightness'])}, свечение {percent(self.live['glow'])}." + tail
+        if action in ("brighter", "dimmer"):
+            self.set(once, brightness=clamp(live["brightness"] + (0.2 if action == "brighter" else -0.2), 0.1))
+            return f"Яркость ядра {percent(self.live['brightness'])}." + tail
+        if action == "brightness":
+            self.set(once, brightness=clamp(value))
+            return f"Яркость ядра {percent(self.live['brightness'])}." + tail
+        if action in ("glow", "glow_up", "glow_down"):
+            self.set(once, glow=clamp(value) if action == "glow" else clamp(live["glow"] + (0.25 if action == "glow_up" else -0.25)))
+            return f"Свечение ядра {percent(self.live['glow'])}." + tail
+        if action == "pause":
+            self.set(once, paused=True)
+            return "Вращение остановлено. «Оживи ядро» — запустить." + tail
+        if action == "resume":
+            self.set(once, paused=False, speed=live["speed"] if live["speed"] > 0.05 else 1.0)
+            return "Ядро снова вращается." + tail
+        if action in ("slower", "faster", "speed"):
+            target = clamp(value, 0.0, 2.0) if action == "speed" else clamp(live["speed"] * (0.5 if action == "slower" else 1.5), 0.1, 2.0)
+            self.set(once, speed=target, paused=False if target > 0.004 else True)
+            return f"Скорость вращения {percent(target)}." + tail
+        if action == "standard":
+            self.before = self.focus = None
+            self.set(once, **STANDARD)
+            return "Ядро в стандартном виде." + tail
+        if action == "focus_on":
+            if self.focus:
+                return "Режим концентрации уже включён. «Выключи режим концентрации» — вернуть ядро."
+            self.focus = {key: live[key] for key in STANDARD}
+            self.set(once, **FOCUS)
+            return "Режим концентрации: ядро почти прозрачно, свечение и вращение приглушены." + tail
+        if action == "focus_off":
+            if not self.focus:
+                return "Режим концентрации не включён."
+            back, self.focus = self.focus, None
+            self.set(once, **back)
+            return "Режим концентрации выключен, ядро как прежде." + tail
+        return None
+
+
+# ---- подключение ----------------------------------------------------------------------------------------------
+
+def install(core=None, app=None, auto=None):
+    """Ставит управление видимостью ядра поверх вида «Док». Без вида «Док» модуль не включается."""
+    if app is None or getattr(app, "jarvis_orb", None) is not None:
+        return None
+    view = getattr(app, "jarvis_dock", None)
+    if view is None:
+        return None
+    import jarvis_dock as dock
+
+    orb = app.jarvis_orb = Orb(app, view, dock)
+    if auto is not None and not getattr(auto.handle, "jarvis_orb", False):
+        original = auto.handle
+
+        def handle_orb(text, files=()):
+            try:
+                found = None if files else parse(text)
+            except Exception:
+                found = None
+            if found is None or not orb.alive or locked():
+                return original(text, files)
+            action, value, once = found
+            if not getattr(view, "on", False):
+                return "Ядром управляю в виде «Док», а сейчас включён другой вид окна. Скажите «Вид Док»."
+            import queue
+            import threading
+
+            if threading.current_thread() is threading.main_thread():
+                return orb.do(action, value, once) or original(text, files)
+            box = queue.Queue()
+
+            def run():
+                try:
+                    box.put(orb.do(action, value, once))
+                except Exception as error:
+                    orb.fault(error)
+                    box.put(None)
+
+            app.ui_queue.put(run)  # всё, что касается окна, делает поток окна
+            try:
+                reply = box.get(timeout=4)
+            except queue.Empty:
+                reply = "Команду принял — ядро изменится, как только окно освободится."
+            return reply or original(text, files)
+
+        handle_orb.__dict__.update(getattr(original, "__dict__", {}))
+        handle_orb.jarvis_orb = True
+        auto.handle = handle_orb
+    return orb
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) > 2 and sys.argv[1] == "say":
+        print(parse(" ".join(sys.argv[2:])))
+    else:
+        state = load()
+        print("Пользователь:", profile())
+        print("Прозрачность", percent(1 - state["opacity"]), "| яркость", percent(state["brightness"]), "| свечение", percent(state["glow"]),
+              "| скорость", percent(state["speed"]), "| остановлено" if state["paused"] else "| вращается", "| концентрация" if state.get("focus") else "")
